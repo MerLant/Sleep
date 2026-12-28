@@ -1,0 +1,530 @@
+//! The window: state, input handling and event processing. Layout is in
+//! [`view`].
+
+#[cfg(debug_assertions)]
+mod script;
+mod view;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use gpui::{AppContext, Context, Entity, ListAlignment, ListState, Subscription, Task, Window, px};
+use gpui_component::input::{InputEvent, InputState};
+use sleep_media_capture::{Source, Target};
+use sleep_media_video::Picture;
+use sleep_protocol::*;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::backend::{Backend, Command, Credentials, Update};
+use crate::model::Model;
+use crate::settings::Settings;
+
+#[derive(PartialEq)]
+enum Stage {
+    /// Trying the remembered login.
+    Starting,
+    SignedOut,
+    Main,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Center {
+    Chat,
+    Settings,
+    SharePicker,
+}
+
+struct Fields {
+    server: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    invite: Entity<InputState>,
+    message: Entity<InputState>,
+    channel: Entity<InputState>,
+}
+
+struct VoiceUi {
+    channel: ChannelId,
+    connected: bool,
+    sharing: bool,
+}
+
+pub struct AppView {
+    backend: Backend,
+    settings: Settings,
+    model: Model,
+    stage: Stage,
+    fields: Fields,
+
+    registering: bool,
+    busy: bool,
+    sign_in_error: Option<String>,
+
+    online: bool,
+    selected: Option<ChannelId>,
+    center: Center,
+    /// `Some` while the "new channel" field is open.
+    creating: Option<ChannelKind>,
+    /// First click on a channel's bin; the second one deletes.
+    deleting: Option<ChannelId>,
+    invite: Option<String>,
+    notice: Option<String>,
+    notice_task: Option<Task<()>>,
+
+    list: ListState,
+    /// What `list` currently holds, to turn model changes into splices.
+    listed: Vec<MessageId>,
+    typing: HashMap<UserId, (ChannelId, Instant)>,
+    typing_sent: Option<Instant>,
+
+    voice: Option<VoiceUi>,
+    muted: bool,
+    deafened: bool,
+    sources: Option<Vec<Source>>,
+    watching: Option<UserId>,
+    picture: Option<Picture>,
+    #[cfg(not(target_os = "macos"))]
+    image: Option<std::sync::Arc<gpui::RenderImage>>,
+    devices: (Vec<String>, Vec<String>),
+
+    _subscriptions: Vec<Subscription>,
+    _updates: Task<()>,
+}
+
+const TYPING_SHOWN: Duration = Duration::from_secs(5);
+const TYPING_EVERY: Duration = Duration::from_secs(3);
+
+impl AppView {
+    pub fn new(
+        settings: Settings,
+        backend: Backend,
+        mut updates: UnboundedReceiver<Update>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let fields = Fields {
+            server: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("chat.example.org").default_value(settings.server.clone())
+            }),
+            username: cx
+                .new(|cx| InputState::new(window, cx).placeholder("Логин").default_value(settings.username.clone())),
+            password: cx.new(|cx| InputState::new(window, cx).placeholder("Пароль").masked(true)),
+            invite: cx.new(|cx| InputState::new(window, cx).placeholder("Код приглашения")),
+            message: cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение")),
+            channel: cx.new(|cx| InputState::new(window, cx).placeholder("Название, затем Enter")),
+        };
+        let mut subscriptions = vec![];
+        for field in [&fields.server, &fields.username, &fields.password, &fields.invite] {
+            subscriptions.push(cx.subscribe_in(field, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.sign_in(cx);
+                }
+            }));
+        }
+        subscriptions.push(cx.subscribe_in(&fields.message, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.send_message(window, cx),
+            InputEvent::Change => this.send_typing(cx),
+            _ => {}
+        }));
+        subscriptions.push(cx.subscribe_in(&fields.channel, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.create_channel(window, cx);
+            }
+        }));
+
+        let updates = cx.spawn(async move |this, cx| {
+            while let Some(first) = updates.recv().await {
+                // Drain what is queued, then repaint once.
+                let applied = this.update(cx, |this, cx| {
+                    this.update(first, cx);
+                    while let Ok(next) = updates.try_recv() {
+                        this.update(next, cx);
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let list = ListState::new(0, ListAlignment::Bottom, px(400.0));
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |event, _, cx| {
+            if event.visible_range.start < 8 {
+                let _ = weak.update(cx, |this, _| this.load_older());
+            }
+        });
+
+        #[cfg(debug_assertions)]
+        script::start(window, cx);
+        backend.send(Command::Resume { server: settings.server.clone() });
+        Self {
+            backend,
+            settings,
+            model: Model::default(),
+            stage: Stage::Starting,
+            fields,
+            registering: false,
+            busy: false,
+            sign_in_error: None,
+            online: false,
+            selected: None,
+            center: Center::Chat,
+            creating: None,
+            deleting: None,
+            invite: None,
+            notice: None,
+            notice_task: None,
+            list,
+            listed: vec![],
+            typing: HashMap::new(),
+            typing_sent: None,
+            voice: None,
+            muted: false,
+            deafened: false,
+            sources: None,
+            watching: None,
+            picture: None,
+            #[cfg(not(target_os = "macos"))]
+            image: None,
+            devices: (vec![], vec![]),
+            _subscriptions: subscriptions,
+            _updates: updates,
+        }
+    }
+
+    // ---- backend → UI ----
+
+    fn update(&mut self, update: Update, cx: &mut Context<Self>) {
+        match update {
+            Update::SignedIn => {
+                self.stage = Stage::Main;
+                self.busy = false;
+                self.sign_in_error = None;
+            }
+            Update::SignedOut { reason } => {
+                self.stage = Stage::SignedOut;
+                self.busy = false;
+                self.sign_in_error = reason;
+                self.model = Model::default();
+                self.selected = None;
+                self.center = Center::Chat;
+                self.invite = None;
+                self.voice = None;
+                self.stop_watching(cx);
+                self.sync_list();
+            }
+            Update::Online(online) => self.online = online,
+            Update::Server(event) => self.server_event(event, cx),
+            Update::History { channel, page } => {
+                self.model.add_history(channel, page);
+                self.sync_list();
+            }
+            Update::HistoryFailed(channel) => {
+                if let Some(h) = self.model.histories.get_mut(&channel) {
+                    h.loading = false;
+                }
+            }
+            Update::Voice(channel) => {
+                self.voice = channel.map(|channel| VoiceUi { channel, connected: false, sharing: false });
+                self.model.speaking.clear();
+                if channel.is_none() {
+                    self.stop_watching(cx);
+                    if self.center == Center::SharePicker {
+                        self.center = Center::Chat;
+                    }
+                }
+            }
+            Update::VoiceConnected => {
+                if let Some(v) = &mut self.voice {
+                    v.connected = true;
+                }
+            }
+            Update::Speaking { user, speaking } => {
+                if speaking {
+                    self.model.speaking.insert(user);
+                } else {
+                    self.model.speaking.remove(&user);
+                }
+            }
+            Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
+            Update::Sources(sources) => self.sources = Some(sources),
+            Update::Sharing(sharing) => {
+                if let Some(v) = &mut self.voice {
+                    v.sharing = sharing;
+                }
+            }
+            Update::ShareEnded(reason) => {
+                self.backend.send(Command::Share(None));
+                self.notify(format!("Демонстрация остановлена: {reason}"), cx);
+            }
+            Update::Picture => {
+                if self.watching.is_some()
+                    && let Some(picture) = self.backend.screen.take()
+                {
+                    self.show(picture, cx);
+                }
+            }
+            Update::Invite(code) => self.invite = Some(code),
+            Update::Notice(text) => self.notify(text, cx),
+        }
+    }
+
+    fn server_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) {
+        match &event {
+            ServerEvent::Typing { channel_id, user_id } => {
+                if Some(*user_id) != self.model.me {
+                    self.typing.insert(*user_id, (*channel_id, Instant::now()));
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(TYPING_SHOWN).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
+            }
+            ServerEvent::MessageCreated { message } => {
+                self.typing.remove(&message.author_id);
+            }
+            ServerEvent::VoiceLeft { user_id } if self.watching == Some(*user_id) => self.stop_watching(cx),
+            ServerEvent::VoiceUpdated { state } if !state.sharing && self.watching == Some(state.user_id) => {
+                self.stop_watching(cx);
+            }
+            _ => {}
+        }
+        let edited = matches!(event, ServerEvent::MessageUpdated { .. });
+        self.model.apply(event);
+        if edited {
+            self.list.remeasure();
+        }
+        if self.selected.is_none_or(|id| self.model.channel(id).is_none()) {
+            self.selected = self.model.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id);
+        }
+        self.open_history();
+        self.sync_list();
+    }
+
+    fn notify(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice = Some(text);
+        self.notice_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn show(&mut self, picture: Picture, _: &mut Context<Self>) {
+        self.picture = Some(picture);
+    }
+
+    /// Uploads the picture as a texture and frees the previous one.
+    #[cfg(not(target_os = "macos"))]
+    fn show(&mut self, picture: Picture, cx: &mut Context<Self>) {
+        let buffer = image::RgbaImage::from_raw(picture.width(), picture.height(), picture.bgra.to_vec());
+        let image = buffer.map(|b| std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(b)])));
+        if let Some(old) = std::mem::replace(&mut self.image, image) {
+            cx.drop_image(old, None);
+        }
+        self.picture = Some(picture);
+    }
+
+    // ---- messages ----
+
+    /// Loads the first page of the selected channel and marks it as read.
+    fn open_history(&mut self) {
+        let Some(channel) = self.selected else { return };
+        self.model.unread.remove(&channel);
+        let h = self.model.histories.entry(channel).or_default();
+        if !h.loaded && !h.loading {
+            h.loading = true;
+            self.backend.send(Command::LoadHistory { channel, before: None });
+        }
+    }
+
+    fn load_older(&mut self) {
+        let Some(channel) = self.selected else { return };
+        let Some(h) = self.model.histories.get_mut(&channel) else { return };
+        if h.loaded && !h.loading && !h.complete {
+            h.loading = true;
+            self.backend.send(Command::LoadHistory { channel, before: h.messages.first().map(|m| m.id) });
+        }
+    }
+
+    /// Keeps the scroll position when messages are added at either end.
+    fn sync_list(&mut self) {
+        let history = self.selected.and_then(|id| self.model.histories.get(&id));
+        let now: Vec<MessageId> = history.map(|h| h.messages.iter().map(|m| m.id).collect()).unwrap_or_default();
+        let old = &self.listed;
+        if now == *old {
+            return;
+        }
+        let added = now.len().saturating_sub(old.len());
+        if !old.is_empty() && now.starts_with(old) {
+            self.list.splice(old.len()..old.len(), added);
+        } else if !old.is_empty() && now.ends_with(old) {
+            self.list.splice(0..0, added);
+            // The former first row may now continue its author's group.
+            self.list.remeasure_items(added..added + 1);
+        } else {
+            self.list.reset(now.len());
+        }
+        self.listed = now;
+    }
+
+    fn select(&mut self, channel: ChannelId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(channel);
+        self.center = Center::Chat;
+        self.deleting = None;
+        self.stop_watching(cx);
+        self.open_history();
+        self.listed.clear();
+        self.list.reset(0);
+        self.sync_list();
+        self.fields.message.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self.fields.message.read(cx).value().trim().to_owned();
+        let Some(channel) = self.selected.filter(|_| !content.is_empty()) else { return };
+        if !self.online {
+            return self.notify("Нет связи с сервером, сообщение не отправлено".into(), cx);
+        }
+        if content.chars().count() > MAX_MESSAGE_CHARS {
+            return self.notify(format!("Сообщение длиннее {MAX_MESSAGE_CHARS} символов"), cx);
+        }
+        self.backend.send(Command::SendMessage { channel, content });
+        self.fields.message.update(cx, |s, cx| s.set_value("", window, cx));
+        self.typing_sent = None;
+        self.list.scroll_to_end();
+        cx.notify();
+    }
+
+    fn send_typing(&mut self, cx: &mut Context<Self>) {
+        let empty = self.fields.message.read(cx).value().is_empty();
+        if let Some(channel) = self.selected
+            && !empty
+            && self.typing_sent.is_none_or(|t| t.elapsed() > TYPING_EVERY)
+        {
+            self.typing_sent = Some(Instant::now());
+            self.backend.send(Command::Typing(channel));
+        }
+    }
+
+    // ---- account ----
+
+    fn sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let read = |field: &Entity<InputState>| field.read(cx).value().to_string();
+        let credentials = Credentials {
+            server: read(&self.fields.server).trim().to_owned(),
+            username: read(&self.fields.username).trim().to_owned(),
+            password: read(&self.fields.password),
+            register: self.registering.then(|| read(&self.fields.invite)),
+        };
+        if credentials.username.is_empty() || credentials.password.is_empty() {
+            self.sign_in_error = Some("Введите логин и пароль".into());
+            return cx.notify();
+        }
+        self.settings.server = credentials.server.clone();
+        self.settings.username = credentials.username.clone();
+        self.save_settings();
+        self.busy = true;
+        self.sign_in_error = None;
+        self.backend.send(Command::SignIn(credentials));
+        cx.notify();
+    }
+
+    fn save_settings(&self) {
+        self.settings.save();
+        self.backend.send(Command::Configure(self.settings.clone()));
+    }
+
+    // ---- channels ----
+
+    fn create_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.fields.channel.read(cx).value().trim().to_owned();
+        if let Some(kind) = self.creating.take()
+            && !name.is_empty()
+        {
+            self.backend.send(Command::CreateChannel { name, kind });
+        }
+        self.fields.channel.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn delete_channel(&mut self, channel: ChannelId) {
+        if self.deleting.take() == Some(channel) {
+            self.backend.send(Command::DeleteChannel(channel));
+        } else {
+            self.deleting = Some(channel);
+        }
+    }
+
+    // ---- voice ----
+
+    fn join_voice(&mut self, channel: ChannelId) {
+        if self.voice.as_ref().is_none_or(|v| v.channel != channel) {
+            self.backend.send(Command::JoinVoice(channel));
+        }
+    }
+
+    fn toggle_muted(&mut self) {
+        // Unmuting while deafened turns the sound back on as well.
+        if self.deafened {
+            self.deafened = false;
+            self.muted = false;
+        } else {
+            self.muted = !self.muted;
+        }
+        self.backend.send(Command::SetMuted { muted: self.muted, deafened: self.deafened });
+    }
+
+    fn toggle_deafened(&mut self) {
+        self.deafened = !self.deafened;
+        self.backend.send(Command::SetMuted { muted: self.muted, deafened: self.deafened });
+    }
+
+    fn toggle_share(&mut self) {
+        if self.voice.as_ref().is_some_and(|v| v.sharing) {
+            self.backend.send(Command::Share(None));
+        } else {
+            self.sources = None;
+            self.center = Center::SharePicker;
+            self.backend.send(Command::ListSources);
+        }
+    }
+
+    fn start_share(&mut self, target: Target) {
+        self.center = Center::Chat;
+        self.backend.send(Command::Share(Some(target)));
+    }
+
+    fn watch(&mut self, user: UserId, cx: &mut Context<Self>) {
+        self.stop_watching(cx);
+        self.center = Center::Chat;
+        self.watching = Some(user);
+        self.backend.send(Command::Watch(Some(user)));
+    }
+
+    fn stop_watching(&mut self, _cx: &mut Context<Self>) {
+        self.picture = None;
+        #[cfg(not(target_os = "macos"))]
+        if let Some(old) = self.image.take() {
+            _cx.drop_image(old, None);
+        }
+        if self.watching.take().is_some() {
+            self.backend.send(Command::Watch(None));
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.backend.send(Command::ListDevices);
+        self.center = Center::Settings;
+    }
+}

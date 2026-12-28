@@ -1,0 +1,293 @@
+//! Types shared by the server and every client: REST bodies and the
+//! WebSocket signalling protocol. Nothing here does I/O.
+
+use serde::{Deserialize, Serialize};
+
+/// Bumped on any incompatible change; the server sends it in [`ServerEvent::Ready`].
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub const MAX_MESSAGE_CHARS: usize = 4000;
+pub const MESSAGE_PAGE: u32 = 50;
+
+macro_rules! id {
+    ($($name:ident),+) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub i64);
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    )+};
+}
+id!(UserId, ChannelId, MessageId);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    // Declaration order is privilege order.
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    pub fn can_manage_channels(self) -> bool {
+        self >= Role::Admin
+    }
+    pub fn can_manage_messages(self) -> bool {
+        self >= Role::Admin
+    }
+    pub fn can_invite(self) -> bool {
+        self >= Role::Admin
+    }
+    /// Only someone strictly above both the current and the new role may
+    /// change it, so an admin cannot promote a peer or demote the owner.
+    pub fn can_change_role(self, from: Role, to: Role) -> bool {
+        self >= Role::Admin && self > from && self > to
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub id: UserId,
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    Text,
+    Voice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: ChannelId,
+    pub name: String,
+    pub kind: ChannelKind,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub channel_id: ChannelId,
+    pub author_id: UserId,
+    pub content: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+}
+
+// ---- REST ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub invite: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthResponse {
+    pub token: String,
+    pub user: User,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateChannel {
+    pub name: String,
+    pub kind: ChannelKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameChannel {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageBody {
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetRole {
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invite {
+    pub code: String,
+    pub uses_left: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
+}
+
+// ---- WebSocket ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceState {
+    pub user_id: UserId,
+    pub channel_id: ChannelId,
+    pub muted: bool,
+    pub deafened: bool,
+    pub sharing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    Voice,
+    Screen,
+}
+
+/// Tells the receiver whose media arrives on which SDP `mid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackInfo {
+    pub mid: String,
+    pub user_id: UserId,
+    pub kind: TrackKind,
+}
+
+/// Client → server.
+///
+/// Negotiation is glare-free by construction: the client offers exactly once,
+/// in `VoiceJoin`, and every later offer comes from the server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ClientCommand {
+    Typing {
+        channel_id: ChannelId,
+    },
+    VoiceJoin {
+        channel_id: ChannelId,
+        offer: String,
+    },
+    VoiceAnswer {
+        session: u64,
+        answer: String,
+    },
+    VoiceUpdate {
+        muted: bool,
+        deafened: bool,
+        sharing: bool,
+    },
+    /// Choose whose screen share to receive. Nobody's by default: a stream
+    /// costs the viewer's downlink only once it is opened.
+    VoiceWatch {
+        user_id: Option<UserId>,
+    },
+    VoiceLeave,
+}
+
+/// Server → client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ServerEvent {
+    /// Full snapshot. Always the first event on a connection.
+    Ready {
+        protocol: u32,
+        me: UserId,
+        users: Vec<User>,
+        channels: Vec<Channel>,
+        online: Vec<UserId>,
+        voice: Vec<VoiceState>,
+    },
+    UserUpdated {
+        user: User,
+    },
+    Presence {
+        user_id: UserId,
+        online: bool,
+    },
+    ChannelCreated {
+        channel: Channel,
+    },
+    ChannelUpdated {
+        channel: Channel,
+    },
+    ChannelDeleted {
+        channel_id: ChannelId,
+    },
+    MessageCreated {
+        message: Message,
+    },
+    MessageUpdated {
+        message: Message,
+    },
+    MessageDeleted {
+        channel_id: ChannelId,
+        message_id: MessageId,
+    },
+    Typing {
+        channel_id: ChannelId,
+        user_id: UserId,
+    },
+    VoiceUpdated {
+        state: VoiceState,
+    },
+    VoiceLeft {
+        user_id: UserId,
+    },
+    /// Answer to `VoiceJoin`. `session` tags all further media signalling.
+    VoiceJoined {
+        session: u64,
+        channel_id: ChannelId,
+        answer: String,
+    },
+    /// Server-side renegotiation; `tracks` is the complete current mapping.
+    VoiceOffer {
+        session: u64,
+        offer: String,
+        tracks: Vec<TrackInfo>,
+    },
+    /// The server dropped our media session.
+    VoiceClosed {
+        session: u64,
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_changes_need_strictly_higher_rank() {
+        use Role::*;
+        assert!(Owner.can_change_role(Member, Admin));
+        assert!(Owner.can_change_role(Admin, Member));
+        assert!(!Admin.can_change_role(Member, Admin));
+        assert!(!Admin.can_change_role(Owner, Member));
+        assert!(!Owner.can_change_role(Member, Owner));
+        assert!(!Member.can_change_role(Member, Member));
+    }
+
+    #[test]
+    fn wire_format_is_tagged() {
+        let json = serde_json::to_string(&ClientCommand::Typing { channel_id: ChannelId(7) }).unwrap();
+        assert_eq!(json, r#"{"op":"typing","channel_id":7}"#);
+        let back: ClientCommand = serde_json::from_str(r#"{"op":"voice_leave"}"#).unwrap();
+        assert!(matches!(back, ClientCommand::VoiceLeave));
+    }
+}

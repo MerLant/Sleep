@@ -1,0 +1,21 @@
+[package]
+name = "sleep-media-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Acoustic echo cancellation. Off by default because the bundled C++ library
+# needs `meson` and `ninja` at build time.
+aec = ["dep:webrtc-audio-processing"]
+
+[dependencies]
+cpal.workspace = true
+nnnoiseless.workspace = true
+opus.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+webrtc-audio-processing = { workspace = true, optional = true }

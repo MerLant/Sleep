@@ -1,0 +1,27 @@
+# Copy to server.toml. Every value shown is the default unless noted.
+
+# HTTP API and WebSocket.
+listen = "0.0.0.0:8080"
+database = "data/sleep.db"
+
+# The first account becomes the owner. After that an invite is required,
+# unless this is true.
+open_registration = false
+session_days = 30
+
+# Serve HTTPS directly. Without it, put a TLS proxy in front for anything
+# beyond localhost: passwords travel in the request body. (Default: absent.)
+# [tls]
+# cert = "/etc/sleep/fullchain.pem"
+# key = "/etc/sleep/privkey.pem"
+
+[media]
+# One UDP port carries all voice and video. Open it in the firewall.
+listen = "0.0.0.0:8081"
+# Addresses clients can reach the UDP port at. Empty = detect the LAN address,
+# which is wrong behind NAT or inside Docker: set the public IP there.
+public_ips = []
+
+[metrics]
+# Prometheus endpoint; keep it off the public interface. (Default: disabled.)
+# listen = "127.0.0.1:9090"

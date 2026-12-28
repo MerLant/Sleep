@@ -1,0 +1,14 @@
+# cp server.example.toml server.toml, set media.public_ips, then:
+# docker compose up -d
+services:
+  sleep:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080/tcp"
+      - "8081:8081/udp"
+    volumes:
+      - ./server.toml:/etc/sleep/server.toml:ro
+      - data:/var/lib/sleep/data
+volumes:
+  data:

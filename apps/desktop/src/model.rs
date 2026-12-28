@@ -1,0 +1,173 @@
+//! What the UI shows. Pure state: server events in, no I/O.
+
+use std::collections::{HashMap, HashSet};
+
+use sleep_protocol::*;
+
+#[derive(Default)]
+pub struct History {
+    pub messages: Vec<Message>,
+    /// The oldest message of the channel is loaded.
+    pub complete: bool,
+    pub loading: bool,
+    pub loaded: bool,
+}
+
+#[derive(Default)]
+pub struct Model {
+    pub me: Option<UserId>,
+    pub users: HashMap<UserId, User>,
+    pub channels: Vec<Channel>,
+    pub online: HashSet<UserId>,
+    pub voice: HashMap<UserId, VoiceState>,
+    pub histories: HashMap<ChannelId, History>,
+    pub speaking: HashSet<UserId>,
+    pub unread: HashSet<ChannelId>,
+}
+
+impl Model {
+    pub fn my_role(&self) -> Role {
+        self.me.and_then(|id| self.users.get(&id)).map_or(Role::Member, |u| u.role)
+    }
+
+    pub fn name(&self, id: UserId) -> &str {
+        self.users.get(&id).map_or("…", |u| &u.display_name)
+    }
+
+    pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.id == id)
+    }
+
+    /// Participants of a voice channel in a stable order.
+    pub fn participants(&self, id: ChannelId) -> Vec<VoiceState> {
+        let mut list: Vec<_> = self.voice.values().filter(|v| v.channel_id == id).copied().collect();
+        list.sort_by_key(|v| v.user_id);
+        list
+    }
+
+    /// Online members first, then alphabetical.
+    pub fn members(&self) -> Vec<&User> {
+        let mut list: Vec<_> = self.users.values().collect();
+        list.sort_by_key(|u| (!self.online.contains(&u.id), u.display_name.to_lowercase(), u.id));
+        list
+    }
+
+    fn put_channel(&mut self, channel: Channel) {
+        self.channels.retain(|c| c.id != channel.id);
+        self.channels.push(channel);
+        self.channels.sort_by_key(|c| (c.position, c.id));
+    }
+
+    /// Every event may arrive twice (snapshot plus queued changes), so all
+    /// updates are idempotent.
+    pub fn apply(&mut self, event: ServerEvent) {
+        match event {
+            ServerEvent::Ready { me, users, channels, online, voice, .. } => {
+                self.me = Some(me);
+                self.users = users.into_iter().map(|u| (u.id, u)).collect();
+                self.channels = channels;
+                self.online = online.into_iter().collect();
+                self.voice = voice.into_iter().map(|v| (v.user_id, v)).collect();
+                self.speaking.clear();
+                // Messages may have been missed while offline: load anew.
+                self.histories.clear();
+            }
+            ServerEvent::UserUpdated { user } => {
+                self.users.insert(user.id, user);
+            }
+            ServerEvent::Presence { user_id, online: true } => {
+                self.online.insert(user_id);
+            }
+            ServerEvent::Presence { user_id, online: false } => {
+                self.online.remove(&user_id);
+            }
+            ServerEvent::ChannelCreated { channel } | ServerEvent::ChannelUpdated { channel } => {
+                self.put_channel(channel)
+            }
+            ServerEvent::ChannelDeleted { channel_id } => {
+                self.channels.retain(|c| c.id != channel_id);
+                self.histories.remove(&channel_id);
+                self.unread.remove(&channel_id);
+            }
+            ServerEvent::MessageCreated { message } => {
+                if Some(message.author_id) != self.me {
+                    self.unread.insert(message.channel_id);
+                }
+                // Without a loaded history the message arrives with the first page.
+                if let Some(h) = self.histories.get_mut(&message.channel_id)
+                    && let Err(at) = h.messages.binary_search_by_key(&message.id, |m| m.id)
+                {
+                    h.messages.insert(at, message);
+                }
+            }
+            ServerEvent::MessageUpdated { message } => {
+                if let Some(h) = self.histories.get_mut(&message.channel_id)
+                    && let Ok(at) = h.messages.binary_search_by_key(&message.id, |m| m.id)
+                {
+                    h.messages[at] = message;
+                }
+            }
+            ServerEvent::MessageDeleted { channel_id, message_id } => {
+                if let Some(h) = self.histories.get_mut(&channel_id) {
+                    h.messages.retain(|m| m.id != message_id);
+                }
+            }
+            ServerEvent::VoiceUpdated { state } => {
+                self.voice.insert(state.user_id, state);
+            }
+            ServerEvent::VoiceLeft { user_id } => {
+                self.voice.remove(&user_id);
+                self.speaking.remove(&user_id);
+            }
+            // Handled by the backend, or transient.
+            ServerEvent::Typing { .. }
+            | ServerEvent::VoiceJoined { .. }
+            | ServerEvent::VoiceOffer { .. }
+            | ServerEvent::VoiceClosed { .. }
+            | ServerEvent::Error { .. } => {}
+        }
+    }
+
+    /// Merges a page of older (or the newest) messages.
+    pub fn add_history(&mut self, channel: ChannelId, page: Vec<Message>) {
+        let h = self.histories.entry(channel).or_default();
+        h.loading = false;
+        h.loaded = true;
+        h.complete |= page.len() < MESSAGE_PAGE as usize;
+        for m in page {
+            if let Err(at) = h.messages.binary_search_by_key(&m.id, |m| m.id) {
+                h.messages.insert(at, m);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(id: i64) -> Message {
+        Message {
+            id: MessageId(id),
+            channel_id: ChannelId(1),
+            author_id: UserId(2),
+            content: id.to_string(),
+            created_at: 0,
+            edited_at: None,
+        }
+    }
+
+    #[test]
+    fn history_and_live_messages_merge_without_duplicates() {
+        let mut m = Model { me: Some(UserId(1)), ..Model::default() };
+        m.histories.insert(ChannelId(1), History::default());
+        m.apply(ServerEvent::MessageCreated { message: message(3) });
+        m.add_history(ChannelId(1), vec![message(1), message(2), message(3)]);
+        m.apply(ServerEvent::MessageCreated { message: message(3) });
+        let h = &m.histories[&ChannelId(1)];
+        assert_eq!(h.messages.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(h.complete && m.unread.contains(&ChannelId(1)));
+        m.apply(ServerEvent::MessageDeleted { channel_id: ChannelId(1), message_id: MessageId(2) });
+        assert_eq!(m.histories[&ChannelId(1)].messages.len(), 2);
+    }
+}
