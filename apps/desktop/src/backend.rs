@@ -2,15 +2,17 @@
 //! [`Command`]s and receives [`Update`]s; neither side ever waits.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
+use sleep_media_audio::Extension;
 use sleep_media_capture::{Source, Target};
-use sleep_media_core::PeerEvent;
+use sleep_media_core::{PeerEvent, local_ip_towards};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -18,6 +20,8 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tracing::{info, warn};
 use url::Url;
 
+use crate::files;
+use crate::plugins::{self, Marker};
 use crate::settings::{self, Settings};
 use crate::voice::{Screen, Voice};
 
@@ -63,6 +67,12 @@ pub enum Command {
     Share(Option<Target>),
     Watch(Option<UserId>),
     Configure(Settings),
+    ListFiles(&'static Extension),
+    AddFiles(&'static Extension, Vec<PathBuf>),
+    RemoveFile(&'static Extension, String),
+    /// Hands a file to its extension.
+    OpenFile(&'static Extension, String),
+    StopSounds,
 }
 
 pub enum Update {
@@ -89,6 +99,8 @@ pub enum Update {
         inputs: Vec<String>,
         outputs: Vec<String>,
     },
+    /// Names of the files kept for an extension.
+    Files(&'static Extension, Vec<String>),
     Sharing(bool),
     ShareEnded(String),
     /// A new picture is waiting in the [`Screen`].
@@ -212,13 +224,23 @@ enum CallError {
 
 /// Results of background work, tagged so that stale ones can be ignored.
 enum Internal {
-    SignedIn { api: Api },
+    SignedIn {
+        api: Api,
+    },
     SignInFailed(String),
     Event(ServerEvent),
     Socket(Option<UnboundedSender<ClientCommand>>),
     Expired,
-    Resolved { channel: ChannelId, result: Result<SocketAddr> },
-    Peer { generation: u64, event: PeerEvent },
+    Resolved {
+        channel: ChannelId,
+        result: Result<SocketAddr>,
+    },
+    Peer {
+        generation: u64,
+        event: PeerEvent,
+    },
+    /// The pause after a lost connection is over.
+    Rejoin(ChannelId),
 }
 
 struct Login {
@@ -241,6 +263,9 @@ struct Actor {
     /// The channel the user wants to be in; survives reconnects.
     wanted: Option<ChannelId>,
     generation: u64,
+    /// When the media connection came up; `None` until then.
+    connected: Option<Instant>,
+    rejoin_pause: Duration,
     screen: Screen,
 }
 
@@ -260,6 +285,8 @@ impl Actor {
             voice: None,
             wanted: None,
             generation: 0,
+            connected: None,
+            rejoin_pause: Duration::ZERO,
             screen,
         }
     }
@@ -363,6 +390,7 @@ impl Actor {
                 },
             ),
             Command::JoinVoice(channel) => {
+                self.rejoin_pause = Duration::ZERO;
                 self.wanted = Some(channel);
                 self.join();
             }
@@ -403,6 +431,42 @@ impl Actor {
             Command::Configure(settings) => {
                 self.settings = settings;
                 self.apply_audio();
+            }
+            Command::ListFiles(extension) => self.files(extension, |_| Ok(())),
+            Command::AddFiles(extension, new) => self.files(extension, move |dir| {
+                // One bad file must not hold up the others.
+                let mut failed = vec![];
+                for file in new {
+                    if let Err(e) = files::add(dir, extension.file_types, &file, |f| extension.check_file(f)) {
+                        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        failed.push(format!("{name}: {e}"));
+                    }
+                }
+                if failed.is_empty() { Ok(()) } else { Err(anyhow!(failed.join("; "))) }
+            }),
+            Command::RemoveFile(extension, name) => {
+                self.files(extension, move |dir| files::remove(dir, extension.file_types, &name));
+            }
+            Command::OpenFile(extension, name) => {
+                let Some(player) = self.voice.as_ref().and_then(Voice::player) else { return };
+                let path = match files::directory(extension) {
+                    Ok(dir) => dir.join(&name),
+                    Err(e) => return self.notice(e.to_string()),
+                };
+                player.open_file(extension.id, path.clone());
+                // A node cannot report a bad file, and one put into the folder
+                // by hand has never been checked.
+                let updates = self.updates.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = extension.check_file(&path) {
+                        let _ = updates.send(Update::Notice(format!("{name}: {e}")));
+                    }
+                });
+            }
+            Command::StopSounds => {
+                if let Some(player) = self.voice.as_ref().and_then(Voice::player) {
+                    player.stop();
+                }
             }
         }
     }
@@ -491,6 +555,9 @@ impl Actor {
             Internal::Resolved { channel, result } => self.start_voice(channel, result),
             Internal::Peer { generation, event } if generation == self.generation => self.peer_event(event),
             Internal::Peer { .. } => {}
+            // Unless the user has left or something else has rejoined.
+            Internal::Rejoin(channel) if self.wanted == Some(channel) && self.voice.is_none() => self.join(),
+            Internal::Rejoin(_) => {}
         }
     }
 
@@ -546,7 +613,7 @@ impl Actor {
             let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']).to_owned();
             let port = base.port_or_known_default().unwrap_or(443);
             let result = match tokio::net::lookup_host((host, port)).await {
-                Ok(mut found) => found.next().context("адрес сервера не найден"),
+                Ok(found) => media_address(found.collect()).context("адрес сервера не найден"),
                 Err(e) => Err(e.into()),
             };
             let _ = internal.send(Internal::Resolved { channel, result });
@@ -561,6 +628,7 @@ impl Actor {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();
+        Marker::Running.set(&plugins::in_use(&self.settings));
         let started = server.and_then(|server| {
             Voice::start(
                 server,
@@ -575,10 +643,12 @@ impl Actor {
         match started {
             Ok((voice, offer)) => {
                 self.generation = generation;
+                self.connected = None;
                 self.voice = Some(voice);
                 self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer });
             }
             Err(e) => {
+                Marker::Running.set(&[]);
                 self.wanted = None;
                 self.update(Update::Voice(None));
                 self.notice(format!("Не удалось войти в канал: {e:#}"));
@@ -589,6 +659,7 @@ impl Actor {
     fn end_voice(&mut self) {
         self.generation = 0;
         if self.voice.take().is_some() {
+            Marker::Running.set(&[]);
             self.update(Update::Sharing(false));
         }
         self.update(Update::Voice(None));
@@ -597,7 +668,10 @@ impl Actor {
     fn peer_event(&mut self, event: PeerEvent) {
         let Some(voice) = &mut self.voice else { return };
         match event {
-            PeerEvent::Connected => self.update(Update::VoiceConnected),
+            PeerEvent::Connected => {
+                self.connected = Some(Instant::now());
+                self.update(Update::VoiceConnected);
+            }
             PeerEvent::Answer(answer) => {
                 if let Some(session) = voice.session {
                     self.to_server(ClientCommand::VoiceAnswer { session, answer });
@@ -609,16 +683,45 @@ impl Actor {
             PeerEvent::Closed(reason) => {
                 // A network change (Wi-Fi switch, sleep) lands here: rejoin.
                 warn!("media connection closed: {reason}");
-                self.join();
+                let Some(channel) = self.wanted else { return };
+                let lasted = self.connected.map(|at| at.elapsed());
+                if lasted.is_none() && self.rejoin_pause.is_zero() {
+                    self.notice("Нет связи с голосовым сервером, пробую ещё раз");
+                }
+                let pause = next_pause(self.rejoin_pause, lasted);
+                self.rejoin_pause = pause;
+                // Closes the devices for the time of the pause.
+                self.end_voice();
+                self.update(Update::Voice(Some(channel)));
+                let internal = self.internal.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(pause).await;
+                    let _ = internal.send(Internal::Rejoin(channel));
+                });
             }
         }
+    }
+
+    /// Works on an extension's files off the main loop, then shows them.
+    fn files(&self, extension: &'static Extension, change: impl FnOnce(&Path) -> Result<()> + Send + 'static) {
+        let updates = self.updates.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = files::directory(extension).and_then(|dir| {
+                let changed = change(&dir);
+                let _ = updates.send(Update::Files(extension, files::list(&dir, extension.file_types)));
+                changed
+            });
+            if let Err(e) = result {
+                let _ = updates.send(Update::Notice(e.to_string()));
+            }
+        });
     }
 
     fn audio_settings(&self) -> sleep_media_audio::Settings {
         sleep_media_audio::Settings {
             input: self.settings.input_device.clone(),
             output: self.settings.output_device.clone(),
-            noise_suppression: self.settings.noise_suppression,
+            extensions: self.settings.active_extensions(),
             muted: self.muted || self.deafened,
             deafened: self.deafened,
         }
@@ -626,6 +729,7 @@ impl Actor {
 
     fn apply_audio(&self) {
         if let Some(v) = &self.voice {
+            Marker::Running.set(&plugins::in_use(&self.settings));
             v.configure_audio(self.audio_settings());
         }
     }
@@ -656,6 +760,25 @@ impl Actor {
         self.update(Update::Sharing(sharing));
         self.announce();
     }
+}
+
+/// The pause before rejoining. A call that worked for a while is resumed
+/// quickly; failing attempts, each of which opens the audio devices, get
+/// rarer.
+fn next_pause(previous: Duration, lasted: Option<Duration>) -> Duration {
+    const FIRST: Duration = Duration::from_secs(1);
+    if lasted.is_some_and(|l| l > Duration::from_secs(10)) {
+        return FIRST;
+    }
+    (previous * 2).clamp(FIRST, Duration::from_secs(30))
+}
+
+/// Which of the server's addresses to use for media. A server listens on IPv4
+/// unless configured otherwise, while `localhost` often means `::1` first.
+fn media_address(mut found: Vec<SocketAddr>) -> Option<SocketAddr> {
+    found.sort_by_key(SocketAddr::is_ipv6);
+    let reachable = found.iter().copied().find(|a| local_ip_towards(*a).is_ok());
+    reachable.or(found.first().copied())
 }
 
 /// Keeps the WebSocket open, reconnecting with growing pauses.
@@ -730,5 +853,29 @@ mod tests {
         let ok = |s: &str| check_transport(&parse_server(s).unwrap()).is_ok();
         assert!(ok("http://localhost:8080") && ok("http://192.168.1.5") && ok("chat.example.org"));
         assert!(!ok("http://chat.example.org") && !ok("http://8.8.8.8"));
+    }
+
+    #[test]
+    fn media_prefers_ipv4() {
+        let v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let v6: SocketAddr = "[::1]:8080".parse().unwrap();
+        assert_eq!(media_address(vec![v6, v4]), Some(v4));
+        assert_eq!(media_address(vec![v6]), Some(v6));
+        assert_eq!(media_address(vec![]), None);
+    }
+
+    #[test]
+    fn failing_attempts_get_rarer() {
+        let mut pause = Duration::ZERO;
+        let seconds: Vec<u64> = (0..7)
+            .map(|_| {
+                pause = next_pause(pause, None);
+                pause.as_secs()
+            })
+            .collect();
+        assert_eq!(seconds, [1, 2, 4, 8, 16, 30, 30]);
+        // Up for a moment only is still failing; a real call starts over.
+        assert_eq!(next_pause(pause, Some(Duration::from_secs(2))).as_secs(), 30);
+        assert_eq!(next_pause(pause, Some(Duration::from_secs(60))).as_secs(), 1);
     }
 }

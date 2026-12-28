@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -6,11 +7,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
+use sleep_plugin::{Block, soft_clip};
 use tracing::{debug, error, warn};
 
 use crate::device::{Input, Output, open_input, open_output};
-use crate::dsp::{Denoiser, EchoCanceller, Gate, Resampler, soft_clip};
+use crate::dsp::{EchoCanceller, Resampler};
+use crate::extension::{Active, GATE, RNNOISE};
 use crate::jitter::{JitterBuffer, Playout};
+use crate::pipeline::Pipeline;
 use crate::{AudioError, CHUNK, FRAME, SAMPLE_RATE};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -24,14 +28,16 @@ const MAX_DECODED: usize = 5760;
 pub struct Settings {
     pub input: Option<String>,
     pub output: Option<String>,
-    pub noise_suppression: bool,
+    /// The nodes to run, in this order.
+    pub extensions: Vec<Active>,
     pub muted: bool,
     pub deafened: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { input: None, output: None, noise_suppression: true, muted: false, deafened: false }
+        let extensions = [RNNOISE, GATE].map(|id| Active { id: id.into(), values: Default::default() }).into();
+        Self { input: None, output: None, extensions, muted: false, deafened: false }
     }
 }
 
@@ -43,6 +49,8 @@ pub enum AudioEvent {
     Speaking { source: Option<i64>, speaking: bool },
     /// The device could not be opened; the engine keeps retrying.
     DeviceError(String),
+    /// A node stopped working; the signal now passes it by.
+    NodeError(String),
 }
 
 enum Control {
@@ -50,6 +58,8 @@ enum Control {
     Packet { source: i64, time: u64, data: Arc<[u8]> },
     Gain { source: i64, gain: f32 },
     Remove(i64),
+    OpenFile { id: String, path: PathBuf },
+    StopSounds,
     Stop,
 }
 
@@ -62,11 +72,11 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// `on_event` runs on the audio thread and must not block.
     pub fn start(settings: Settings, on_event: impl FnMut(AudioEvent) + Send + 'static) -> Result<Self, AudioError> {
-        let encoder = Uplink::new()?;
+        let uplink = Uplink::new(&settings)?;
         let (control, inbox) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("audio".into())
-            .spawn(move || Worker::new(settings, encoder, Box::new(on_event)).run(&inbox))
+            .spawn(move || Worker::new(settings, uplink, Box::new(on_event)).run(&inbox))
             .map_err(|_| AudioError::NoDevice("audio thread"))?;
         Ok(Self { control, thread: Some(thread) })
     }
@@ -84,8 +94,28 @@ impl AudioEngine {
         let _ = self.control.send(Control::Gain { source, gain });
     }
 
+    pub fn player(&self) -> Player {
+        Player(self.control.clone())
+    }
+
     pub fn remove(&self, source: i64) {
         let _ = self.control.send(Control::Remove(source));
+    }
+}
+
+/// Starts sounds in the engine it came from; cheap to clone.
+#[derive(Clone)]
+pub struct Player(mpsc::Sender<Control>);
+
+impl Player {
+    /// Hands a file to an extension. Ignored while the extension is off or
+    /// the user is muted.
+    pub fn open_file(&self, id: &str, path: PathBuf) {
+        let _ = self.0.send(Control::OpenFile { id: id.into(), path });
+    }
+
+    pub fn stop(&self) {
+        let _ = self.0.send(Control::StopSounds);
     }
 }
 
@@ -101,17 +131,18 @@ impl Drop for AudioEngine {
 /// Microphone samples in, Opus packets out.
 struct Uplink {
     encoder: Encoder,
-    denoiser: Denoiser,
-    gate: Gate,
+    pipeline: Pipeline,
+    muted: bool,
     frame: Vec<f32>,
-    /// Whether any chunk of the current frame passed the gate.
-    open: bool,
+    /// What the blocks of the current frame asked for together.
+    flags: u32,
     time: u64,
-    was_open: bool,
+    was_sending: bool,
+    music: bool,
 }
 
 impl Uplink {
-    fn new() -> Result<Self, AudioError> {
+    fn new(settings: &Settings) -> Result<Self, AudioError> {
         let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)?;
         encoder.set_bitrate(Bitrate::Bits(VOICE_BITRATE))?;
         encoder.set_signal(Signal::Voice)?;
@@ -120,28 +151,46 @@ impl Uplink {
         encoder.set_packet_loss_perc(5)?;
         Ok(Self {
             encoder,
-            denoiser: Denoiser::new(),
-            gate: Gate::default(),
+            pipeline: Pipeline::new(&settings.extensions),
+            muted: settings.muted,
             frame: Vec::with_capacity(FRAME),
-            open: false,
+            flags: 0,
             time: 0,
-            was_open: false,
+            was_sending: false,
+            music: false,
         })
     }
 
+    fn configure(&mut self, settings: &Settings) {
+        self.muted = settings.muted;
+        self.pipeline.configure(&settings.extensions);
+        if self.muted {
+            self.pipeline.stop();
+        }
+    }
+
     /// Processes one 10 ms chunk; every second call may emit a packet.
-    fn push(&mut self, chunk: &mut [f32], settings: &Settings, emit: &mut dyn FnMut(AudioEvent)) {
-        let speech = self.denoiser.process(chunk, settings.noise_suppression);
-        self.open |= self.gate.update(speech) && !settings.muted;
-        self.frame.extend_from_slice(chunk);
+    fn push(&mut self, chunk: &[f32; CHUNK], emit: &mut dyn FnMut(AudioEvent)) {
+        let block = self.pipeline.process(chunk, |e| emit(AudioEvent::NodeError(e)));
+        self.flags |= block.flags;
+        self.frame.extend_from_slice(&block.samples[0]);
         if self.frame.len() < FRAME {
             return;
         }
-        if self.open != self.was_open {
-            self.was_open = self.open;
-            emit(AudioEvent::Speaking { source: None, speaking: self.open });
+        // Muting is decided here, where no node can get around it.
+        let sending = self.flags & Block::ACTIVE != 0 && !self.muted;
+        let music = self.flags & Block::MUSIC != 0;
+        if music != self.music {
+            self.music = music;
+            if let Err(e) = self.encoder.set_signal(if music { Signal::Music } else { Signal::Voice }) {
+                warn!("opus signal type: {e}");
+            }
         }
-        if self.open {
+        if sending != self.was_sending {
+            self.was_sending = sending;
+            emit(AudioEvent::Speaking { source: None, speaking: sending });
+        }
+        if sending {
             match self.encoder.encode_vec_float(&self.frame, 1275) {
                 Ok(data) => emit(AudioEvent::Packet { time: self.time, data: data.into() }),
                 Err(e) => warn!("opus encode: {e}"),
@@ -150,7 +199,7 @@ impl Uplink {
         // The clock runs through silence, so receivers see pauses as pauses.
         self.time += FRAME as u64;
         self.frame.clear();
-        self.open = false;
+        self.flags = 0;
     }
 }
 
@@ -306,7 +355,7 @@ impl Worker {
                 self.capture(input, resampler);
             }
             if let Some((output, resampler)) = &mut devices.output {
-                self.render(output, resampler);
+                self.render(output, resampler, devices.input.is_none());
             }
         }
     }
@@ -316,6 +365,7 @@ impl Worker {
         match control {
             Control::Settings(new) => {
                 let reopen = new.input != self.settings.input || new.output != self.settings.output;
+                self.uplink.configure(&new);
                 self.settings = new;
                 return reopen;
             }
@@ -337,6 +387,12 @@ impl Worker {
             Control::Remove(source) => {
                 self.voices.remove(&source);
             }
+            Control::OpenFile { id, path } => {
+                if !self.settings.muted {
+                    self.uplink.pipeline.open_file(&id, path);
+                }
+            }
+            Control::StopSounds => self.uplink.pipeline.stop(),
             Control::Stop => {}
         }
         false
@@ -356,12 +412,14 @@ impl Worker {
         let whole = self.captured.len() / CHUNK * CHUNK;
         for chunk in self.captured[..whole].as_chunks_mut::<CHUNK>().0 {
             self.echo.captured(chunk);
-            self.uplink.push(chunk, &self.settings, &mut self.emit);
+            self.uplink.push(chunk, &mut self.emit);
         }
         self.captured.drain(..whole);
     }
 
-    fn render(&mut self, output: &mut Output, resampler: &mut Resampler) {
+    /// `silent`: there is no microphone, so the speakers' clock drives the
+    /// uplink, and sounds of plugins can still be heard by others.
+    fn render(&mut self, output: &mut Output, resampler: &mut Resampler, silent: bool) {
         // Keep two device blocks (at least 20 ms) queued: one being played and
         // one to survive a late wakeup of this thread.
         let block = output.block.load(Ordering::Relaxed);
@@ -374,6 +432,10 @@ impl Worker {
                     (self.emit)(AudioEvent::Speaking { source: Some(*source), speaking: voice.speaking });
                 }
             }
+            if silent {
+                self.uplink.push(&[0.0; CHUNK], &mut self.emit);
+            }
+            self.uplink.pipeline.monitor(&mut mix);
             if self.settings.deafened {
                 mix.fill(0.0);
             }
@@ -394,19 +456,19 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{BEEPER, beeper};
 
     /// Encoder → lossy "network" → jitter buffer → decoder, without devices.
     #[test]
     fn speech_path_survives_loss() {
-        let settings = Settings { noise_suppression: false, ..Settings::default() };
-        let mut uplink = Uplink::new().unwrap();
+        let settings = Settings { extensions: vec![], ..Settings::default() };
+        let mut uplink = Uplink::new(&settings).unwrap();
         let mut packets = vec![];
         for i in 0..200u32 {
-            let mut chunk: Vec<f32> = (0..CHUNK as u32)
-                .map(|n| ((i * CHUNK as u32 + n) as f32 * 300.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3)
-                .collect();
-            uplink.gate.hold = 10; // a sine is not speech; force the gate open
-            uplink.push(&mut chunk, &settings, &mut |e| {
+            let chunk: [f32; CHUNK] = std::array::from_fn(|n| {
+                ((i as usize * CHUNK + n) as f32 * 300.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3
+            });
+            uplink.push(&chunk, &mut |e| {
                 if let AudioEvent::Packet { time, data } = e {
                     packets.push((time, data));
                 }
@@ -436,14 +498,85 @@ mod tests {
 
     #[test]
     fn muting_stops_packets_but_not_the_clock() {
-        let mut uplink = Uplink::new().unwrap();
+        let mut uplink = Uplink::new(&Settings { muted: true, extensions: vec![], ..Settings::default() }).unwrap();
         let mut sent = 0;
-        let muted = Settings { muted: true, ..Settings::default() };
         for _ in 0..20 {
-            uplink.gate.hold = 10;
-            uplink.push(&mut [0.1; CHUNK], &muted, &mut |e| sent += i32::from(matches!(e, AudioEvent::Packet { .. })));
+            uplink.push(&[0.1; CHUNK], &mut |e| sent += i32::from(matches!(e, AudioEvent::Packet { .. })));
         }
         assert_eq!(sent, 0);
         assert_eq!(uplink.time, 10 * FRAME as u64);
+    }
+
+    fn with_beeper(level: f32, muted: bool) -> Settings {
+        let gate = Active { id: GATE.into(), values: Default::default() };
+        Settings { extensions: vec![gate, beeper(level, 1.0)], muted, ..Settings::default() }
+    }
+
+    fn beeping(level: f32, file: &str) -> Uplink {
+        let mut uplink = Uplink::new(&with_beeper(level, false)).unwrap();
+        uplink.pipeline = uplink.pipeline.ready();
+        uplink.pipeline.open_file(BEEPER, file.into());
+        uplink
+    }
+
+    /// The gate is closed, and the microphone is noisy: others must hear the
+    /// clip and only the clip.
+    #[test]
+    fn a_sound_is_sent_without_speech_and_without_microphone_noise() {
+        let mut uplink = beeping(0.0, "/0-100");
+        let (mut packets, mut speaking) = (vec![], vec![]);
+        let mut seed = 1u32;
+        for _ in 0..200 {
+            let noise: [f32; CHUNK] = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as f32 / 655_360.0 - 0.05
+            });
+            uplink.push(&noise, &mut |e| match e {
+                AudioEvent::Packet { data, .. } => packets.push(data),
+                AudioEvent::Speaking { speaking: s, .. } => speaking.push(s),
+                _ => {}
+            });
+        }
+        assert_eq!(packets.len(), 50);
+        assert_eq!(speaking, [true, false]);
+        let mut decoder = Decoder::new(SAMPLE_RATE, Channels::Mono).unwrap();
+        let mut pcm = [0.0; FRAME];
+        for p in packets {
+            decoder.decode_float(&p, &mut pcm, false).unwrap();
+            assert!(pcm.iter().all(|s| s.abs() < 1e-3));
+        }
+    }
+
+    #[test]
+    fn a_sound_arrives_at_its_own_pitch_and_level() {
+        let mut uplink = beeping(30.0, "/440-100");
+        let mut decoder = Decoder::new(SAMPLE_RATE, Channels::Mono).unwrap();
+        let mut heard = vec![];
+        for _ in 0..100 {
+            uplink.push(&[0.0; CHUNK], &mut |e| {
+                if let AudioEvent::Packet { data, .. } = e {
+                    let mut pcm = [0.0; FRAME];
+                    decoder.decode_float(&data, &mut pcm, false).unwrap();
+                    heard.extend(pcm);
+                }
+            });
+        }
+        let body = &heard[heard.len() / 4..];
+        let rms = (body.iter().map(|s| s * s).sum::<f32>() / body.len() as f32).sqrt();
+        assert!((rms - 0.212).abs() < 0.02, "level {rms}");
+        let crossings = body.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32;
+        let hz = crossings * 48_000.0 / body.len() as f32;
+        assert!((hz - 440.0).abs() < 5.0, "pitch {hz}");
+    }
+
+    #[test]
+    fn muting_silences_sounds() {
+        let mut uplink = beeping(30.0, "/440-100");
+        uplink.configure(&with_beeper(30.0, true));
+        let mut sent = 0;
+        for _ in 0..20 {
+            uplink.push(&[0.0; CHUNK], &mut |e| sent += i32::from(matches!(e, AudioEvent::Packet { .. })));
+        }
+        assert_eq!(sent, 0);
     }
 }

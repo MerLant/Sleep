@@ -17,6 +17,7 @@ macro_rules! icons {
     };
 }
 icons!(
+    "arrow-down",
     "arrow-up",
     "hash",
     "headphone-off",
@@ -27,9 +28,11 @@ icons!(
     "monitor-off",
     "monitor-up",
     "moon",
+    "music",
     "phone-off",
     "plus",
     "settings",
+    "square",
     "trash",
     "user-plus",
     "volume-2",

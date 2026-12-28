@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use sleep_media_audio::{AudioEngine, AudioEvent};
+use sleep_media_audio::{AudioEngine, AudioEvent, Player};
 use sleep_media_capture::{Capture, Event as CaptureEvent, Target};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
 use sleep_media_video::{BgraFrame, Decoder, Encoder, EncoderConfig, Picture, fit, suggested_bitrate};
@@ -87,6 +87,9 @@ impl Voice {
             AudioEvent::DeviceError(e) => {
                 let _ = to_ui.send(Update::Notice(format!("Звук: {e}")));
             }
+            AudioEvent::NodeError(e) => {
+                let _ = to_ui.send(Update::Notice(format!("Отключилось: {e}")));
+            }
         })?;
         let voice = Self {
             channel,
@@ -137,6 +140,10 @@ impl Voice {
                 }
             }
         }
+    }
+
+    pub fn player(&self) -> Option<Player> {
+        self.audio.as_ref().map(AudioEngine::player)
     }
 
     pub fn configure_audio(&self, settings: sleep_media_audio::Settings) {

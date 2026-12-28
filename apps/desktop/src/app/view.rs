@@ -7,6 +7,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Sizable};
+use sleep_media_audio::{Control, Extension, Place};
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, section};
 
@@ -309,12 +310,18 @@ impl AppView {
                         .flex_1()
                         .min_w_0()
                         .child(if voice.connected {
-                            div().text_color(color::voice()).child("В голосовом канале")
+                            div().text_color(color::voice()).child("На связи")
                         } else {
                             div().text_color(color::moon()).child("Подключение…")
                         })
                         .child(div().truncate().text_xs().text_color(color::muted()).child(name)),
                 )
+                .children(self.settings.with_files().into_iter().map(|extension| {
+                    icon_button(extension.id, "music", extension.name).on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_files(extension);
+                        cx.notify();
+                    }))
+                }))
                 .child(if voice.sharing {
                     icon_button("share", "monitor-off", "Остановить демонстрацию").danger().on_click(cx.listener(
                         |this, _, _, cx| {
@@ -389,6 +396,10 @@ impl AppView {
         let body = match (self.center, self.watching) {
             (Center::Settings, _) => self.settings_view(cx).into_any_element(),
             (Center::SharePicker, _) => self.picker_view(cx).into_any_element(),
+            (Center::Files(id), _) => match Extension::find(id) {
+                Some(extension) => self.files_view(extension, cx).into_any_element(),
+                None => self.chat_view(cx).into_any_element(),
+            },
             (Center::Chat, Some(user)) => self.screen_view(user, cx).into_any_element(),
             (Center::Chat, None) => self.chat_view(cx).into_any_element(),
         };
@@ -614,13 +625,8 @@ impl AppView {
                 .gap_6()
                 .child(self.device_group("Микрофон", true, cx))
                 .child(self.device_group("Динамики", false, cx))
-                .child(Switch::new("noise").checked(self.settings.noise_suppression).label("Подавлять шум").on_click(
-                    cx.listener(|this, on: &bool, _, cx| {
-                        this.settings.noise_suppression = *on;
-                        this.save_settings();
-                        cx.notify();
-                    }),
-                ))
+                .child(self.pipeline_group(cx))
+                .child(self.plugins_group(cx))
                 .child(
                     div()
                         .flex()
@@ -640,6 +646,278 @@ impl AppView {
                     ),
                 ),
         )
+    }
+
+    /// Everything between the microphone and the channel, in order.
+    fn pipeline_group(&self, cx: &mut Cx) -> impl IntoElement {
+        let slots = &self.settings.extensions;
+        let shown: Vec<_> = slots.iter().enumerate().filter_map(|(i, s)| Some((i, self.settings.usable(s)?))).collect();
+        let rows: Vec<_> = shown
+            .iter()
+            .enumerate()
+            .map(|(row, &(i, extension))| {
+                let on = slots[i].on;
+                let arrow = |id, name, tooltip, row: Option<usize>| {
+                    let to = row.and_then(|r| shown.get(r)).map(|(i, _)| *i);
+                    icon_button((id, i), name, tooltip).small().disabled(to.is_none()).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(to) = to {
+                                this.move_extension(i, to);
+                                cx.notify();
+                            }
+                        },
+                    ))
+                };
+                let warning = self.settings.misplaced(i).then(|| {
+                    let text = match extension.place {
+                        Place::AfterGate => "Стоит до «Только голос»: слышно, только пока вы говорите",
+                        _ => "Стоит после «Только голос»: обычно это место раньше",
+                    };
+                    div().text_xs().text_color(color::moon()).child(text)
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(color::raised())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(Switch::new(("extension", i)).checked(on).on_click(cx.listener(
+                                move |this, on: &bool, _, cx| {
+                                    this.switch_extension(i, *on);
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(extension.name)
+                                    .child(div().text_xs().text_color(color::muted()).child(extension.about))
+                                    .children(warning),
+                            )
+                            .child(arrow("extension-up", "arrow-up", "Раньше", row.checked_sub(1)))
+                            .child(arrow("extension-down", "arrow-down", "Позже", Some(row + 1))),
+                    )
+                    .children((on && !extension.params.is_empty()).then(|| self.params(i, extension, cx)))
+            })
+            .collect();
+        div().flex().flex_col().gap_2().child(section("От микрофона до канала")).children(rows).child(
+            div()
+                .text_xs()
+                .text_color(color::muted())
+                .child("Выполняется сверху вниз, меняется сразу. Выключенный микрофон глушит всё"),
+        )
+    }
+
+    fn plugins_group(&self, cx: &mut Cx) -> impl IntoElement {
+        let rows: Vec<_> = self
+            .plugins
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let allowed = self.settings.plugins.contains(name);
+                let asking = self.trusting.as_ref() == Some(name);
+                let (about, tone) = if asking {
+                    (
+                        "Плагин получит доступ ко всему: файлам, аккаунту, разговорам. \
+                         Включайте, только если доверяете автору",
+                        color::moon(),
+                    )
+                } else if allowed {
+                    ("Работает с полным доступом к компьютеру", color::muted())
+                } else {
+                    ("Не запущен", color::muted())
+                };
+                let target = name.clone();
+                let button = if allowed {
+                    Button::new(("plugin", i)).small().outline().label("Выключить").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.forbid_plugin(&target);
+                            cx.notify();
+                        },
+                    ))
+                } else {
+                    let button = Button::new(("plugin", i)).small();
+                    let button = if asking {
+                        button.danger().label("Доверяю, включить")
+                    } else {
+                        button.outline().label("Включить")
+                    };
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.allow_plugin(target.clone(), cx);
+                        cx.notify();
+                    }))
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(color::raised())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(name.clone())
+                            .child(div().text_xs().text_color(tone).child(about)),
+                    )
+                    .child(button)
+            })
+            .collect();
+        let none = rows
+            .is_empty()
+            .then(|| div().text_xs().text_color(color::muted()).child("Положите папку с плагином в папку плагинов"));
+        div().flex().flex_col().gap_2().child(section("Плагины")).children(rows).children(none).child(
+            div().flex().child(
+                Button::new("plugins-folder")
+                    .small()
+                    .outline()
+                    .label("Открыть папку плагинов")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
+            ),
+        )
+    }
+
+    /// Controls for the parameters an extension declares.
+    fn params(&self, index: usize, extension: &'static Extension, cx: &mut Cx) -> Div {
+        let values = &self.settings.extensions[index].values;
+        let rows: Vec<_> = extension
+            .params
+            .iter()
+            .enumerate()
+            .map(|(n, param)| {
+                let value = param.repair(values.get(param.id).copied());
+                let id = index * 100 + n;
+                let control = match param.control {
+                    Control::Switch => Switch::new(("param", id))
+                        .small()
+                        .checked(value != 0.0)
+                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                            this.set_value(index, param, f32::from(*on));
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    Control::Range { min, max, step, unit } => {
+                        let button = |name, label, to: f32, usable| {
+                            Button::new((name, id)).xsmall().outline().label(label).disabled(!usable).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_value(index, param, to);
+                                    cx.notify();
+                                }),
+                            )
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(button("less", "−", value - step, value > min))
+                            .child(div().w(px(56.0)).text_center().child(format!("{value:.0} {unit}")))
+                            .child(button("more", "+", value + step, value < max))
+                            .into_any_element()
+                    }
+                };
+                div().flex().items_center().justify_between().text_xs().child(param.name).child(control)
+            })
+            .collect();
+        div().flex().flex_col().gap_2().children(rows)
+    }
+
+    fn files_view(&self, extension: &'static Extension, cx: &mut Cx) -> impl IntoElement {
+        let quiet = self.muted || self.deafened;
+        let hint = if self.voice.as_ref().is_none_or(|v| !v.connected) {
+            Some("Зайдите в голосовой канал, чтобы включать звуки")
+        } else if !self.settings.is_on(extension.id) {
+            Some("Узел выключен в настройках")
+        } else if quiet {
+            Some("Микрофон выключен: звуки тоже не слышны")
+        } else {
+            None
+        };
+        let files: Vec<_> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
+                let (play, remove) = (file.clone(), file.clone());
+                let label = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned();
+                let sure = self.removing.as_ref() == Some(file);
+                let bin = icon_button(("file-remove", i), "trash", if sure { "Точно удалить?" } else { "Удалить" });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Button::new(("file", i)).outline().label(label).disabled(hint.is_some()).on_click(
+                        cx.listener(move |this, _, _, _| this.backend.send(Command::OpenFile(extension, play.clone()))),
+                    ))
+                    .child(if sure { bin.danger() } else { bin }.small().on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.remove_file(extension, remove.clone());
+                            cx.notify();
+                        },
+                    )))
+            })
+            .collect();
+        let body = if files.is_empty() {
+            empty("Файлов пока нет", format!("Подходят {}", extension.file_types.join(", "))).into_any_element()
+        } else {
+            div()
+                .id("files")
+                .size_full()
+                .overflow_y_scroll()
+                .p_5()
+                .flex()
+                .flex_wrap()
+                .content_start()
+                .gap_3()
+                .children(files)
+                .into_any_element()
+        };
+        let params = self.settings.extensions.iter().position(|s| s.id == extension.id);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.header(extension.name, Some(self.close_button(cx))))
+            .children(hint.map(|h| div().px_5().pt_3().text_xs().text_color(color::moon()).child(h)))
+            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_none()
+                    .p_4()
+                    .border_t_1()
+                    .border_color(color::line())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children(params.map(|i| self.params(i, extension, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("file-add")
+                                    .icon(icon("plus"))
+                                    .label("Добавить файлы")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.add_files(extension, cx))),
+                            )
+                            .child(
+                                Button::new("sound-stop")
+                                    .icon(icon("square"))
+                                    .label("Остановить всё")
+                                    .disabled(hint.is_some())
+                                    .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::StopSounds))),
+                            ),
+                    ),
+            )
     }
 
     fn device_group(&self, title: &'static str, input: bool, cx: &mut Cx) -> impl IntoElement {

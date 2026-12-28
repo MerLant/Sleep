@@ -8,8 +8,9 @@ mod view;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext, Context, Entity, ListAlignment, ListState, Subscription, Task, Window, px};
+use gpui::{AppContext, Context, Entity, ListAlignment, ListState, PathPromptOptions, Subscription, Task, Window, px};
 use gpui_component::input::{InputEvent, InputState};
+use sleep_media_audio::{Extension, Param};
 use sleep_media_capture::{Source, Target};
 use sleep_media_video::Picture;
 use sleep_protocol::*;
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::backend::{Backend, Command, Credentials, Update};
 use crate::model::Model;
+use crate::plugins;
 use crate::settings::Settings;
 
 #[derive(PartialEq)]
@@ -32,6 +34,8 @@ enum Center {
     Chat,
     Settings,
     SharePicker,
+    /// The files of the extension with this id.
+    Files(&'static str),
 }
 
 struct Fields {
@@ -86,6 +90,13 @@ pub struct AppView {
     #[cfg(not(target_os = "macos"))]
     image: Option<std::sync::Arc<gpui::RenderImage>>,
     devices: (Vec<String>, Vec<String>),
+    files: Vec<String>,
+    /// First click on a sound's bin; the second one deletes.
+    removing: Option<String>,
+    /// Folders with a plugin, allowed to run or not.
+    plugins: Vec<String>,
+    /// The plugin whose warning is shown; the next click allows it.
+    trusting: Option<String>,
 
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
@@ -97,6 +108,7 @@ const TYPING_EVERY: Duration = Duration::from_secs(3);
 impl AppView {
     pub fn new(
         settings: Settings,
+        notices: Vec<String>,
         backend: Backend,
         mut updates: UnboundedReceiver<Update>,
         window: &mut Window,
@@ -159,7 +171,7 @@ impl AppView {
         #[cfg(debug_assertions)]
         script::start(window, cx);
         backend.send(Command::Resume { server: settings.server.clone() });
-        Self {
+        let mut view = Self {
             backend,
             settings,
             model: Model::default(),
@@ -189,9 +201,17 @@ impl AppView {
             #[cfg(not(target_os = "macos"))]
             image: None,
             devices: (vec![], vec![]),
+            files: vec![],
+            removing: None,
+            plugins: vec![],
+            trusting: None,
             _subscriptions: subscriptions,
             _updates: updates,
+        };
+        if !notices.is_empty() {
+            view.notify(notices.join("\n"), cx);
         }
+        view
     }
 
     // ---- backend → UI ----
@@ -249,6 +269,11 @@ impl AppView {
                 }
             }
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
+            Update::Files(extension, files) => {
+                if self.center == Center::Files(extension.id) {
+                    self.files = files;
+                }
+            }
             Update::Sources(sources) => self.sources = Some(sources),
             Update::Sharing(sharing) => {
                 if let Some(v) = &mut self.voice {
@@ -523,8 +548,99 @@ impl AppView {
         }
     }
 
+    fn switch_extension(&mut self, index: usize, on: bool) {
+        self.settings.extensions[index].on = on;
+        self.save_settings();
+    }
+
+    fn move_extension(&mut self, from: usize, to: usize) {
+        self.settings.extensions.swap(from, to);
+        self.save_settings();
+    }
+
+    fn set_value(&mut self, index: usize, param: &Param, value: f32) {
+        let values = &mut self.settings.extensions[index].values;
+        values.insert(param.id.into(), param.repair(Some(value)));
+        self.save_settings();
+    }
+
+    // ---- plugins ----
+
+    fn allow_plugin(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.trusting.as_ref() != Some(&name) {
+            self.trusting = Some(name);
+            return;
+        }
+        self.trusting = None;
+        match plugins::load(&name) {
+            Ok(()) => {
+                self.settings.plugins.push(name);
+                self.settings.complete_extensions();
+                self.save_settings();
+            }
+            Err(e) => self.notify(format!("Плагин «{name}» не загрузился: {e}"), cx),
+        }
+    }
+
+    /// Its nodes stop at once; the library stays in memory until exit.
+    fn forbid_plugin(&mut self, name: &str) {
+        self.settings.plugins.retain(|p| p != name);
+        self.save_settings();
+    }
+
+    fn open_plugins_folder(&mut self, cx: &mut Context<Self>) {
+        let opened = plugins::directory().and_then(|dir| {
+            std::fs::create_dir_all(&dir)?;
+            Ok(dir)
+        });
+        match opened {
+            Ok(dir) => cx.open_with_system(&dir),
+            Err(e) => self.notify(format!("Папка плагинов: {e}"), cx),
+        }
+    }
+
+    // ---- files of extensions ----
+
+    fn toggle_files(&mut self, extension: &'static Extension) {
+        self.removing = None;
+        if self.center == Center::Files(extension.id) {
+            self.center = Center::Chat;
+        } else {
+            self.center = Center::Files(extension.id);
+            self.files.clear();
+            self.backend.send(Command::ListFiles(extension));
+        }
+    }
+
+    fn add_files(&mut self, extension: &'static Extension, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Добавить".into()),
+        });
+        let backend = self.backend.clone();
+        cx.spawn(async move |_, _| {
+            if let Ok(Ok(Some(files))) = chosen.await {
+                backend.send(Command::AddFiles(extension, files));
+            }
+        })
+        .detach();
+    }
+
+    fn remove_file(&mut self, extension: &'static Extension, name: String) {
+        if self.removing.as_ref() == Some(&name) {
+            self.removing = None;
+            self.backend.send(Command::RemoveFile(extension, name));
+        } else {
+            self.removing = Some(name);
+        }
+    }
+
     fn open_settings(&mut self) {
         self.backend.send(Command::ListDevices);
+        self.plugins = plugins::list();
+        self.trusting = None;
         self.center = Center::Settings;
     }
 }

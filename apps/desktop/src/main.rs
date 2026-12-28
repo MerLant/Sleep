@@ -3,7 +3,9 @@
 mod app;
 mod assets;
 mod backend;
+mod files;
 mod model;
+mod plugins;
 mod settings;
 mod voice;
 
@@ -17,12 +19,15 @@ fn main() -> Result<()> {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,sleep=info,sleep_desktop=info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let settings = settings::Settings::load();
+    let mut settings = settings::Settings::load();
+    let notices = plugins::start(&mut settings);
     let (backend, updates) = backend::Backend::start(settings.clone())?;
 
     gpui_platform::application().with_assets(assets::Assets).run(move |cx| {
         gpui_component::init(cx);
         sleep_ui::apply_theme(cx);
+        // A proper exit: whatever plugins ran did no harm.
+        cx.on_app_quit(|_| async { plugins::Marker::Running.set(&[]) }).detach();
         // One window: closing it quits, on macOS too.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -37,7 +42,7 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| app::AppView::new(settings, backend, updates, window, cx));
+            let view = cx.new(|cx| app::AppView::new(settings, notices, backend, updates, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         });
         cx.spawn(async move |cx| {

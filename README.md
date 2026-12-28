@@ -41,7 +41,10 @@ scripts/bundle-macos.sh
 | `crates/auth` | Argon2id, токены |
 | `crates/media-core` | Настройка str0m, UDP, клиентская сторона WebRTC |
 | `crates/media-sfu` | Пересылка кадров между участниками |
-| `crates/media-audio` | cpal, RNNoise, Opus, джиттер-буфер |
+| `crates/media-audio` | cpal, узлы (RNNoise, gate, плагины), Opus, джиттер-буфер |
+| `crates/plugin` | API плагинов: трейт `Node`, заголовок для C |
+| `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
+| `plugins/soundpad` | Плагин: саундпад |
 | `crates/media-video` | H.264: VideoToolbox, OpenH264 |
 | `crates/media-capture` | Захват экрана через pinray |
 | `crates/ui` | Палитра и элементы интерфейса |
@@ -71,6 +74,37 @@ scripts/bundle-macos.sh
 cargo run --release -p sleep-desktop --features aec
 ```
 
+### Звук: узлы и плагины
+
+Между микрофоном и Opus стоит цепочка узлов, порядок задаёт пользователь в настройках:
+
+```
+микрофон → RNNoise → «Только голос» → саундпад → … → Opus → сервер
+```
+
+Все узлы, встроенные и чужие, работают по одному интерфейсу: получают блок в 10 мс (48 кГц, один или два канала) и меняют его на месте. У каждой дорожки свои экземпляры узлов; пока дорожка одна — микрофон, моно. Выключение микрофона решается после цепочки, узел его не обойдёт.
+
+**Плагин** — папка в `sleep/plugins` рядом с настройками, в ней библиотека `plugin.dylib`, `plugin.so` или `plugin.dll` и всё, что ей нужно. Это нативный код в процессе клиента: он может всё то же, что и клиент, поэтому запускается только после согласия в настройках. Если клиент закрылся аварийно, пока плагин работал, при следующем запуске плагин выключен.
+
+- На C, C++, Swift: [`sleep_plugin.h`](crates/plugin/include/sleep_plugin.h), пример — [`gain.c`](crates/plugin/examples/gain.c).
+- На Rust: трейт `Node` и макрос `export_plugins!` из `crates/plugin`, пример — [`plugins/soundpad`](plugins/soundpad/src/lib.rs).
+
+Плагин может попросить у пользователя файлы. Клиент хранит их копии в `sleep/files/<id>`, показывает кнопками и по нажатию передаёт плагину путь.
+
+**Саундпад** включает в канал звуки до минуты (mp3, wav, ogg, flac, m4a):
+
+```bash
+scripts/install-plugin.sh soundpad
+```
+
+[GigaEdge Enhance](https://github.com/salute-developers/giga-edge-enhance) (MIT) — нейросетевое шумоподавление и выравнивание громкости. Скрипт скачивает библиотеку и модель, собирает плагин и кладёт его в папку плагинов:
+
+```bash
+scripts/install-gigaedge.sh
+```
+
+Есть сборки для macOS и Linux x86_64; проверено на macOS arm64.
+
 ## Проверка
 
 ```bash
@@ -81,6 +115,12 @@ cargo test --workspace
 
 ```bash
 cargo test -p sleep-media-video --release -- --ignored --nocapture
+```
+
+Скорость и качество GigaEdge (после `scripts/install-gigaedge.sh`):
+
+```bash
+cargo test -p sleep-plugin-gigaedge --release -- --ignored --nocapture
 ```
 
 Собеседник-бот, который гудит и показывает тестовую картинку (токен выдаёт `POST /api/v1/auth/login`):

@@ -1,8 +1,7 @@
-use nnnoiseless::DenoiseState;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler as _};
 
-use crate::{AudioError, CHUNK, SAMPLE_RATE};
+use crate::{AudioError, SAMPLE_RATE};
 
 /// Streaming mono resampler; a plain copy when the rates match.
 pub struct Resampler {
@@ -51,63 +50,6 @@ impl Resampler {
     }
 }
 
-/// RNNoise. Always runs, because its speech probability drives the gate.
-pub struct Denoiser {
-    state: Box<DenoiseState<'static>>,
-    input: [f32; CHUNK],
-    output: [f32; CHUNK],
-}
-
-impl Denoiser {
-    pub fn new() -> Self {
-        Self { state: DenoiseState::new(), input: [0.0; CHUNK], output: [0.0; CHUNK] }
-    }
-
-    /// Returns the probability of speech; replaces `chunk` when `apply`.
-    pub fn process(&mut self, chunk: &mut [f32], apply: bool) -> f32 {
-        // RNNoise was trained on 16-bit sample values.
-        for (i, s) in self.input.iter_mut().zip(chunk.iter()) {
-            *i = s * 32768.0;
-        }
-        let speech = self.state.process_frame(&mut self.output, &self.input);
-        if apply {
-            for (s, o) in chunk.iter_mut().zip(&self.output) {
-                *s = o / 32768.0;
-            }
-        }
-        speech
-    }
-}
-
-/// Voice activity gate: opens at once, closes after a hangover so word
-/// endings are not clipped.
-#[derive(Default)]
-pub struct Gate {
-    pub(crate) hold: u32,
-}
-
-impl Gate {
-    const OPEN_AT: f32 = 0.6;
-    /// 300 ms of chunks.
-    const HANGOVER: u32 = 30;
-
-    pub fn update(&mut self, speech: f32) -> bool {
-        self.hold = if speech >= Self::OPEN_AT { Self::HANGOVER } else { self.hold.saturating_sub(1) };
-        self.hold > 0
-    }
-}
-
-/// Transparent below 0.8, then bends smoothly towards 1.0, so several loud
-/// speakers do not produce hard clipping.
-pub fn soft_clip(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
-    let a = x.abs();
-    if a <= KNEE {
-        return x;
-    }
-    x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
-}
-
 /// Echo canceller front end; a no-op without the `aec` feature.
 pub struct EchoCanceller {
     #[cfg(feature = "aec")]
@@ -126,7 +68,7 @@ impl EchoCanceller {
     }
     pub fn played(&mut self, chunk: &[f32]) {
         if let Some(p) = &mut self.inner {
-            let mut copy = [0.0; CHUNK];
+            let mut copy = [0.0; crate::CHUNK];
             copy.copy_from_slice(chunk);
             let _ = p.process_render_frame([&mut copy[..]]);
         }
@@ -169,21 +111,5 @@ mod tests {
             let hz = crossings * to as f32 / body.len() as f32;
             assert!((hz - 440.0).abs() < 4.0, "{from}->{to}: {hz} Hz");
         }
-    }
-
-    #[test]
-    fn soft_clip_is_transparent_then_bounded() {
-        assert_eq!(soft_clip(0.5), 0.5);
-        assert!(soft_clip(4.0) <= 1.0 && soft_clip(-4.0) >= -1.0);
-        assert!(soft_clip(0.9) < soft_clip(1.2));
-    }
-
-    #[test]
-    fn gate_holds_then_closes() {
-        let mut g = Gate::default();
-        assert!(!g.update(0.1));
-        assert!(g.update(0.9));
-        let open = (0..100).take_while(|_| g.update(0.0)).count();
-        assert_eq!(open as u32, Gate::HANGOVER - 1);
     }
 }

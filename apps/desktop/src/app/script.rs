@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use gpui::{Context, Window};
+use sleep_media_audio::Extension;
 use sleep_protocol::ChannelKind;
 
 use super::{AppView, Center};
@@ -48,6 +49,33 @@ impl AppView {
                 }
             }
             ("settings", _) => self.open_settings(),
+            // `extension:1` switches the second row, `extension-up:1` moves it up.
+            ("extension", i) => {
+                if let Some(i) = i.parse().ok().filter(|i| *i < self.settings.extensions.len()) {
+                    self.switch_extension(i, !self.settings.extensions[i].on);
+                }
+            }
+            ("extension-up", i) => {
+                if let Some(i) = i.parse().ok().filter(|i| (1..self.settings.extensions.len()).contains(i)) {
+                    self.move_extension(i, i - 1);
+                }
+            }
+            // Twice in a row, like the button: the first click shows the warning.
+            ("plugin", name) => self.allow_plugin(name.to_owned(), cx),
+            ("quit", _) => cx.quit(),
+            // `files:soundpad` opens its files, `file:soundpad/a.mp3` clicks one.
+            ("files", id) => {
+                if let Some(extension) = Extension::find(id) {
+                    self.toggle_files(extension);
+                }
+            }
+            ("file", path) => {
+                if let Some((extension, name)) =
+                    path.split_once('/').and_then(|(id, name)| Some((Extension::find(id)?, name)))
+                {
+                    self.backend.send(Command::OpenFile(extension, name.to_owned()));
+                }
+            }
             ("chat", _) => self.center = Center::Chat,
             ("mute", _) => self.toggle_muted(),
             ("invite", _) => self.backend.send(Command::CreateInvite),
