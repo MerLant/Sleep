@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["apps/*", "crates/*", "plugins/*"]
 # Plugins may depend on one system, so they are built one by one: see
-# scripts/install-plugin.sh. `cargo test --workspace` covers them, too.
+# apps/plugin-tool. `cargo test --workspace` covers them, too.
 default-members = ["apps/*", "crates/*"]
 
 [workspace.package]
@@ -16,6 +16,7 @@ sleep-protocol = { path = "crates/protocol" }
 sleep-storage = { path = "crates/storage" }
 sleep-auth = { path = "crates/auth" }
 sleep-plugin = { path = "crates/plugin" }
+sleep-plugin-package = { path = "crates/plugin-package" }
 sleep-media-core = { path = "crates/media-core" }
 sleep-media-sfu = { path = "crates/media-sfu" }
 sleep-media-audio = { path = "crates/media-audio" }
@@ -68,6 +69,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 turn-client-proto = "0.8"
 turn-server-proto = "0.8"
 url = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 block2 = "0.6"
 dispatch2 = "0.3"

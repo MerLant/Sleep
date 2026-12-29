@@ -5,6 +5,41 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[package.metadata.sleep]
+name = "GigaEdge Enhance"
+about = "Нейросетевое шумоподавление и выравнивание громкости"
+platforms = ["macos", "linux-x86_64"]
+
+# The official library build and the `quality48` model (MIT, Sber).
+[[package.metadata.sleep.files]]
+url = "https://huggingface.co/ai-sage/GigaEdge-Enhance/resolve/f1553bd1859bcef52d0037a0ebe4d17da293548e/quality48/onnx/model.onnx"
+sha256 = "ff227f44600ca71fb54b4902c5ebe698ce812a110c2d4b400f96d959a69dde85"
+to = "quality48/model.onnx"
+
+[[package.metadata.sleep.files]]
+platform = "macos-aarch64"
+url = "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-macos-arm64-onnx-v1.0.0.zip"
+sha256 = "762fe6369b8f82bc268b03aa123d89e69b4c342b6339a22ac6003ced3cf880c9"
+unzip = { "lib" = "lib", "share/licenses" = "licenses" }
+# Link-time files: the versioned ONNX Runtime is the one loaded.
+skip = ["lib/cmake", "lib/libonnxruntime.dylib"]
+
+[[package.metadata.sleep.files]]
+platform = "macos-x86_64"
+url = "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-macos-x86_64-onnx-v1.0.0.zip"
+sha256 = "52f80015f0be6861ddea077084d06798b3a52ff7962ec60249b0c22851cf841d"
+unzip = { "lib" = "lib", "share/licenses" = "licenses" }
+# Link-time files: the versioned ONNX Runtime is the one loaded.
+skip = ["lib/cmake", "lib/libonnxruntime.dylib"]
+
+[[package.metadata.sleep.files]]
+platform = "linux-x86_64"
+url = "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-linux-onnx-v1.0.0.zip"
+sha256 = "6836dc410d757eb7409dec477a85491c23cb2d2e26f2a24df41cfdb1ab5ee91b"
+unzip = { "lib" = "lib", "share/licenses" = "licenses" }
+# Link-time files: the versioned ONNX Runtime is the one loaded.
+skip = ["lib/cmake", "lib/libonnxruntime.dylib"]
+
 [lib]
 crate-type = ["cdylib"]
 

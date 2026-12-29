@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[package.metadata.sleep]
+name = "Саундпад"
+about = "Включает звуки в голосовой канал"
+
 [lib]
 crate-type = ["cdylib"]
 

@@ -23,7 +23,14 @@ fn main() -> Result<()> {
     let notices = plugins::start(&mut settings);
     let (backend, updates) = backend::Backend::start(settings.clone())?;
 
-    gpui_platform::application().with_assets(assets::Assets).run(move |cx| {
+    let application = gpui_platform::application().with_assets(assets::Assets);
+    // Files opened with Sleep in the system's file manager.
+    let (opened, files) = tokio::sync::mpsc::unbounded_channel();
+    application.on_open_urls(move |urls| {
+        let files = urls.iter().filter_map(|u| url::Url::parse(u).ok()?.to_file_path().ok()).collect();
+        let _ = opened.send(files);
+    });
+    application.run(move |cx| {
         // GPUI would go on without a window that anyone can see.
         if cx.compositor_name() == "headless" {
             eprintln!("Sleep не нашёл Wayland. На Linux нужен сеанс Wayland, X11 не поддерживается");
@@ -47,7 +54,7 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| app::AppView::new(settings, notices, backend, updates, window, cx));
+            let view = cx.new(|cx| app::AppView::new(settings, notices, backend, updates, files, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         });
         cx.spawn(async move |cx| {

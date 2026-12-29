@@ -2,7 +2,7 @@
 //! as a plugin: neural noise suppression and loudness normalisation.
 //!
 //! The vendor's library and model lie next to the plugin and are opened when
-//! a node is created. `scripts/install-gigaedge.sh` puts everything in place.
+//! a node is created. `cargo plugin build gigaedge` fetches and packs them.
 
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -319,7 +319,7 @@ mod tests {
     }
 
     fn installed() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/gigaedge")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/plugins/gigaedge")
     }
 
     /// Runs `seconds` of `signal` through `node`; returns the output, the
@@ -339,7 +339,7 @@ mod tests {
         (out, total / chunks as u32, worst)
     }
 
-    /// Needs `scripts/install-gigaedge.sh`:
+    /// Needs `cargo plugin build gigaedge`:
     /// `cargo test -p sleep-plugin-gigaedge --release -- --ignored --nocapture`
     #[test]
     #[ignore = "needs the GigaEdge library"]

@@ -46,6 +46,8 @@ scripts/bundle-macos.sh
 | `crates/media-sfu` | Пересылка кадров между участниками |
 | `crates/media-audio` | cpal, узлы (RNNoise, gate, эквалайзер, плагины), Opus, джиттер-буфер |
 | `crates/plugin` | API плагинов: звук (`Node`), захват экрана (`screen`) и видеокодек (`codec`), заголовки для C |
+| `crates/plugin-package` | Файл `.sleepplugin`: упаковка, проверка, распаковка |
+| `apps/plugin-tool` | Команда `cargo plugin`: сборка плагинов в один файл |
 | `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
 | `plugins/soundpad` | Плагин: саундпад |
 | `plugins/level` | Плагин: одинаковая громкость собеседников |
@@ -59,7 +61,7 @@ scripts/bundle-macos.sh
 
 Решения, которые не видны из кода сразу:
 
-- **Системное — в плагинах.** Код под одну систему живёт в `plugins/` и собирается отдельно, скриптом `scripts/install-plugin.sh`. Обычный `cargo build` собирает только клиент, сервер и общие крейты.
+- **Системное — в плагинах.** Код под одну систему живёт в `plugins/` и собирается отдельно, командой `cargo plugin`. Обычный `cargo build` собирает только клиент, сервер и общие крейты.
 - **SDP без коллизий.** Клиент делает единственный offer при входе в канал, все следующие — сервер.
 - **Экран по запросу.** SFU шлёт видео только тем, кто открыл просмотр, и начинает с ключевого кадра.
 - **Медиа в своём потоке** со своим рантаймом: нагрузка на API не задерживает голос.
@@ -91,31 +93,11 @@ cargo run --release -p sleep-desktop --features aec
 
 Своего видео у клиента нет: чтобы смотреть чужой экран, нужен плагин с кодеком, чтобы показывать свой — ещё и плагин захвата. Без них клиент подскажет, что установить.
 
-На Mac:
-
-```bash
-scripts/install-plugin.sh screencapturekit
-```
-
-```bash
-scripts/install-plugin.sh videotoolbox
-```
-
-На Linux:
-
-```bash
-scripts/install-plugin.sh pinray
-```
-
-```bash
-scripts/install-plugin.sh openh264
-```
+На Mac нужны `screencapturekit` и `videotoolbox`, на Linux и Windows — `pinray` и `openh264`. Как их собрать и поставить, написано в разделе [«Плагины»](#плагины).
 
 `openh264` работает на процессоре, реально примерно до 1080p30.
 
-На Windows нужны те же плагины, что на Linux, но скрипт установки её пока не поддерживает.
-
-После этого плагины нужно включить в настройках. Плагин может уметь только кодировать или только декодировать. Если подходящих несколько, для каждого дела берётся тот, что включён последним.
+Плагин может уметь только кодировать или только декодировать. Если подходящих несколько, для каждого дела берётся тот, что включён последним.
 
 Формат кадров согласуется при запуске захвата: клиент перечисляет, что умеет читать кодировщик, а плагин захвата выбирает. С VideoToolbox система сама уменьшает кадр до нужного размера и переводит в NV12, а кодировщик читает его прямо из видеопамяти. OpenH264 получает BGRA в обычной памяти.
 
@@ -124,13 +106,13 @@ scripts/install-plugin.sh openh264
 Проверить кодек без сервера: пример показывает тестовое видео через плагин или из памяти и меняет размер на ходу (параметры описаны в [`player.rs`](apps/desktop/examples/player.rs)):
 
 ```bash
-cargo run --release -p sleep-desktop --example player -- "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
+cargo run --release -p sleep-desktop --example player -- target/plugins/videotoolbox
 ```
 
 Частота кадров и нагрузка захвата вместе с кодированием:
 
 ```bash
-cargo run --release -p sleep-media-capture --example probe -- "$HOME/Library/Application Support/sleep/plugins/screencapturekit" "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
+cargo run --release -p sleep-media-capture --example probe -- target/plugins/screencapturekit target/plugins/videotoolbox
 ```
 
 ### Звук: узлы и плагины
@@ -146,32 +128,64 @@ cargo run --release -p sleep-media-capture --example probe -- "$HOME/Library/App
 
 Все узлы, встроенные и чужие, работают по одному интерфейсу: получают блок в 10 мс (48 кГц, один или два канала) и меняют его на месте. У каждой дорожки — микрофона и каждого собеседника — свои экземпляры узлов; пока все дорожки моно. «Только голос» и источники звука вроде саундпада доступны только микрофону. Выключение микрофона решается после цепочки, узел его не обойдёт.
 
-**Плагин** — папка в `sleep/plugins` рядом с настройками, в ней библиотека `plugin.dylib`, `plugin.so` или `plugin.dll` и всё, что ей нужно. Это нативный код в процессе клиента: он может всё то же, что и клиент, поэтому запускается только после согласия в настройках. Если клиент закрылся аварийно, пока плагин работал, при следующем запуске плагин выключен.
+Плагин может попросить у пользователя файлы. Клиент хранит их копии в `sleep/files/<id>`, показывает кнопками и по нажатию передаёт плагину путь.
+
+**Саундпад** (`soundpad`) включает в канал звуки до минуты (mp3, wav, ogg, flac, m4a).
+
+**Ровная громкость** (`level`) приводит голоса собеседников к одной громкости (ITU-R BS.1770, по умолчанию −20 LUFS). Меряет только речь, поэтому шум в паузах не раздувается, а крики и громкие звуки прижимает сразу.
+
+[GigaEdge Enhance](https://github.com/salute-developers/giga-edge-enhance) (`gigaedge`, MIT) — нейросетевое шумоподавление и выравнивание громкости. Библиотека и модель скачиваются при сборке плагина. Есть сборки для macOS и Linux x86_64; проверено на macOS arm64.
+
+### Плагины
+
+Плагин — один файл `.sleepplugin`. Перетащите его в окно Sleep или нажмите «Установить из файла…» в настройках; на macOS собранное приложение открывает его и двойным кликом. Клиент проверит, подходит ли файл системе, спросит согласия, установит и включит плагин. Перезапуск нужен, только если обновляется уже загруженный плагин: клиент предложит его сам.
+
+Плагин — это нативный код в процессе клиента: он может всё то же, что и клиент, поэтому запускается только после согласия. Если клиент закрылся аварийно, пока плагин работал, при следующем запуске плагин выключен.
+
+Собрать все плагины, подходящие этой системе, в `dist/`:
+
+```bash
+cargo plugin build
+```
+
+Или один:
+
+```bash
+cargo plugin build soundpad
+```
+
+В одном файле могут лежать сборки для нескольких систем. Каждая собирается на своей, потом они объединяются:
+
+```bash
+cargo plugin merge mac/soundpad.sleepplugin linux/soundpad.sleepplugin
+```
+
+#### Свой плагин
 
 - На C, C++, Swift: [`sleep_plugin.h`](crates/plugin/include/sleep_plugin.h), пример — [`gain.c`](crates/plugin/examples/gain.c).
 - На Rust: трейт `Node` и макрос `export_plugins!` из `crates/plugin`, пример — [`plugins/soundpad`](plugins/soundpad/src/lib.rs).
 
-Плагин может попросить у пользователя файлы. Клиент хранит их копии в `sleep/files/<id>`, показывает кнопками и по нажатию передаёт плагину путь.
+Плагину на Rust нужны `crate-type = ["cdylib"]` и описание в `Cargo.toml`; `cargo plugin build ПАПКА` соберёт его и вне этого репозитория:
 
-**Саундпад** включает в канал звуки до минуты (mp3, wav, ogg, flac, m4a):
-
-```bash
-scripts/install-plugin.sh soundpad
+```toml
+[package.metadata.sleep]
+name = "Саундпад"
+about = "Включает звуки в голосовой канал"
+# Необязательно: platforms = ["macos", "linux-x86_64"] и files — что скачать
+# и положить рядом, пример в plugins/gigaedge.
 ```
 
-**Ровная громкость** приводит голоса собеседников к одной громкости (ITU-R BS.1770, по умолчанию −20 LUFS). Меряет только речь, поэтому шум в паузах не раздувается, а крики и громкие звуки прижимает сразу:
+Плагин на другом языке собирается чем угодно, а потом папка упаковывается командой `cargo plugin pack ПАПКА`:
 
-```bash
-scripts/install-plugin.sh level
+```
+plugin.toml                 id, name, version, about
+macos-aarch64/plugin.dylib  сборка и файлы только для неё
+linux-x86_64/plugin.so
+windows-x86_64/plugin.dll
+common/                     файлы для всех систем, необязательно
 ```
 
-[GigaEdge Enhance](https://github.com/salute-developers/giga-edge-enhance) (MIT) — нейросетевое шумоподавление и выравнивание громкости. Скрипт скачивает библиотеку и модель, собирает плагин и кладёт его в папку плагинов:
-
-```bash
-scripts/install-gigaedge.sh
-```
-
-Есть сборки для macOS и Linux x86_64; проверено на macOS arm64.
+При установке нужная сборка и `common/` оказываются в одной папке, `sleep/plugins/<id>` рядом с настройками.
 
 ## Проверка
 
@@ -185,7 +199,7 @@ cargo test --workspace
 cargo test -p sleep-plugin-videotoolbox --release -- --ignored --nocapture
 ```
 
-Скорость и качество GigaEdge (после `scripts/install-gigaedge.sh`):
+Скорость и качество GigaEdge (после `cargo plugin build gigaedge`):
 
 ```bash
 cargo test -p sleep-plugin-gigaedge --release -- --ignored --nocapture
@@ -194,7 +208,7 @@ cargo test -p sleep-plugin-gigaedge --release -- --ignored --nocapture
 Собеседник-бот, который гудит и показывает тестовую картинку (токен выдаёт `POST /api/v1/auth/login`):
 
 ```bash
-cargo run -p sleep-desktop --example bot -- 127.0.0.1:8080 ТОКЕН "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
+cargo run -p sleep-desktop --example bot -- 127.0.0.1:8080 ТОКЕН target/plugins/videotoolbox
 ```
 
 `SLEEP_PROFILE=имя` запускает клиент с отдельными настройками и аккаунтом, `SLEEP_TOKEN` входит без системной связки ключей.

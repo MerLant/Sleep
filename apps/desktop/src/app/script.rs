@@ -1,9 +1,10 @@
 //! Debug builds only: `SLEEP_SCRIPT="join,watch,settings"` performs UI actions
 //! one after another, two seconds apart, through the handlers buttons use.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui::{Context, Window};
+use gpui::{Context, ExternalPaths, FileDropEvent, PlatformInput, Window};
 use sleep_media_audio::{Extension, Track};
 use sleep_protocol::ChannelKind;
 
@@ -63,6 +64,19 @@ impl AppView {
             // Twice in a row, like the button: the first click shows the warning.
             ("plugin", name) => self.allow_plugin(name.to_owned(), cx),
             ("plugin-off", name) => self.forbid_plugin(name),
+            // Drops a file onto the window; `accept` agrees to install it.
+            ("drop", path) => {
+                let position = window.viewport_size().center();
+                let paths = ExternalPaths([PathBuf::from(path)].into_iter().collect());
+                // Later: the handler wants the view, which is in use now.
+                window.defer(cx, move |window, cx| {
+                    for event in [FileDropEvent::Entered { position, paths }, FileDropEvent::Submit { position }] {
+                        window.dispatch_event(PlatformInput::FileDrop(event), cx);
+                    }
+                });
+            }
+            ("accept", _) => self.accept_plugin(cx),
+            ("restart", _) => cx.restart(),
             ("quit", _) => cx.quit(),
             // `files:soundpad` opens its files, `file:soundpad/a.mp3` clicks one.
             ("files", id) => {

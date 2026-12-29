@@ -19,6 +19,7 @@ sleep-media-core.workspace = true
 sleep-media-audio.workspace = true
 sleep-media-video.workspace = true
 sleep-media-capture.workspace = true
+sleep-plugin-package.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
 gpui.workspace = true

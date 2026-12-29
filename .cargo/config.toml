@@ -1,0 +1,3 @@
+# `cargo plugin build soundpad` makes dist/soundpad.sleepplugin.
+[alias]
+plugin = "run --quiet -p sleep-plugin-tool --"

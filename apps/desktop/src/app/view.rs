@@ -2,7 +2,9 @@
 
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
-use gpui::{AnyElement, ClipboardItem, Context, Div, FontWeight, SharedString, Stateful, Window, div, list, px};
+use gpui::{
+    AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, SharedString, Stateful, Window, div, list, px,
+};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::switch::Switch;
@@ -16,6 +18,9 @@ use crate::backend::Command;
 use crate::settings::Quality;
 
 type Cx<'a> = Context<'a, AppView>;
+
+const TRUST: &str = "Плагин получит доступ ко всему: файлам, аккаунту, разговорам. \
+                     Включайте, только если доверяете автору";
 
 /// Messages of one author closer than this share a header.
 const GROUP_MS: i64 = 5 * 60 * 1000;
@@ -33,8 +38,18 @@ impl Render for AppView {
                 .child(self.members_view())
                 .into_any_element(),
         };
-        div().size_full().relative().bg(color::ground()).text_color(color::text()).text_sm().child(content).children(
-            self.notice.clone().map(|text| {
+        div()
+            .id("window")
+            .size_full()
+            .relative()
+            .bg(color::ground())
+            .text_color(color::text())
+            .text_sm()
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.6))
+            .on_drop(cx.listener(Self::drop_files))
+            .child(content)
+            .children(self.plugin_dialog(cx))
+            .children(self.notice.clone().map(|text| {
                 div().absolute().bottom_5().left_0().right_0().flex().justify_center().child(
                     div()
                         .max_w(px(520.0))
@@ -47,8 +62,7 @@ impl Render for AppView {
                         .bg(color::raised())
                         .child(text),
                 )
-            }),
-        )
+            }))
     }
 }
 
@@ -101,6 +115,82 @@ impl AppView {
                         })),
                 ),
         )
+    }
+
+    // ---- over everything ----
+
+    fn drop_files(&mut self, files: &ExternalPaths, _: &mut Window, cx: &mut Cx) {
+        self.open_plugin_files(files.paths().to_vec(), cx);
+    }
+
+    /// Asks about a plugin file, then about a restart if one is needed.
+    fn plugin_dialog(&self, cx: &mut Cx) -> Option<Div> {
+        let muted = |text: String| div().text_color(color::muted()).child(text);
+        let title = |text: String| div().text_lg().font_weight(FontWeight::SEMIBOLD).child(text);
+        let card = div()
+            .w(px(420.0))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded_lg()
+            .shadow_lg()
+            .border_1()
+            .border_color(color::line())
+            .bg(color::panel());
+        let buttons = div().pt_2().flex().justify_end().gap_2();
+        let card = if let Some(name) = &self.installing {
+            card.child(title(format!("Устанавливаю «{name}»…")))
+        } else if let Some(offer) = self.offers.front() {
+            let manifest = &offer.package.manifest;
+            let (question, version, yes) = match &offer.installed {
+                Some(old) => ("Обновить", format!("{old} → {}", manifest.version), "Доверяю, обновить"),
+                None => ("Установить", format!("Версия {}", manifest.version), "Доверяю, установить"),
+            };
+            card.child(title(format!("{question} плагин «{}»?", manifest.name)))
+                .children((!manifest.about.is_empty()).then(|| div().child(manifest.about.clone())))
+                .child(muted(version))
+                .child(div().text_color(color::moon()).child(TRUST))
+                .child(
+                    buttons
+                        .child(Button::new("plugin-no").outline().label("Отмена").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.offers.pop_front();
+                                cx.notify();
+                            },
+                        )))
+                        .child(Button::new("plugin-yes").primary().label(yes).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.accept_plugin(cx);
+                                cx.notify();
+                            },
+                        ))),
+                )
+        } else if self.restarting {
+            let about = if self.voice.is_some() {
+                "Новая версия плагина заработает после перезапуска. Вы выйдете из голосового канала"
+            } else {
+                "Новая версия плагина заработает после перезапуска"
+            };
+            card.child(title("Перезапустить Sleep?".into())).child(muted(about.into())).child(
+                buttons
+                    .child(Button::new("restart-later").outline().label("Позже").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.restarting = false;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        Button::new("restart-now").primary().label("Перезапустить").on_click(|_, _, cx| cx.restart()),
+                    ),
+            )
+        } else {
+            return None;
+        };
+        // It covers the window, so it has to take files, too.
+        let shade =
+            div().absolute().inset_0().occlude().bg(gpui::black().opacity(0.5)).on_drop(cx.listener(Self::drop_files));
+        Some(shade.flex().items_center().justify_center().child(card))
     }
 
     // ---- left: channels, voice, me ----
@@ -739,20 +829,21 @@ impl AppView {
             .plugins
             .iter()
             .enumerate()
-            .map(|(i, name)| {
+            .map(|(i, plugin)| {
+                let name = &plugin.folder;
                 let allowed = self.settings.plugins.contains(name);
                 let asking = self.trusting.as_ref() == Some(name);
                 let (about, tone) = if asking {
-                    (
-                        "Плагин получит доступ ко всему: файлам, аккаунту, разговорам. \
-                         Включайте, только если доверяете автору",
-                        color::moon(),
-                    )
+                    (TRUST, color::moon())
+                } else if self.updated.contains(name) {
+                    ("Новая версия заработает после перезапуска", color::moon())
                 } else if allowed {
                     ("Работает с полным доступом к компьютеру", color::muted())
                 } else {
                     ("Не запущен", color::muted())
                 };
+                let description = (!plugin.about.is_empty())
+                    .then(|| div().text_xs().text_color(color::muted()).child(plugin.about.clone()));
                 let target = name.clone();
                 let button = if allowed {
                     Button::new(("plugin", i)).small().outline().label("Выключить").on_click(cx.listener(
@@ -785,24 +876,49 @@ impl AppView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(name.clone())
+                            .child(plugin.title.clone())
+                            .children(description)
                             .child(div().text_xs().text_color(tone).child(about)),
                     )
                     .child(button)
             })
             .collect();
-        let none = rows
-            .is_empty()
-            .then(|| div().text_xs().text_color(color::muted()).child("Положите папку с плагином в папку плагинов"));
-        div().flex().flex_col().gap_2().child(section("Плагины")).children(rows).children(none).child(
-            div().flex().child(
-                Button::new("plugins-folder")
-                    .small()
-                    .outline()
-                    .label("Открыть папку плагинов")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
-            ),
-        )
+        let hint = "Чтобы установить или обновить плагин, перетащите его файл .sleepplugin в окно Sleep";
+        let restart = (!self.updated.is_empty()).then(|| {
+            Button::new("plugins-restart").small().primary().label("Перезапустить Sleep").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.restarting = true;
+                    cx.notify();
+                },
+            ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section("Плагины"))
+            .children(rows)
+            .child(div().text_xs().text_color(color::muted()).child(hint))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(restart)
+                    .child(
+                        Button::new("plugins-install")
+                            .small()
+                            .outline()
+                            .label("Установить из файла…")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_plugin_files(cx))),
+                    )
+                    .child(
+                        Button::new("plugins-folder")
+                            .small()
+                            .outline()
+                            .label("Открыть папку плагинов")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
+                    ),
+            )
     }
 
     /// Controls for the parameters an extension declares.

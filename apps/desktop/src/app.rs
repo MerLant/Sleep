@@ -5,7 +5,8 @@
 mod script;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,12 +102,21 @@ pub struct AppView {
     /// First click on a sound's bin; the second one deletes.
     removing: Option<String>,
     /// Folders with a plugin, allowed to run or not.
-    plugins: Vec<String>,
+    plugins: Vec<plugins::Installed>,
     /// The plugin whose warning is shown; the next click allows it.
     trusting: Option<String>,
+    /// Plugin files that wait for an answer; the first one is asked about.
+    offers: VecDeque<plugins::Offer>,
+    /// Name of the plugin that is being unpacked.
+    installing: Option<String>,
+    /// Folders of the plugins whose new version waits for a restart.
+    updated: Vec<String>,
+    /// The restart is being offered.
+    restarting: bool,
 
     _subscriptions: Vec<Subscription>,
     _updates: Task<()>,
+    _opened: Task<()>,
 }
 
 const TYPING_SHOWN: Duration = Duration::from_secs(5);
@@ -118,6 +128,7 @@ impl AppView {
         notices: Vec<String>,
         backend: Backend,
         mut updates: UnboundedReceiver<Update>,
+        mut opened: UnboundedReceiver<Vec<PathBuf>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -162,6 +173,14 @@ impl AppView {
                     cx.notify();
                 });
                 if applied.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let opened = cx.spawn(async move |this, cx| {
+            while let Some(files) = opened.recv().await {
+                if this.update(cx, |this, cx| this.open_plugin_files(files, cx)).is_err() {
                     return;
                 }
             }
@@ -212,8 +231,13 @@ impl AppView {
             removing: None,
             plugins: vec![],
             trusting: None,
+            offers: VecDeque::new(),
+            installing: None,
+            updated: vec![],
+            restarting: false,
             _subscriptions: subscriptions,
             _updates: updates,
+            _opened: opened,
         };
         if !notices.is_empty() {
             view.notify(notices.join("\n"), cx);
@@ -619,14 +643,96 @@ impl AppView {
             return;
         }
         self.trusting = None;
+        self.run_plugin(name, cx);
+    }
+
+    /// Only after the user has agreed.
+    fn run_plugin(&mut self, name: String, cx: &mut Context<Self>) {
         match plugins::load(&name) {
             Ok(()) => {
+                self.settings.plugins.retain(|p| *p != name);
                 self.settings.plugins.push(name);
                 self.settings.complete_extensions();
                 self.save_settings();
             }
             Err(e) => self.notify(format!("Плагин «{name}» не загрузился: {e}"), cx),
         }
+    }
+
+    fn choose_plugin_files(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Установить".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(files))) = chosen.await {
+                let _ = this.update(cx, |this, cx| this.open_plugin_files(files, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Asks about plugin files, however they got here.
+    fn open_plugin_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let opened = cx.background_executor().spawn(async move {
+                let open = |f: &PathBuf| {
+                    let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    plugins::open(f).map_err(|e| format!("«{name}»: {e:#}"))
+                };
+                files.iter().map(open).collect::<Vec<_>>()
+            });
+            let opened = opened.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut failed = vec![];
+                for offer in opened {
+                    match offer {
+                        Ok(offer) => this.offers.push_back(offer),
+                        Err(e) => failed.push(e),
+                    }
+                }
+                if !failed.is_empty() {
+                    this.notify(failed.join("\n"), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Installs the plugin that is asked about, and runs it.
+    fn accept_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some(mut offer) = self.offers.pop_front() else { return };
+        self.installing = Some(offer.package.manifest.name.clone());
+        cx.spawn(async move |this, cx| {
+            let work = cx.background_executor().spawn(async move {
+                let outcome = plugins::install(&mut offer.package);
+                (offer.package.manifest, outcome)
+            });
+            let (manifest, outcome) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.installing = None;
+                match outcome {
+                    Ok(plugins::Outcome::Ready) => this.run_plugin(manifest.id, cx),
+                    Ok(plugins::Outcome::AfterRestart) => {
+                        // Switched on, even if the old version was off.
+                        if !this.settings.plugins.contains(&manifest.id) {
+                            this.settings.plugins.push(manifest.id.clone());
+                            this.save_settings();
+                        }
+                        this.updated.retain(|p| *p != manifest.id);
+                        this.updated.push(manifest.id);
+                        this.restarting = true;
+                    }
+                    Err(e) => this.notify(format!("Плагин «{}» не установился: {e:#}", manifest.name), cx),
+                }
+                this.plugins = plugins::list();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Its nodes stop at once; the library stays in memory until exit.
