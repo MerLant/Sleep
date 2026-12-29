@@ -14,7 +14,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::Track;
 use sleep_media_core::{PeerEvent, local_ip_towards};
-use sleep_media_video::{PanelEvent, Picture, Shown, Stream, Viewer};
+use sleep_media_video::{PanelEvent, Picture, Shown, Sounds, Stream, Viewer};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -64,7 +64,10 @@ pub enum Command {
         deafened: bool,
     },
     ListDevices,
+    /// While something is shown, this takes its place.
     Share(Option<Stream>),
+    /// What is heard with our screen from now on.
+    ShareSounds(Sounds),
     /// The viewer is part of the window, if that can show it.
     Watch(Option<(UserId, Viewer)>),
     Configure(Settings),
@@ -458,6 +461,11 @@ impl Actor {
                 });
             }
             Command::Share(what) => self.share(what),
+            Command::ShareSounds(sounds) => {
+                if let Some(voice) = &self.voice {
+                    voice.set_sounds(sounds);
+                }
+            }
             Command::Watch(viewer) => self.watch(viewer),
             Command::Configure(settings) => {
                 self.settings = settings;
@@ -682,6 +690,7 @@ impl Actor {
             PeerEvent::Media { mid, frame, contiguous, keyframe, .. } => voice.media(&mid, frame, contiguous, keyframe),
             PeerEvent::KeyframeRequested => voice.keyframe_requested(),
             PeerEvent::Bandwidth(bps) => voice.bandwidth(bps),
+            PeerEvent::ViewerLimit(bps) => voice.viewer_limit(bps),
             PeerEvent::Closed(reason) => {
                 // A network change (Wi-Fi switch, sleep) lands here: rejoin.
                 warn!("media connection closed: {reason}");
@@ -758,6 +767,9 @@ impl Actor {
             self.update(Update::Sharing(false));
             return self.announce();
         };
+        if voice.switch_share(&stream) {
+            return;
+        }
         static NUMBER: AtomicU64 = AtomicU64::new(1);
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();

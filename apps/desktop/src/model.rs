@@ -133,6 +133,7 @@ impl Model {
             // Handled by the backend, or transient.
             ServerEvent::Typing { .. }
             | ServerEvent::VoiceJoined { .. }
+            | ServerEvent::WatchPaused { .. }
             | ServerEvent::VoiceOffer { .. }
             | ServerEvent::VoiceClosed { .. }
             | ServerEvent::Error { .. } => {}

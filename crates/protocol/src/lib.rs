@@ -276,6 +276,12 @@ pub enum ServerEvent {
         offer: String,
         tracks: Vec<TrackInfo>,
     },
+    /// Our connection is too slow for the screen of this user. We get only its sound until
+    /// the connection is better.
+    WatchPaused {
+        user_id: UserId,
+        paused: bool,
+    },
     /// The server dropped our media session.
     VoiceClosed {
         session: u64,

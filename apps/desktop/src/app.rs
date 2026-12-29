@@ -19,7 +19,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use sleep_media_audio::{Extension, Track};
-use sleep_media_video::{Panel, PanelEvent, Picture, Sharer, Stream, Viewer, Watcher};
+use sleep_media_video::{Panel, PanelEvent, Picture, Request, Sharer, Stream, Viewer, Watcher};
 use sleep_plugin::ui::View;
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -123,9 +123,13 @@ pub struct AppView {
     deafened: bool,
     /// Only while its page is open.
     picker: Option<Picker>,
+    /// What we show, and with which plugin.
+    shown: Option<(&'static str, Request)>,
     watching: Option<UserId>,
     /// Size of the picture that is shown.
     picture: Option<(u32, u32)>,
+    /// Our connection is too slow for its picture.
+    watch_paused: bool,
     /// Where the plugin draws the watched screen, if it does so itself.
     native: Option<NativeView>,
     /// Where it leaves pictures otherwise.
@@ -264,7 +268,9 @@ impl AppView {
             muted: false,
             deafened: false,
             picker: None,
+            shown: None,
             watching: None,
+            watch_paused: false,
             picture: None,
             native: None,
             screen: Screen::default(),
@@ -353,6 +359,9 @@ impl AppView {
             Update::Panel(plugin, event) => self.panel_event(plugin, event),
             Update::PluginUi(plugin, event) => self.plugin_event(plugin, event, cx),
             Update::Sharing(sharing) => {
+                if !sharing {
+                    self.shown = None;
+                }
                 if let Some(v) = &mut self.voice {
                     v.sharing = sharing;
                 }
@@ -400,6 +409,9 @@ impl AppView {
             ServerEvent::VoiceLeft { user_id } if self.watching == Some(*user_id) => self.stop_watching(cx),
             ServerEvent::VoiceUpdated { state } if !state.sharing && self.watching == Some(state.user_id) => {
                 self.stop_watching(cx);
+            }
+            ServerEvent::WatchPaused { user_id, paused } if self.watching == Some(*user_id) => {
+                self.watch_paused = *paused;
             }
             _ => {}
         }
@@ -639,6 +651,11 @@ impl AppView {
         if self.voice.as_ref().is_some_and(|v| v.sharing) {
             return self.backend.send(Command::Share(None));
         }
+        self.open_sharing();
+    }
+
+    /// Where the user chooses what to show, or changes it while they do.
+    fn open_sharing(&mut self) {
         self.center = Center::SharePicker;
         self.plugins = plugins::list();
         let sharers = Sharer::all(&self.settings.plugins);
@@ -651,14 +668,38 @@ impl AppView {
 
     fn open_picker(&mut self, sharer: Sharer) {
         let values = self.settings.sharing.get(sharer.plugin()).cloned().unwrap_or_default();
-        let panel = sharer.open(values, self.backend.on_panel(sharer.plugin()));
+        let panel =
+            sharer.open(values, self.shown_by(sharer.plugin()).cloned(), self.backend.on_panel(sharer.plugin()));
         self.picker = Some(Picker { panel, views: None, stream: None, failed: None });
     }
 
+    /// What we show with this plugin.
+    fn shown_by(&self, plugin: &str) -> Option<&Request> {
+        self.shown.as_ref().filter(|(by, _)| *by == plugin).map(|(_, request)| request)
+    }
+
+    /// Whether the user has chosen something that is not shown yet.
+    fn has_choice(&self) -> bool {
+        let stream = self.picker.as_ref().and_then(|p| p.stream.as_ref());
+        stream.is_some_and(|s| self.shown_by(s.plugin()) != Some(&s.request))
+    }
+
     fn panel_event(&mut self, plugin: &str, event: PanelEvent) {
+        let shown = self.shown_by(plugin).cloned();
         let Some(picker) = self.picker.as_mut().filter(|p| p.panel.plugin() == plugin) else { return };
         match event {
-            PanelEvent::Shown { views, stream, values } => {
+            PanelEvent::Shown { views, stream, sounds, values } => {
+                if let Some(shown) = shown {
+                    match &stream {
+                        // The quality changes at once. Another window waits for a click on the
+                        // button, or a slip would show the others something private.
+                        Some(stream) if stream.request.source == shown.source && stream.request != shown => {
+                            self.shown = Some((stream.plugin(), stream.request.clone()));
+                            self.backend.send(Command::Share(Some(stream.clone())));
+                        }
+                        _ => self.backend.send(Command::ShareSounds(sounds)),
+                    }
+                }
                 (picker.views, picker.stream) = (Some(views.into_iter().map(Rc::new).collect()), stream);
                 if self.settings.sharing.get(plugin) != Some(&values) {
                     self.settings.sharing.insert(plugin.to_owned(), values);
@@ -674,6 +715,7 @@ impl AppView {
         let Some(stream) = self.picker.as_mut().and_then(|p| p.stream.take()) else { return };
         self.center = Center::Content;
         self.settings.sharer = Some(stream.plugin().to_owned());
+        self.shown = Some((stream.plugin(), stream.request.clone()));
         self.save_settings();
         self.backend.send(Command::Share(Some(stream)));
     }
@@ -753,6 +795,7 @@ impl AppView {
 
     fn stop_watching(&mut self, cx: &mut Context<Self>) {
         self.chat_hidden = false;
+        self.watch_paused = false;
         self.picture = None;
         self.native = None;
         if let Some(old) = self.image.take() {

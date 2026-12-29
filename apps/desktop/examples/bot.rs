@@ -62,11 +62,12 @@ async fn main() -> Result<()> {
     std::thread::spawn(move || play(&sound).inspect_err(|e| println!("sound: {e}")));
 
     // Watches whoever shares and reports what arrives.
-    let mut pictures = 0u64;
+    let (mut pictures, mut size) = (0u64, (0, 0));
     let on_shown = move |shown| {
         let Shown::Picture(p) = shown else { return };
         pictures += 1;
-        if pictures % 60 == 1 {
+        if pictures % 60 == 1 || size != (p.width, p.height) {
+            size = (p.width, p.height);
             println!("screen: picture {pictures}, {}x{}", p.width, p.height);
         }
     };

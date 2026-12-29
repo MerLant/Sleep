@@ -86,7 +86,7 @@ impl Graph {
     fn wanted(&self, listen: &Listen, ours: u32) -> Vec<(u32, u32)> {
         let is_wanted = |name: &str| match listen {
             Listen::Everything => true,
-            Listen::Apps(names) => names.iter().any(|n| n == name),
+            Listen::App(wanted) => wanted == name,
         };
         let inputs: Vec<_> = self.ports.iter().filter(|(_, p)| p.node == ours && !p.output).collect();
         let outputs = self.ports.iter().filter(|(_, p)| p.output && self.name(p.node).is_some_and(is_wanted));
@@ -391,8 +391,8 @@ mod tests {
             wanted.sort_unstable();
             wanted
         };
-        assert_eq!(wanted(Listen::Apps(vec!["mpv".into()])), [(21, 51), (22, 52)]);
+        assert_eq!(wanted(Listen::App("mpv".into())), [(21, 51), (22, 52)]);
         assert_eq!(wanted(Listen::Everything), [(21, 51), (22, 52), (31, 51), (31, 52)]);
-        assert!(wanted(Listen::Apps(vec!["Sleep".into()])).is_empty());
+        assert!(wanted(Listen::App("Sleep".into())).is_empty());
     }
 }

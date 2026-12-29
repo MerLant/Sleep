@@ -9,6 +9,7 @@ mod capture;
 mod decoder;
 mod encoder;
 mod gpu;
+mod preview;
 mod sound;
 #[cfg(test)]
 mod tests;
@@ -18,12 +19,12 @@ use sleep_plugin::panel::{Basics, Offer, RATES, SIZES};
 use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
 
-const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, start: sound::start });
+const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: sound::within, start: sound::start });
 const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES };
 
 sleep_plugin::export! {
     video: Some(Video {
-        sharing: Some(Sharing { panel: |values| Ok(Box::new(Basics::open(OFFER, values))), start: capture::start }),
+        sharing: Some(Sharing { panel: |values, shown| Ok(Box::new(Basics::open(OFFER, values, shown))), start: capture::start }),
         watch: Some(|native, pictures| Ok(Box::new(decoder::Viewer::new(native, pictures)?))),
     }),
     sound: SOUND,

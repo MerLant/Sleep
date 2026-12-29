@@ -485,6 +485,8 @@ impl AppView {
                     i.object_fit(gpui::ObjectFit::Contain)
                         .when(wide, |i| i.w_full())
                         .when(style.height.is_some(), |i| i.h_full())
+                        // Or the picture's own proportions win over the size of the element.
+                        .when_some(style.width.zip(style.height), |i, (w, h)| i.aspect_ratio(w / h))
                 };
                 match image {
                     Image::File(path) => base.child(sized(img(path.clone()))),
@@ -514,12 +516,12 @@ impl AppView {
             What::Control { value, control } => {
                 return base.child(self.control(owner, inner, id, *value, *control, cx)).into_any_element();
             }
-            What::Slider { .. } => {
+            What::Slider { enabled, .. } => {
                 return base
                     .when(!wide, |d| d.w(px(120.0)))
                     .children(match widget {
                         Some(Widget::Slider { state, .. }) => {
-                            Some(Slider::new(state).bg(color::moon()).text_color(color::text()))
+                            Some(Slider::new(state).bg(color::moon()).text_color(color::text()).disabled(!enabled))
                         }
                         _ => None,
                     })
@@ -639,7 +641,7 @@ fn widget(known: Option<Widget>, id: &WidgetId, what: &What, window: &mut Window
             });
             Some(Widget::Field { state, echo: Echo::new(text.clone()), _changed: changed })
         }
-        (&What::Slider { value, min, max, step }, Some(Widget::Slider { state, mut echo, range, _changed }))
+        (&What::Slider { value, min, max, step, .. }, Some(Widget::Slider { state, mut echo, range, _changed }))
             if range == [min, max, step] =>
         {
             if echo.says(&value) {
@@ -647,7 +649,7 @@ fn widget(known: Option<Widget>, id: &WidgetId, what: &What, window: &mut Window
             }
             Some(Widget::Slider { state, echo, range, _changed })
         }
-        (&What::Slider { value, min, max, step }, _) => {
+        (&What::Slider { value, min, max, step, .. }, _) => {
             let id = id.clone();
             let state = cx.new(|_| SliderState::new().min(min).max(max).step(step).default_value(value));
             let changed = cx.subscribe(&state, move |this, _, event, cx| {

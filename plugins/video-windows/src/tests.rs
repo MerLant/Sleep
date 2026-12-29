@@ -7,11 +7,12 @@ use sleep_media_video::{Picture, Shown, Viewer, Watcher};
 use sleep_plugin::export::Exports;
 use sleep_plugin::loader::Plugin;
 use sleep_plugin::sharing::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
+use sleep_plugin::ui::Image;
 use sleep_plugin::video::Video;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-use super::encoder;
 use super::gpu::{Gpu, Usage};
+use super::{encoder, preview};
 
 /// The other codec, to check that they understand each other. Two libraries
 /// that export the same symbol cannot be linked together, hence its source.
@@ -218,6 +219,18 @@ fn encoders_come_and_go_without_losing_a_picture() {
 
 /// Only a part of a texture is in use while a window shrinks.
 #[test]
+fn a_preview_is_small_and_has_true_colours() {
+    let gpu = Gpu::open().unwrap();
+    let source = upload(&gpu, &picture(1280, 720, 0));
+    let Image::Pixels { width, height, data } = preview::shrink(&gpu, &source.texture, (1280, 720)).unwrap() else {
+        panic!("not in memory")
+    };
+    assert_eq!((width, height), (416, 234));
+    assert!(data.chunks(4).all(|p| p[3] == 255));
+    check_colours(&Picture { width, height, data: data.to_vec() });
+}
+
+#[test]
 fn the_unused_part_of_a_texture_is_left_out() {
     let gpu = Gpu::open().unwrap();
     let (tx, packets) = mpsc::channel();
@@ -257,20 +270,30 @@ fn the_bitrate_can_change_on_the_way() {
             upload(&gpu, &frame(1280, 720, data))
         })
         .collect();
-    let mut rate = |bitrate| {
-        encoder.set_bitrate(bitrate);
-        let sizes: Vec<_> = (0..120)
+    let mut time = 0;
+    let mut rate = |bitrate, fps: u32| {
+        encoder.set_rate(bitrate, fps);
+        // Two seconds.
+        let count = fps as usize * 2;
+        let sizes: Vec<_> = (0..count)
             .map(|n| {
-                encoder.encode(&frames[n % 8], n as u64 * 1500, false).unwrap();
+                encoder.encode(&frames[n % 8], time, false).unwrap();
+                time += u64::from(90_000 / fps);
                 packets.recv_timeout(WAIT).unwrap()
             })
             .collect();
         // The second half: by then the encoder has adapted.
-        sizes[60..].iter().map(|size| size * 8).sum::<usize>()
+        sizes[count / 2..].iter().map(|size| size * 8).sum::<usize>()
     };
-    let (high, low) = (rate(8_000_000), rate(2_000_000));
+    let (high, low) = (rate(8_000_000, 60), rate(2_000_000, 60));
     println!("asked for 8 and 2 Mbit/s, got {high} and {low}");
     assert!((6_000_000..10_000_000).contains(&high) && low < high / 2, "{high}, {low}");
+    // Skipped frames leave their bits to the others.
+    for fps in [30, 15] {
+        let got = rate(8_000_000, fps);
+        println!("asked for 8 Mbit/s at {fps} fps, got {got}");
+        assert!((6_000_000..10_000_000).contains(&got), "{fps} fps: {got}");
+    }
 }
 
 #[test]

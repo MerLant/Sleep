@@ -5,8 +5,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use sleep_plugin::panel::add_pictures;
 use sleep_plugin::sharing::{Encoding, Frames};
-use sleep_plugin::video::{Request, Share, Sink, Source};
+use sleep_plugin::video::{Kind, Request, Share, Sink, Source};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -32,13 +33,14 @@ use windows::core::{BOOL, Interface, PCWSTR, PWSTR, factory};
 
 use crate::encoder::{Captured, Encoder, Frame};
 use crate::gpu::{Gpu, text};
+use crate::preview;
 
 /// Textures the system draws into. We hold up to four: one in the encoder, one
 /// waiting for it, the last one shown, and one whose time has not come.
 const SURFACES: i32 = 6;
 /// How often a source that sends nothing is checked for whether it still exists.
 const CHECK: Duration = Duration::from_millis(500);
-const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+pub const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 // ---- what there is ----
 
@@ -172,16 +174,29 @@ fn program(window: HWND) -> Option<String> {
 }
 
 pub fn sources() -> Result<Vec<Source>, String> {
-    let screens = monitors().into_iter().enumerate().map(|(n, m)| Source {
-        id: format!("display:{}", m.device),
-        title: format!("Экран {} ({}×{})", n + 1, m.size.0, m.size.1),
+    let screens = monitors().into_iter().enumerate().map(|(n, m)| {
+        let title = format!("Экран {} ({}×{})", n + 1, m.size.0, m.size.1);
+        let source = Source { id: format!("display:{}", m.device), title, kind: Kind::Screen, picture: None };
+        (source, Target::Screen(m.handle))
     });
-    let windows = windows().into_iter().map(|(w, title)| Source { id: format!("window:{}", w.0 as usize), title });
-    Ok(screens.chain(windows).collect())
+    let windows = windows().into_iter().map(|(w, title)| {
+        let (id, kind) = (format!("window:{}", w.0 as usize), Kind::Window(program(w)));
+        (Source { id, title, kind, picture: None }, Target::Window(w))
+    });
+    let (mut sources, targets): (Vec<_>, Vec<_>) = screens.chain(windows).unzip();
+    let (tx, pictures) = channel();
+    // Apart, as a driver that hangs must not hold up the list.
+    let _ = std::thread::Builder::new().name("previews".into()).spawn(move || {
+        if let Err(e) = preview::take(targets, &tx) {
+            eprintln!("no previews: {}", text(e));
+        }
+    });
+    add_pictures(&mut sources, &pictures);
+    Ok(sources)
 }
 
 #[derive(Clone, Copy)]
-enum Target {
+pub enum Target {
     Screen(HMONITOR),
     Window(HWND),
 }
@@ -213,7 +228,7 @@ impl Target {
         }
     }
 
-    fn item(self) -> windows::core::Result<GraphicsCaptureItem> {
+    pub fn item(self) -> windows::core::Result<GraphicsCaptureItem> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         // SAFETY: fails for a handle that is stale.
         unsafe {
@@ -265,7 +280,7 @@ pub fn start(request: Request, bitrate: u32, sink: Sink) -> Result<Box<dyn Share
 }
 
 /// The same device, as the capture wants to see it.
-fn device(gpu: &Gpu) -> windows::core::Result<IDirect3DDevice> {
+pub fn device(gpu: &Gpu) -> windows::core::Result<IDirect3DDevice> {
     let device: IDXGIDevice = gpu.device.cast()?;
     // SAFETY: a live device.
     unsafe { CreateDirect3D11DeviceFromDXGIDevice(&device)? }.cast()

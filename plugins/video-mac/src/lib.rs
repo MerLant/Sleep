@@ -15,7 +15,7 @@ mod view;
 use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
 
-const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, start: sound::start });
+const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: |_| vec![], start: sound::start });
 
 sleep_plugin::export! {
     video: Some(Video {

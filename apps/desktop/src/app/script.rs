@@ -52,6 +52,7 @@ impl AppView {
             }
             ("unwatch", _) => self.stop_watching(cx),
             ("picker", _) => self.toggle_share(),
+            ("mixer", _) => self.open_sharing(),
             ("share", _) => self.start_share(),
             // `sharer:video-mac` opens the panel of this plugin.
             ("sharer", folder) => {

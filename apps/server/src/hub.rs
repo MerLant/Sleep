@@ -215,6 +215,12 @@ pub async fn relay_sfu_events(app: Shared, mut events: mpsc::UnboundedReceiver<S
                     hub.send(conn, &ServerEvent::VoiceOffer { session, offer: sdp, tracks });
                 }
             }
+            SfuEvent::Paused { session, user, source, paused } => {
+                let conn = hub.voice.get(&user).filter(|v| v.session == session).map(|v| v.conn);
+                if let Some(conn) = conn {
+                    hub.send(conn, &ServerEvent::WatchPaused { user_id: source, paused });
+                }
+            }
             SfuEvent::Closed { session, user, reason } => {
                 if let Some(conn) = hub.leave_voice(user, |v| v.session == session) {
                     hub.send(conn, &ServerEvent::VoiceClosed { session, reason: reason.into() });

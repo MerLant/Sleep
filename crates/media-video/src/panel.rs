@@ -9,7 +9,7 @@ use sleep_plugin::panel::Values;
 use sleep_plugin::ui::{Input, View};
 use sleep_plugin::video::{Request, Sharing};
 
-use crate::{Listen, Listener};
+use crate::{Listener, Sounds};
 
 /// A plugin that can show the user's screen.
 #[derive(Clone, Copy)]
@@ -24,11 +24,13 @@ pub struct Stream {
     pub(crate) plugin: &'static Plugin,
     pub(crate) sharing: Sharing,
     pub request: Request,
+    /// What is heard with it at first.
+    pub sounds: Sounds,
 }
 
 impl Stream {
-    pub fn new(plugin: &'static Plugin, request: Request) -> Option<Self> {
-        Some(Self { plugin, sharing: plugin.exports.video?.sharing?, request })
+    pub fn new(plugin: &'static Plugin, request: Request, sounds: Sounds) -> Option<Self> {
+        Some(Self { plugin, sharing: plugin.exports.video?.sharing?, request, sounds })
     }
 
     /// Folder name of the plugin.
@@ -36,15 +38,15 @@ impl Stream {
         &self.plugin.folder
     }
 
-    /// The sound that goes with it.
-    pub fn sound(&self) -> Option<(Listener, Listen)> {
-        Some((Listener::of(self.plugin)?, self.request.listen.clone()?))
+    /// Captures the sound that goes with it.
+    pub fn listener(&self) -> Option<Listener> {
+        Listener::of(self.plugin)
     }
 }
 
 pub enum PanelEvent {
-    /// How it looks now, what would be shown, and what is to be remembered.
-    Shown { views: Vec<View>, stream: Option<Stream>, values: Values },
+    /// How it looks now, what would be shown and heard, and what is to be remembered.
+    Shown { views: Vec<View>, stream: Option<Stream>, sounds: Sounds, values: Values },
     /// It is of no use any more.
     Failed(String),
 }
@@ -66,21 +68,28 @@ impl Sharer {
 
     /// Returns at once. `on_event` runs on a thread of the panel, first when it is
     /// ready, and then after every input.
-    pub fn open(self, values: Values, on_event: impl FnMut(PanelEvent) + Send + 'static) -> Panel {
+    /// `shown` is what the plugin shows already.
+    pub fn open(
+        self,
+        values: Values,
+        shown: Option<Request>,
+        on_event: impl FnMut(PanelEvent) + Send + 'static,
+    ) -> Panel {
         let listener = Events::new(on_event);
         let events = listener.events();
         let (inputs, inbox) = channel::<(String, Input)>();
         let Self { plugin, sharing } = self;
         let work = move || {
             let _in_use = InUse::new(&plugin.folder);
-            let mut panel = match plugin.run(|| (sharing.panel)(&values)) {
+            let mut panel = match plugin.run(|| (sharing.panel)(&values, shown.as_ref())) {
                 Ok(panel) => panel,
                 Err(e) => return events.send(PanelEvent::Failed(e)),
             };
             loop {
                 let shown = plugin.run(|| {
-                    let stream = panel.request().and_then(|request| Stream::new(plugin, request));
-                    Ok(PanelEvent::Shown { views: panel.view(), stream, values: panel.values() })
+                    let sounds = panel.sounds();
+                    let stream = panel.request().and_then(|request| Stream::new(plugin, request, sounds.clone()));
+                    Ok(PanelEvent::Shown { views: panel.view(), stream, sounds, values: panel.values() })
                 });
                 let failed = shown.is_err();
                 events.send(shown.unwrap_or_else(PanelEvent::Failed));

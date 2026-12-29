@@ -50,8 +50,8 @@ impl sharing::Encoder for Encoder {
 
     /// Reopens the encoder, so the next frame is a keyframe. Callers should
     /// change the rate in noticeable steps only.
-    fn set_bitrate(&mut self, bitrate: u32) {
-        let config = EncoderConfig { bitrate, ..self.config };
+    fn set_rate(&mut self, bitrate: u32, fps: u32) {
+        let config = EncoderConfig { bitrate, fps, ..self.config };
         if let Ok(inner) = open(&config) {
             self.inner = inner;
             self.config = config;

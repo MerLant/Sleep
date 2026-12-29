@@ -320,6 +320,8 @@ pub enum What {
         min: f32,
         max: f32,
         step: f32,
+        /// Otherwise it stays where it is.
+        enabled: bool,
     },
     /// Every [`Input::Text`] should become the text of the next view; another text
     /// replaces what the user has typed.
@@ -520,7 +522,7 @@ pub fn param(param: &Param, value: f32) -> View {
 }
 
 pub fn slider(id: impl Into<String>, value: f32, (min, max): (f32, f32), step: f32) -> View {
-    View::from(What::Slider { value, min, max, step }).id(id)
+    View::from(What::Slider { value, min, max, step, enabled: true }).id(id)
 }
 
 pub fn field(id: impl Into<String>, text: impl Into<String>, placeholder: impl Into<String>) -> View {
@@ -580,8 +582,9 @@ impl View {
         self
     }
 
+    /// Of sliders, too.
     pub fn enabled(mut self, yes: bool) -> Self {
-        if let What::Button { enabled, .. } = &mut self.what {
+        if let What::Button { enabled, .. } | What::Slider { enabled, .. } = &mut self.what {
             *enabled = yes;
         }
         self
@@ -725,13 +728,18 @@ impl View {
         }
     }
 
-    /// The id of the first thing in it that can be clicked and whose text fits. Looks
-    /// at the tooltip of what has no text.
+    /// What the user reads first in it: a label, or the tooltip of what has none.
+    pub fn reads(&self) -> Option<&str> {
+        let own = self.label().filter(|l| !l.is_empty()).or(self.tooltip.as_deref());
+        own.or_else(|| self.children().iter().find_map(Self::reads))
+    }
+
+    /// The id of the first thing in it that can be clicked and that [reads](Self::reads)
+    /// so.
     pub fn find(&self, fits: impl Fn(&str) -> bool) -> Option<&str> {
         let mut found = None;
         self.walk(&mut |v| {
-            let text = v.label().filter(|l| !l.is_empty()).or(v.tooltip.as_deref());
-            if found.is_none() && text.is_some_and(&fits) {
+            if found.is_none() && v.id.is_some() && v.reads().is_some_and(&fits) {
                 found = v.id.as_deref();
             }
         });
@@ -748,7 +756,7 @@ mod tests {
         let view = column([
             text("Звук"),
             row([choice("none", "Без звука", true), icon_button("bin", "trash", "Удалить")]),
-            text("Окно").id("source:1"),
+            column([icon("app-window"), text("Окно")]).id("source:1"),
         ]);
         assert_eq!(view.find(|t| t.starts_with("Без")), Some("none"));
         assert_eq!(view.find(|t| t == "Удалить"), Some("bin"));

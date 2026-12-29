@@ -9,26 +9,28 @@ use std::time::Duration;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_foundation::{CFDictionary, CFRetained, CGRect};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID,
+    CGDataProvider, CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayMode, CGImage, CGMainDisplayID,
     CGRectMakeWithDictionaryRepresentation, kCGColorSpaceSRGB,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
-    CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVPixelFormatType_32BGRA,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSString};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamFrameInfoContentRect, SCStreamFrameInfoContentScale, SCStreamFrameInfoScaleFactor,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCScreenshotManager, SCShareableContent,
+    SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoContentRect, SCStreamFrameInfoContentScale,
+    SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
+use sleep_plugin::panel::add_pictures;
 use sleep_plugin::sharing::{Encoding, Frames, fit};
-use sleep_plugin::video::{Request, Share, Sink, Source};
+use sleep_plugin::ui::Image;
+use sleep_plugin::video::{Kind, PREVIEW, Request, Share, Sink, Source};
 
 use crate::codec::{Encoder, Frame};
 use crate::panel;
@@ -85,16 +87,19 @@ fn scale(display: CGDirectDisplayID) -> f64 {
 
 pub fn sources() -> Result<Vec<Source>, String> {
     let content = content(Windows::OnScreen)?;
+    // With what is needed to take a picture of them.
     let mut list = vec![];
     // SAFETY: getters on live objects.
     unsafe {
         for (n, display) in content.displays().iter().enumerate() {
-            let scale = scale(display.displayID());
-            let (width, height) = (display.width() as f64 * scale, display.height() as f64 * scale);
-            list.push(Source {
+            let (filter, size) = whole(&display);
+            let source = Source {
                 id: format!("display:{}", display.displayID()),
-                title: format!("Экран {} ({width:.0}×{height:.0})", n + 1),
-            });
+                title: format!("Экран {} ({:.0}×{:.0})", n + 1, size.0, size.1),
+                kind: Kind::Screen,
+                picture: None,
+            };
+            list.push((source, filter, size));
         }
         let mut windows = vec![];
         for window in content.windows().iter() {
@@ -104,34 +109,101 @@ pub fn sources() -> Result<Vec<Source>, String> {
             if window.windowLayer() != 0 || title.trim().is_empty() || app.trim().is_empty() {
                 continue;
             }
-            let title = if app == title { app } else { format!("{app}: {title}") };
-            windows.push(Source { id: format!("window:{}", window.windowID()), title });
+            let title = if app == title { app.clone() } else { format!("{app}: {title}") };
+            let (id, kind) = (format!("window:{}", window.windowID()), Kind::Window(Some(app)));
+            let (filter, size) = alone(&window);
+            windows.push((Source { id, title, kind, picture: None }, filter, size));
         }
-        windows.sort_by(|a, b| a.title.cmp(&b.title));
+        windows.sort_by(|a, b| a.0.title.cmp(&b.0.title));
         list.append(&mut windows);
     }
-    Ok(list)
+    let (tx, pictures) = channel();
+    for (i, (_, filter, size)) in list.iter().enumerate() {
+        photograph(filter, *size, i, tx.clone());
+    }
+    drop(tx);
+    let mut sources: Vec<_> = list.into_iter().map(|(source, ..)| source).collect();
+    add_pictures(&mut sources, &pictures);
+    Ok(sources)
+}
+
+/// Takes a small picture, and sends it with this number. All are taken at once.
+fn photograph(filter: &SCContentFilter, (width, height): (f64, f64), number: usize, to: Sender<(usize, Image)>) {
+    // Since macOS 14.
+    if AnyClass::get(c"SCScreenshotManager").is_none() {
+        return;
+    }
+    let (width, height) = fit(width.round() as u32, height.round() as u32, PREVIEW.0, PREVIEW.1);
+    let done = RcBlock::new(move |image: *mut CGImage, _: *mut NSError| {
+        // SAFETY: null, or an image that lives as long as the call.
+        if let Some(image) = unsafe { image.as_ref() }.and_then(pixels) {
+            let _ = to.send((number, image));
+        }
+    });
+    // SAFETY: setters with valid values; the block may run on any thread.
+    unsafe {
+        let c = SCStreamConfiguration::new();
+        c.setWidth(width as usize);
+        c.setHeight(height as usize);
+        c.setScalesToFit(true);
+        c.setPixelFormat(kCVPixelFormatType_32BGRA);
+        c.setColorSpaceName(kCGColorSpaceSRGB);
+        c.setShowsCursor(false);
+        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(filter, &c, Some(&done));
+    }
+}
+
+/// A copy. The system promises BGRA.
+fn pixels(image: &CGImage) -> Option<Image> {
+    let image = Some(image);
+    let (width, height) = (CGImage::width(image), CGImage::height(image));
+    let (row, stride) = (width * 4, CGImage::bytes_per_row(image));
+    let data = CGDataProvider::data(CGImage::data_provider(image).as_deref())?.to_vec();
+    if row == 0 || height == 0 || stride < row || CGImage::bits_per_pixel(image) != 32 {
+        return None;
+    }
+    // The last row may come without its gap.
+    let rows: Vec<u8> = data.chunks(stride).take(height).filter_map(|r| r.get(..row)).flatten().copied().collect();
+    let picture = Image::Pixels { width: width as u32, height: height as u32, data: rows.into() };
+    (data.len() >= stride * (height - 1) + row).then_some(picture)
+}
+
+/// The filter for a screen, and its size in pixels.
+fn whole(display: &SCDisplay) -> (Retained<SCContentFilter>, (f64, f64)) {
+    // SAFETY: calls on live objects.
+    unsafe {
+        let new = SCContentFilter::alloc();
+        let filter = SCContentFilter::initWithDisplay_excludingWindows(new, display, &NSArray::new());
+        let scale = scale(display.displayID());
+        (filter, (display.width() as f64 * scale, display.height() as f64 * scale))
+    }
+}
+
+/// The filter for a window, and its size in pixels.
+fn alone(window: &SCWindow) -> (Retained<SCContentFilter>, (f64, f64)) {
+    // SAFETY: calls on live objects.
+    unsafe {
+        let filter = SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window);
+        // A guess: the frames tell the scale of the screen it is on.
+        let (size, scale) = (window.frame().size, scale(CGMainDisplayID()));
+        (filter, (size.width * scale, size.height * scale))
+    }
 }
 
 /// The filter for a source, and the size of its content in pixels.
 fn find(id: &str) -> Result<(Retained<SCContentFilter>, (f64, f64)), String> {
     let (kind, number) = id.split_once(':').ok_or("неизвестный источник")?;
     let number: u32 = number.parse().map_err(|_| "неизвестный источник")?;
-    let content = content(Windows::OnScreen)?;
+    // A window that is shown already may be on another desktop now.
+    let content = content(Windows::All)?;
     // SAFETY: calls on live objects.
     unsafe {
         if kind == "display" {
             let display = content.displays().iter().find(|d| d.displayID() == number).ok_or("экран отключён")?;
-            let filter =
-                SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new());
-            let scale = scale(number);
-            Ok((filter, (display.width() as f64 * scale, display.height() as f64 * scale)))
+            Ok(whole(&display))
         } else {
             let window = content.windows().iter().find(|w| w.windowID() == number).ok_or("окно закрыто")?;
-            let filter = SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window);
-            // A guess: the frames tell the scale of the screen it is on.
-            let (size, scale) = (window.frame().size, scale(CGMainDisplayID()));
-            Ok((filter, (size.width * scale, size.height * scale)))
+            Ok(alone(&window))
         }
     }
 }

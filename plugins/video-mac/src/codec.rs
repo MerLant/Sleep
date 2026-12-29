@@ -121,12 +121,11 @@ impl Encoder {
             encoder.set(kVTCompressionPropertyKey_ReferenceBufferCount, CFNumber::new_i32(1).as_ref());
             encoder
                 .set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel.as_ref());
-            encoder.set(kVTCompressionPropertyKey_ExpectedFrameRate, CFNumber::new_i32(config.fps as i32).as_ref());
             // Viewers ask for keyframes; periodic ones only cost bitrate.
             encoder.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, CFNumber::new_i32(i32::MAX).as_ref());
             encoder.set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4.as_ref());
         }
-        sharing::Encoder::set_bitrate(&mut encoder, config.bitrate);
+        sharing::Encoder::set_rate(&mut encoder, config.bitrate, config.fps);
         Ok(encoder)
     }
 
@@ -183,10 +182,12 @@ impl sharing::Encoder for Encoder {
         check("VTCompressionSessionEncodeFrame", status)
     }
 
-    fn set_bitrate(&mut self, bitrate: u32) {
-        // SAFETY: reading a constant symbol.
-        let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
-        self.set(key, CFNumber::new_i32(bitrate.min(i32::MAX as u32) as i32).as_ref());
+    fn set_rate(&mut self, bitrate: u32, fps: u32) {
+        // SAFETY: reading constant symbols.
+        let keys = unsafe { [kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_AverageBitRate] };
+        for (key, value) in keys.into_iter().zip([fps, bitrate]) {
+            self.set(key, CFNumber::new_i32(value.min(i32::MAX as u32) as i32).as_ref());
+        }
     }
 }
 

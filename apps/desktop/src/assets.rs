@@ -17,14 +17,17 @@ macro_rules! icons {
     };
 }
 icons!(
+    "app-window",
     "arrow-down",
     "arrow-up",
     "hash",
     "headphone-off",
     "headphones",
+    "link",
     "log-out",
     "mic",
     "mic-off",
+    "monitor",
     "monitor-off",
     "monitor-up",
     "moon",
@@ -39,6 +42,7 @@ icons!(
     "user-plus",
     "users",
     "volume-2",
+    "volume-x",
     "x"
 );
 

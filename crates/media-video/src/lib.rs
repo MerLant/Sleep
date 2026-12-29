@@ -18,8 +18,8 @@ use sleep_plugin::events;
 use sleep_plugin::loader::{InUse, Plugin, loaded};
 pub use sleep_plugin::panel::Values;
 use sleep_plugin::video::{self, Pictures, Sink, Watch};
-pub use sleep_plugin::video::{Picture, ShareEvent, Shown};
-pub use sound::{App, Listen, Listener, Listening, SoundEvent};
+pub use sleep_plugin::video::{Picture, Request, ShareEvent, Shown};
+pub use sound::{App, Listen, Listener, Listening, Sounds};
 
 // ---- sharing ----
 
@@ -175,7 +175,7 @@ mod tests {
     use sleep_plugin::panel::{self, Panel as _};
     use sleep_plugin::sharing::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
     use sleep_plugin::ui::{Input, View, text};
-    use sleep_plugin::video::{Request, Sharing, Video};
+    use sleep_plugin::video::{Sharing, Video};
 
     use super::*;
 
@@ -183,7 +183,7 @@ mod tests {
 
     /// "Captures" single bytes, and encodes them together with the bitrate.
     const BOTH: Video = Video {
-        sharing: Some(Sharing { panel: |values| Ok(Box::new(TestPanel(values.clone()))), start }),
+        sharing: Some(Sharing { panel: |values, _| Ok(Box::new(TestPanel(values.clone()))), start }),
         watch: Some(|native, pictures| Ok(Box::new(TestViewer(native, pictures)))),
     };
 
@@ -191,7 +191,7 @@ mod tests {
     const FASTER: Video = Video { sharing: None, ..BOTH };
 
     const REFUSING: Video =
-        Video { sharing: Some(Sharing { panel: |_| Err("нет доступа".into()), start }), watch: None };
+        Video { sharing: Some(Sharing { panel: |_, _| Err("нет доступа".into()), start }), watch: None };
 
     /// Shows the source that was clicked last, and remembers it.
     struct TestPanel(Values);
@@ -206,7 +206,7 @@ mod tests {
         fn request(&self) -> Option<Request> {
             let source = self.0.get("source")?.clone();
             let options = Values::new();
-            Some(Request { source, max_width: 640, max_height: 360, fps: 60, listen: None, options })
+            Some(Request { source, max_width: 640, max_height: 360, fps: 60, adaptive: true, options })
         }
         fn values(&self) -> Values {
             self.0.clone()
@@ -216,7 +216,7 @@ mod tests {
     fn stream(plugin: &'static Plugin, source: &str) -> Stream {
         let values = Values::from([("source".into(), source.into())]);
         let request = TestPanel(values).request().unwrap();
-        Stream::new(plugin, request).unwrap()
+        Stream::new(plugin, request, Sounds::new()).unwrap()
     }
 
     static STOPPED: AtomicU32 = AtomicU32::new(0);
@@ -259,7 +259,7 @@ mod tests {
             (self.1)(time, keyframe, &[*frame, megabits]);
             Ok(())
         }
-        fn set_bitrate(&mut self, bitrate: u32) {
+        fn set_rate(&mut self, bitrate: u32, _: u32) {
             self.0.bitrate = bitrate;
         }
     }
@@ -296,9 +296,9 @@ mod tests {
     fn a_panel_answers_every_input_until_it_fails() {
         let open = |plugin, values| {
             let (tx, events) = mpsc::channel();
-            let panel = Sharer::of(plugin).unwrap().open(values, move |e| drop(tx.send(e)));
+            let panel = Sharer::of(plugin).unwrap().open(values, None, move |e| drop(tx.send(e)));
             let next = move || match events.recv_timeout(WAIT) {
-                Ok(PanelEvent::Shown { views, stream, values }) => {
+                Ok(PanelEvent::Shown { views, stream, values, .. }) => {
                     Ok((views[0].label().unwrap().to_owned(), stream.map(|s| s.request.source), values))
                 }
                 Ok(PanelEvent::Failed(e)) => Err(e),

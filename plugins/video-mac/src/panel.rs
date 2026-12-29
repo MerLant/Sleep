@@ -1,6 +1,7 @@
 //! What the user can set: the usual, and what only this plugin has.
 
 use sleep_plugin::panel::{self, Basics, Offer, RATES, SIZES, Values};
+use sleep_plugin::sound::Sounds;
 use sleep_plugin::ui::{Input, View, param, section};
 use sleep_plugin::video::Request;
 use sleep_plugin::{Control, Param};
@@ -19,9 +20,12 @@ struct Panel {
     cursor: bool,
 }
 
-pub fn open(values: &Values) -> Result<Box<dyn panel::Panel>, String> {
+pub fn open(values: &Values, shown: Option<&Request>) -> Result<Box<dyn panel::Panel>, String> {
     let offer = Offer { sources: crate::capture::sources, sound: crate::SOUND, sizes: SIZES, rates: RATES };
-    Ok(Box::new(Panel { basics: Basics::open(offer, values), cursor: shows_cursor(values) }))
+    Ok(Box::new(Panel {
+        basics: Basics::open(offer, values, shown),
+        cursor: shows_cursor(shown.map_or(values, |s| &s.options)),
+    }))
 }
 
 impl Panel {
@@ -48,6 +52,10 @@ impl panel::Panel for Panel {
         let mut request = self.basics.request()?;
         self.add_to(&mut request.options);
         Some(request)
+    }
+
+    fn sounds(&self) -> Sounds {
+        self.basics.sounds()
     }
 
     fn values(&self) -> Values {

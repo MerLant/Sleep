@@ -163,7 +163,11 @@ impl sharing::Encoder for Encoder {
         self.submit(frame, time, keyframe).map_err(text)
     }
 
-    fn set_bitrate(&mut self, bitrate: u32) {
+    /// The frame rate of a running encoder is fixed, and it shares the bits among as many
+    /// frames. When fewer come, each may be as much larger.
+    fn set_rate(&mut self, bitrate: u32, fps: u32) {
+        let scaled = u64::from(bitrate) * u64::from(self.config.fps) / u64::from(fps.max(1));
+        let bitrate = scaled.min(u32::MAX.into()) as u32;
         // SAFETY: a live object.
         if let Err(e) = unsafe { self.settings.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate.into()) } {
             eprintln!("video bitrate: {}", text(e));

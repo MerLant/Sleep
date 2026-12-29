@@ -1,5 +1,6 @@
 //! The sound of programs: WASAPI can listen to one process with its children, or
-//! to everything but these. Several programs are captured apart and mixed.
+//! to everything but these. A program that runs several times is captured as often, and
+//! mixed.
 
 use std::any::Any;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -106,6 +107,18 @@ fn roots(processes: &[Process], names: &[String]) -> Vec<u32> {
     let wanted = |p: &Process| names.contains(&p.name);
     let above = |p: &Process| line(processes, p.id).into_iter().skip(1).any(wanted);
     processes.iter().filter(|p| wanted(p) && !above(p)).map(|p| p.id).collect()
+}
+
+/// Those of these programs that others of them have started, every time they run.
+fn started(processes: &[Process], names: &[String]) -> Vec<String> {
+    let roots = roots(processes, names);
+    let apart = |name: &String| processes.iter().any(|p| p.name == *name && roots.contains(&p.id));
+    let runs = |name: &String| processes.iter().any(|p| p.name == *name);
+    names.iter().filter(|n| runs(n) && !apart(n)).cloned().collect()
+}
+
+pub fn within(names: &[String]) -> Vec<String> {
+    processes().map(|p| started(&p, names)).unwrap_or_default()
 }
 
 /// COM on this thread, for as long as it is held.
@@ -292,10 +305,10 @@ fn mix(queues: &mut [Queue]) -> Vec<f32> {
 }
 
 fn open(listen: &Listen) -> Result<Vec<Source>, String> {
-    let Listen::Apps(names) = listen else {
+    let Listen::App(name) = listen else {
         return Ok(vec![Source::open(std::process::id(), PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)?]);
     };
-    let roots = roots(&processes().map_err(text)?, names);
+    let roots = roots(&processes().map_err(text)?, std::slice::from_ref(name));
     if roots.is_empty() {
         return Err("программа закрыта".into());
     }
@@ -388,6 +401,9 @@ mod tests {
         assert_eq!(roots(&["game", "steam"]), [4]);
         assert_eq!(roots(&["chrome", "game"]), [2, 5]);
         assert!(roots(&["gone"]).is_empty());
+        let started = |names: &[&str]| started(&some(), &names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
+        assert_eq!(started(&["game", "steam", "chrome", "gone"]), ["game"]);
+        assert!(started(&["game", "chrome"]).is_empty());
     }
 
     #[test]

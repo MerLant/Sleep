@@ -1,12 +1,12 @@
 //! Lists the programs whose sound a plugin can capture, then listens to some of
 //! them, or to everything, and reports level and pitch every second.
-//! `cargo run -p sleep-media-video --example listen -- <plugin folder> [seconds] [part of a name]...`
+//! `cargo run -p sleep-media-video --example listen -- <plugin folder> [seconds] [part of a name[=volume]]...`
 
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use sleep_media_video::{Listen, Listener, SoundEvent};
+use sleep_media_video::{Listen, Listener, Sounds};
 use sleep_plugin::loader;
 
 fn main() -> Result<(), String> {
@@ -19,25 +19,36 @@ fn main() -> Result<(), String> {
         println!("{}: {}", app.id, app.name);
     }
     let names = args.get(2..).unwrap_or_default();
-    let listen = if names.is_empty() {
-        Listen::Everything
-    } else {
-        let wanted = apps.into_iter().filter(|a| names.iter().any(|n| a.name.contains(n.as_str())));
-        Listen::Apps(wanted.map(|a| a.id).collect())
+    // `Firefox=50` is half as loud.
+    let volume = |app: &str| {
+        names.iter().find_map(|n| {
+            let (name, volume) = n.split_once('=').unwrap_or((n, "100"));
+            app.contains(name).then(|| volume.parse().unwrap_or(100))
+        })
     };
-    println!("{listen:?}");
+    let sounds: Sounds = if names.is_empty() {
+        [(Listen::Everything, 100)].into()
+    } else {
+        apps.into_iter().filter_map(|a| Some((Listen::App(a.id), volume(&a.name)?))).collect()
+    };
+    println!("{sounds:?}");
 
     let (tx, events) = mpsc::channel();
     let start = Instant::now();
-    let _listening = listener.start(listen, move |e| drop(tx.send(e)))?;
+    let failed = tx.clone();
+    let mut listening = listener.open(
+        move |samples| drop(tx.send(Ok(samples.to_vec()))),
+        move |sound, e| drop(failed.send(Err(format!("{sound:?}: {e}")))),
+    );
+    listening.set(&sounds);
     println!("started in {:?}", start.elapsed());
     for _ in 0..seconds {
         let second = Instant::now();
         let mut heard = vec![];
         while let Some(left) = Duration::from_secs(1).checked_sub(second.elapsed()) {
             match events.recv_timeout(left) {
-                Ok(SoundEvent::Samples(samples)) => heard.extend(samples),
-                Ok(SoundEvent::Ended(why)) => return Err(format!("ended: {why}")),
+                Ok(Ok(samples)) => heard.extend(samples),
+                Ok(Err(e)) => return Err(e),
                 Err(_) => break,
             }
         }

@@ -80,6 +80,8 @@ pub enum PeerEvent {
     KeyframeRequested,
     /// Estimated uplink capacity, bits per second.
     Bandwidth(u64),
+    /// What the slowest viewer of our screen can take, bits per second.
+    ViewerLimit(u64),
     Closed(String),
 }
 
@@ -325,6 +327,7 @@ fn translate(event: Event) -> Option<PeerEvent> {
         },
         Event::KeyframeRequest(_) => PeerEvent::KeyframeRequested,
         Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => PeerEvent::Bandwidth(estimate.as_u64()),
+        Event::EgressBitrateEstimate(BweKind::Remb { estimate, .. }) => PeerEvent::ViewerLimit(estimate.as_u64()),
         _ => return None,
     })
 }

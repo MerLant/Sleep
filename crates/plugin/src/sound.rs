@@ -2,6 +2,7 @@
 //! need not belong to what is shown: see [`Sound`].
 
 use std::any::Any;
+use std::collections::BTreeMap;
 
 use crate::events::Events;
 
@@ -13,13 +14,17 @@ pub struct App {
 }
 
 /// What to capture. Never the client itself: the others would hear themselves.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Listen {
     /// All that the computer plays, but not the client.
     Everything,
-    /// These, by the `id` of an [`App`], mixed together. Never empty.
-    Apps(Vec<String>),
+    /// One program, by the `id` of an [`App`].
+    App(String),
 }
+
+/// What is heard, and how loud: from 1 to 100 percent of what it is on the computer.
+/// Every one is captured apart, and mixed by the client.
+pub type Sounds = BTreeMap<Listen, u32>;
 
 #[derive(Debug)]
 pub enum SoundEvent {
@@ -59,6 +64,9 @@ pub struct Sound {
     /// Programs that can be captured, without the client itself. Runs on any
     /// thread, may be slow and may ask the user for permission.
     pub apps: fn() -> Result<Vec<App>, String>,
-    /// Captures until the result is dropped. Runs on any thread.
+    /// Which of these programs would be heard with another one of them anyway, such as a
+    /// game with its launcher. They are not captured apart, or they would be heard twice.
+    pub within: fn(&[String]) -> Vec<String>,
+    /// Captures until the result is dropped. Runs on any thread; several may exist at once.
     pub start: fn(Listen, Sink) -> Result<Box<dyn Any + Send>, String>,
 }

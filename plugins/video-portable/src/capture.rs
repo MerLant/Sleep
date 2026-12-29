@@ -11,7 +11,7 @@ use pinray::{
     VideoCaptureTarget,
 };
 use sleep_plugin::sharing::{Encoding, Frames};
-use sleep_plugin::video::{Request, Share, Sink, Source};
+use sleep_plugin::video::{Kind, Request, Share, Sink, Source};
 
 use crate::codec::{Encoder, Frame};
 
@@ -22,13 +22,16 @@ pub fn sources() -> Result<Vec<Source>, String> {
             CaptureSource::Display(d) => displays.push(Source {
                 title: format!("{} ({}×{})", d.name, d.width, d.height),
                 id: format!("display:{}", d.id.0),
+                kind: Kind::Screen,
+                picture: None,
             }),
             // Systems list every overlay as a "window"; real ones have both a
             // title and an owning application.
             CaptureSource::Window(w) if !w.title.trim().is_empty() => {
                 if let Some(app) = w.app_name.filter(|a| !a.trim().is_empty()) {
-                    let title = if app == w.title { app } else { format!("{app}: {}", w.title) };
-                    windows.push(Source { title, id: format!("window:{}", w.id.0) });
+                    let title = if app == w.title { app.clone() } else { format!("{app}: {}", w.title) };
+                    let kind = Kind::Window(Some(app));
+                    windows.push(Source { title, id: format!("window:{}", w.id.0), kind, picture: None });
                 }
             }
             _ => {}

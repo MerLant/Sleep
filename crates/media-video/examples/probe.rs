@@ -1,6 +1,6 @@
 //! Lists what a plugin lets the user choose, then shares one source for some seconds and
 //! reports the frame rate and the load.
-//! `cargo run --release -p sleep-media-video --example probe -- <plugin folder> [part of a title] [seconds]`
+//! `cargo run --release -p sleep-media-video --example probe -- <plugin folder> [part of a title] [seconds] [kbit/s]`
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -30,7 +30,7 @@ fn cpu() -> Duration {
 /// Clicks the first source in the plugin's panel that fits.
 fn choose(sharer: Sharer, wanted: &str) -> Result<Stream, String> {
     let (tx, events) = mpsc::channel();
-    let panel = sharer.open(Values::new(), move |e| drop(tx.send(e)));
+    let panel = sharer.open(Values::new(), None, move |e| drop(tx.send(e)));
     let next = || match events.recv().map_err(|e| e.to_string())? {
         PanelEvent::Shown { views, stream, .. } => Ok((column(views), stream)),
         PanelEvent::Failed(e) => Err(e),
@@ -39,7 +39,7 @@ fn choose(sharer: Sharer, wanted: &str) -> Result<Stream, String> {
     // Whatever can be clicked, with its id.
     let mut sources = vec![];
     view.walk(&mut |v| {
-        if let (Some(id), Some(label)) = (&v.id, v.label()) {
+        if let (Some(id), Some(label)) = (&v.id, v.reads()) {
             println!("{id}: {label}");
             sources.extend(id.starts_with("source:").then_some((id, label)));
         }
@@ -51,14 +51,15 @@ fn choose(sharer: Sharer, wanted: &str) -> Result<Stream, String> {
 
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let folder = args.first().ok_or("usage: probe <plugin folder> [part of a title] [seconds]")?;
+    let folder = args.first().ok_or("usage: probe <plugin folder> [part of a title] [seconds] [kbit/s]")?;
     let wanted = args.get(1).map_or("", String::as_str);
     let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
+    let bitrate = args.get(3).and_then(|s| s.parse::<u32>().ok()).map_or(u32::MAX, |k| k.saturating_mul(1000));
     let stream = choose(Sharer::of(loader::load(Path::new(folder))?).ok_or("it shows nothing")?, wanted)?;
 
     let (tx, events) = mpsc::channel();
     let start = Instant::now();
-    let _share = Share::start(&stream, u32::MAX, move |e| drop(tx.send(e)))?;
+    let _share = Share::start(&stream, bitrate, move |e| drop(tx.send(e)))?;
     let (mut packets, mut bytes, mut first, mut busy) = (0u64, 0, None, cpu());
     while start.elapsed() < Duration::from_secs(seconds) {
         match events.recv_timeout(Duration::from_millis(100)) {

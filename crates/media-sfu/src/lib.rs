@@ -3,6 +3,8 @@
 //! One task owns one UDP socket and every media session, so there are no
 //! locks. Media is forwarded as encoded frames and is never decoded.
 
+mod downlink;
+
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 use metrics::{counter, gauge};
 use sleep_media_core::{DATAGRAM, MAX_TICK, PreciseTimers, rtc_config};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, UserId};
+use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
@@ -18,6 +21,8 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
+
+use crate::downlink::{Change, Downlink, FIRST_GUESS, Meter, TICK};
 
 pub type SessionId = u64;
 
@@ -27,6 +32,10 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 const KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 /// Datagrams handled per wakeup before timers and commands get a turn.
 const RECV_BATCH: usize = 64;
+/// How often the sender of a screen hears what its viewers can take, in case that was lost.
+const LIMIT_INTERVAL: Duration = Duration::from_secs(1);
+/// If no viewer is too slow. A number, as there is no message for that.
+const UNLIMITED: u64 = 1_000_000_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SfuError {
@@ -40,6 +49,9 @@ pub enum SfuError {
 pub enum SfuEvent {
     /// Must be delivered to the client, which replies through [`Sfu::answer`].
     Offer { session: SessionId, user: UserId, sdp: String, tracks: Vec<TrackInfo> },
+    /// The connection of `user` is too slow for the screen of `source`: they only get its
+    /// sound until it is fast enough again.
+    Paused { session: SessionId, user: UserId, source: UserId, paused: bool },
     /// The session died on its own (not through [`Sfu::leave`]).
     Closed { session: SessionId, user: UserId, reason: &'static str },
 }
@@ -90,6 +102,7 @@ impl Sfu {
                 peers: HashMap::new(),
                 routes: HashMap::new(),
                 dirty: VecDeque::new(),
+                balance_at: Instant::now(),
             };
             engine.run(command_rx).await
         };
@@ -126,6 +139,10 @@ struct TrackIn {
     mid: Mid,
     kind: TrackKind,
     keyframe_asked: Option<Instant>,
+    /// Of a screen.
+    meter: Meter,
+    /// The limit its sender has heard last, and when.
+    limit: Option<(u64, Instant)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -160,6 +177,7 @@ struct Peer {
     tracks_out: Vec<TrackOut>,
     pending: Option<SdpPendingOffer>,
     watching: Option<UserId>,
+    downlink: Downlink,
     closing: Option<&'static str>,
 }
 
@@ -253,7 +271,8 @@ impl Peer {
     fn wants(&self, t: &TrackOut) -> bool {
         match t.kind {
             TrackKind::Voice | TrackKind::Sounds => true,
-            TrackKind::Screen | TrackKind::ScreenSound => self.watching == Some(t.user),
+            TrackKind::Screen => self.watching == Some(t.user) && !self.downlink.is_paused(),
+            TrackKind::ScreenSound => self.watching == Some(t.user),
         }
     }
 
@@ -300,6 +319,21 @@ impl Peer {
             track.keyframe_asked = Some(Instant::now());
         }
     }
+
+    /// Tells the sender of a screen how many bits per second its viewers can take. Returns
+    /// true if there was something to tell.
+    fn tell_limit(&mut self, mid: Mid, limit: u64, now: Instant) -> bool {
+        let Some(track) = self.tracks_in.iter_mut().find(|t| t.mid == mid) else { return false };
+        if track.limit.is_some_and(|(told, at)| told.abs_diff(limit) <= told / 20 && now - at < LIMIT_INTERVAL) {
+            return false;
+        }
+        let mut api = self.rtc.direct_api();
+        // There is none before the first packet.
+        let Some(stream) = api.stream_rx_by_mid(mid, None) else { return false };
+        stream.request_remb(Bitrate::from(limit));
+        track.limit = Some((limit, now));
+        true
+    }
 }
 
 struct Engine {
@@ -311,6 +345,8 @@ struct Engine {
     routes: HashMap<SocketAddr, SessionId>,
     /// Sessions whose `poll_output` has to be drained.
     dirty: VecDeque<SessionId>,
+    /// When to look at the connections of viewers again.
+    balance_at: Instant,
 }
 
 impl Engine {
@@ -364,6 +400,47 @@ impl Engine {
             }
             self.touch(id);
         }
+        if self.balance_at <= now {
+            self.balance_at = now + TICK;
+            self.balance(now);
+        }
+    }
+
+    /// Fits every screen to those who watch it, and pauses it for who is too slow.
+    fn balance(&mut self, now: Instant) {
+        let mut screens = vec![];
+        for (id, p) in &mut self.peers {
+            if let Some(t) = p.tracks_in.iter_mut().find(|t| t.kind == TrackKind::Screen) {
+                screens.push((*id, p.user, p.room, t.mid, t.meter.rate(now)));
+            }
+        }
+        for (source, user, room, mid, rate) in screens {
+            let mut limit = UNLIMITED;
+            let mut waiting = None;
+            for (id, p) in self.peers.iter_mut().filter(|(_, p)| p.room == room && p.watching == Some(user)) {
+                let capacity = p.downlink.capacity;
+                let change = p.downlink.tick(now, rate);
+                if change == Some(Change::Remeasure) {
+                    p.rtc.bwe().reset(Bitrate::from(capacity));
+                } else if change.is_some() {
+                    let paused = p.downlink.is_paused();
+                    info!("user {}: screen paused: {paused}, {rate} bit/s of {capacity}", p.user);
+                    let _ = self.events.send(SfuEvent::Paused { session: *id, user: p.user, source: user, paused });
+                    p.tracks_out.iter_mut().for_each(|t| t.need_keyframe = true);
+                }
+                p.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::from(p.downlink.wanted(now, rate)));
+                limit = limit.min(p.downlink.limit(now).unwrap_or(UNLIMITED));
+                if p.tracks_out.iter().any(|t| t.kind == TrackKind::Screen && t.need_keyframe && p.wants(t)) {
+                    waiting = Some(*id);
+                }
+            }
+            if let Some(viewer) = waiting {
+                self.refresh_video(viewer);
+            }
+            if self.peers.get_mut(&source).is_some_and(|p| p.tell_limit(mid, limit, now)) {
+                self.touch(source);
+            }
+        }
     }
 
     fn datagram(&mut self, source: SocketAddr, data: &[u8]) {
@@ -412,6 +489,10 @@ impl Engine {
             Command::Watch { session, target } => {
                 if let Some(p) = self.peers.get_mut(&session) {
                     p.watching = target;
+                    p.downlink.restart(Instant::now());
+                    if target.is_none() {
+                        p.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::ZERO);
+                    }
                     for t in &mut p.tracks_out {
                         t.need_keyframe = true;
                     }
@@ -425,7 +506,7 @@ impl Engine {
     fn join(&mut self, session: SessionId, user: UserId, room: ChannelId, offer: &str) -> Result<String, SfuError> {
         let offer = SdpOffer::from_sdp_string(offer).map_err(|_| SfuError::BadOffer)?;
         let now = Instant::now();
-        let mut rtc = rtc_config().set_ice_lite(true).build(now);
+        let mut rtc = rtc_config().set_ice_lite(true).enable_bwe(Some(Bitrate::from(FIRST_GUESS))).build(now);
         for c in &self.candidates {
             if let Ok(c) = Candidate::host(*c, "udp") {
                 rtc.add_local_candidate(c);
@@ -445,6 +526,7 @@ impl Engine {
             tracks_out: vec![],
             pending: None,
             watching: None,
+            downlink: Downlink::new(now),
             closing: None,
         };
         for (id, other) in self.peers.iter().filter(|(_, p)| p.room == room) {
@@ -555,7 +637,13 @@ impl Engine {
                 // Only the client's own offer adds receiving media, and one
                 // track per kind is all the protocol allows.
                 if m.direction.is_receiving() && !known(kind) {
-                    p.tracks_in.push(TrackIn { mid: m.mid, kind, keyframe_asked: None });
+                    p.tracks_in.push(TrackIn {
+                        mid: m.mid,
+                        kind,
+                        keyframe_asked: None,
+                        meter: Meter::default(),
+                        limit: None,
+                    });
                     let (user, room) = (p.user, p.room);
                     let others: Vec<_> =
                         self.peers.iter().filter(|(o, p)| **o != id && p.room == room).map(|(o, _)| *o).collect();
@@ -571,6 +659,9 @@ impl Engine {
                 if !data.contiguous && !data.is_keyframe() {
                     p.request_keyframe(data.mid);
                 }
+                if let Some(t) = p.tracks_in.iter_mut().find(|t| t.mid == data.mid && t.kind == TrackKind::Screen) {
+                    t.meter.add(Instant::now(), data.data.len());
+                }
                 let room = p.room;
                 let mut sent = vec![];
                 for (other, o) in self.peers.iter_mut().filter(|(o, p)| **o != id && p.room == room) {
@@ -583,9 +674,17 @@ impl Engine {
                     self.touch(other);
                 }
             }
+            Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                debug!("user {} can take {estimate}", p.user);
+                p.downlink.capacity = estimate.as_u64();
+            }
+            // Late, if the picture is paused.
             Event::KeyframeRequest(req) => {
-                let source =
-                    p.tracks_out.iter().find(|t| t.state == OutState::Open(req.mid)).map(|t| (t.source, t.source_mid));
+                let source = p
+                    .tracks_out
+                    .iter()
+                    .find(|t| t.state == OutState::Open(req.mid) && p.wants(t))
+                    .map(|t| (t.source, t.source_mid));
                 if let Some((source, mid)) = source {
                     if let Some(s) = self.peers.get_mut(&source) {
                         s.request_keyframe(mid);

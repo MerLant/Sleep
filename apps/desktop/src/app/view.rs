@@ -517,10 +517,23 @@ impl AppView {
                     .bg(gpui::black())
                     .children(self.native.clone())
                     .children(picture)
-                    .when(self.picture.is_none(), |d| {
+                    .when(self.picture.is_none() && !self.watch_paused, |d| {
                         d.child(div().absolute().inset_0().child(empty("", "Ждём картинку…")))
                     }),
             )
+            // Below the picture: a native video layer would cover it.
+            .when(self.watch_paused, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .py_2()
+                        .bg(color::panel())
+                        .text_sm()
+                        .text_color(color::moon())
+                        .child("Картинка на паузе: не хватает скорости интернета. Звук идёт, картинка вернётся сама"),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -1128,8 +1141,16 @@ impl AppView {
             this.toggle_share();
             cx.notify();
         }));
+        let mixer = voice.sharing.then(|| {
+            icon_button("share-sound", "sliders-vertical", "Окно, качество и звук показа").outline().on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.open_sharing();
+                    cx.notify();
+                }),
+            )
+        });
         let [before, after] = self.around(&Region::Switches, cx);
-        row.relative().children(before).child(share).children(after)
+        row.relative().children(before).child(share).children(mixer).children(after)
     }
 
     /// Deletes a room or a topic with the second click.
@@ -1166,7 +1187,7 @@ impl AppView {
 
     pub fn close_button(&self, cx: &mut Cx) -> AnyElement {
         let label = match (self.center, self.watching) {
-            (Center::SharePicker, _) => "Отмена",
+            (Center::SharePicker, _) if !self.voice.as_ref().is_some_and(|v| v.sharing) => "Отмена",
             (_, Some(_)) => "← К трансляции",
             _ => "Закрыть",
         };
@@ -1345,6 +1366,7 @@ impl AppView {
 
     /// The plugin decides what can be chosen; we only draw it, and start.
     fn picker_view(&self, cx: &mut Cx) -> impl IntoElement {
+        let sharing = self.voice.as_ref().is_some_and(|v| v.sharing);
         let body = match &self.picker {
             None => empty("Для демонстрации нужен видеоплагин", crate::plugins::INSTALL_VIDEO).into_any_element(),
             Some(Picker { failed: Some(e), .. }) => empty("Плагин не может показать экран", e).into_any_element(),
@@ -1369,12 +1391,16 @@ impl AppView {
             .child(self.header("Демонстрация экрана", Some(self.close_button(cx))))
             .children(self.sharers(cx))
             .child(div().flex_1().min_h_0().child(body))
-            .children(self.picker.as_ref().map(|picker| {
+            .children(self.picker.as_ref().map(|_| {
                 div().flex_none().p_4().border_t_1().border_color(color::line()).flex().justify_end().child(
                     Button::new("start-share")
                         .primary()
-                        .label("Начать демонстрацию")
-                        .disabled(picker.stream.is_none())
+                        .label(if sharing {
+                            "Переключить показ"
+                        } else {
+                            "Начать демонстрацию"
+                        })
+                        .disabled(!self.has_choice())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.start_share();
                             cx.notify();

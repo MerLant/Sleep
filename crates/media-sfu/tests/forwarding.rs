@@ -2,11 +2,14 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent, bind_udp_std};
 use sleep_media_sfu::{Sfu, SfuEvent};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, UserId};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 
@@ -18,6 +21,50 @@ struct Client {
     rx: UnboundedReceiver<PeerEvent>,
     tracks: Vec<TrackInfo>,
     seen: VecDeque<PeerEvent>,
+    /// What the server is reached at.
+    addr: SocketAddr,
+}
+
+const DISTANCE: Duration = Duration::from_millis(15);
+
+/// A connection to `server` that takes only so many bits per second towards the client. The
+/// rest waits for up to 300 ms, and is lost beyond that. Every way takes [`DISTANCE`].
+async fn slow_link(server: SocketAddr, rate: Arc<AtomicU64>) -> SocketAddr {
+    let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = near.local_addr().unwrap();
+    // Delivers in order, not before the time.
+    let deliver = |socket: Arc<UdpSocket>| {
+        let (queue, mut queued) = unbounded_channel::<(Instant, SocketAddr, Vec<u8>)>();
+        tokio::spawn(async move {
+            while let Some((at, to, data)) = queued.recv().await {
+                tokio::time::sleep_until((at + DISTANCE).into()).await;
+                let _ = socket.send_to(&data, to).await;
+            }
+        });
+        queue
+    };
+    let (to_client, to_server) = (deliver(near.clone()), deliver(far.clone()));
+    tokio::spawn(async move {
+        let (mut up, mut down) = ([0; 2048], [0; 2048]);
+        let (mut client, mut free) = (None, Instant::now());
+        loop {
+            tokio::select! {
+                Ok((n, from)) = near.recv_from(&mut up) => {
+                    client = Some(from);
+                    let _ = to_server.send((Instant::now(), server, up[..n].to_vec()));
+                }
+                Ok((n, _)) = far.recv_from(&mut down) => {
+                    let now = Instant::now();
+                    free = free.max(now);
+                    let Some(client) = client.filter(|_| free - now < Duration::from_millis(300)) else { continue };
+                    free += Duration::from_secs_f64(n as f64 * 8.0 / rate.load(Ordering::Relaxed) as f64);
+                    let _ = to_client.send((free, client, down[..n].to_vec()));
+                }
+            }
+        }
+    });
+    addr
 }
 
 struct Rig {
@@ -25,6 +72,11 @@ struct Rig {
     events: UnboundedReceiver<SfuEvent>,
     addr: SocketAddr,
     clients: Vec<Client>,
+    pauses: Vec<(UserId, bool)>,
+    /// How many pictures have been shared.
+    frame: u64,
+    /// What the sharer may send, as far as its own connection is concerned.
+    uplink: u64,
 }
 
 impl Rig {
@@ -35,21 +87,31 @@ impl Rig {
         let addr = socket.local_addr().unwrap();
         let (sfu, events, engine) = Sfu::new(socket, vec![addr]);
         tokio::spawn(engine);
-        Self { sfu, events, addr, clients: vec![] }
+        Self { sfu, events, addr, clients: vec![], pauses: vec![], frame: 0, uplink: 1_500_000 }
     }
 
     async fn join(&mut self, user: i64, room: i64) -> usize {
-        let (peer, offer) = Peer::connect(self.addr).unwrap();
+        self.join_over(self.addr, user, room).await
+    }
+
+    async fn join_over(&mut self, addr: SocketAddr, user: i64, room: i64) -> usize {
+        let (peer, offer) = Peer::connect(addr).unwrap();
         let session = user as u64;
         let answer = self.sfu.join(session, UserId(user), ChannelId(room), offer).await.unwrap();
         let (tx, command_rx) = unbounded_channel();
         let (event_tx, rx) = unbounded_channel();
-        tx.send(PeerCommand::Answer(answer)).unwrap();
+        tx.send(PeerCommand::Answer(self.route(answer, addr))).unwrap();
         tokio::spawn(peer.run(command_rx, event_tx));
-        self.clients.push(Client { session, tx, rx, tracks: vec![], seen: VecDeque::new() });
+        self.clients.push(Client { session, tx, rx, tracks: vec![], seen: VecDeque::new(), addr });
         let index = self.clients.len() - 1;
         self.until(index, |e| matches!(e, PeerEvent::Connected)).await;
         index
+    }
+
+    /// The same candidates, but over another address.
+    fn route(&self, sdp: String, addr: SocketAddr) -> String {
+        let place = |a: SocketAddr| format!("{} {} typ", a.ip(), a.port());
+        sdp.replace(&place(self.addr), &place(addr))
     }
 
     /// Relays signalling until `client` sees a matching event.
@@ -71,11 +133,15 @@ impl Rig {
 
     fn relay(&mut self) {
         while let Ok(e) = self.events.try_recv() {
-            if let SfuEvent::Offer { session, sdp, tracks, .. } = e
-                && let Some(c) = self.clients.iter_mut().find(|c| c.session == session)
-            {
-                c.tracks = tracks;
-                let _ = c.tx.send(PeerCommand::Offer(sdp));
+            match e {
+                SfuEvent::Offer { session, sdp, tracks, .. } => {
+                    let Some(i) = self.clients.iter().position(|c| c.session == session) else { continue };
+                    let sdp = self.route(sdp, self.clients[i].addr);
+                    self.clients[i].tracks = tracks;
+                    let _ = self.clients[i].tx.send(PeerCommand::Offer(sdp));
+                }
+                SfuEvent::Paused { user, paused, .. } => self.pauses.push((user, paused)),
+                SfuEvent::Closed { .. } => {}
             }
         }
         for c in &mut self.clients {
@@ -257,4 +323,113 @@ async fn leaving_removes_tracks_and_rejoining_restores_them() {
         }
     });
     rig.until(b, |e| matches!(e, PeerEvent::Media { video: false, .. })).await;
+}
+
+struct Second {
+    /// What the sharer sends at the end of it, bits per second.
+    limit: u64,
+    /// Pictures and sounds that have reached each viewer.
+    got: Vec<usize>,
+}
+
+/// Shares a screen like the client does: as many bits as the viewers take, but at least
+/// `least` and at most `most`. Prints what happens every second.
+async fn share(rig: &mut Rig, sharer: usize, viewers: &[usize], bits: (u64, u64), seconds: u64) -> Vec<Second> {
+    let (least, most) = bits;
+    let start = Instant::now();
+    // Like the client: what its own connection takes at first, then what is estimated.
+    let (mut limit, mut viewers_take) = (1_500_000, most);
+    let mut frame = rig.frame;
+    rig.clients[sharer].tx.send(PeerCommand::DesiredScreenBitrate(most)).unwrap();
+    let mut seconds_seen = vec![];
+    let mut key = false;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let mut got = vec![0; viewers.len() * 2];
+        for _ in 0..30 {
+            rig.relay();
+            for e in rig.clients[sharer].seen.drain(..) {
+                match e {
+                    PeerEvent::ViewerLimit(to) => viewers_take = to.clamp(least, most),
+                    PeerEvent::Bandwidth(to) => rig.uplink = to * 85 / 100,
+                    PeerEvent::KeyframeRequested => key = true,
+                    _ => {}
+                }
+            }
+            for (i, viewer) in viewers.iter().enumerate() {
+                for e in rig.clients[*viewer].seen.drain(..) {
+                    if let PeerEvent::Media { video, .. } = e {
+                        got[i * 2 + usize::from(!video)] += 1;
+                    }
+                }
+            }
+            limit = viewers_take.min(rig.uplink);
+            let size = limit / 8 / 30;
+            let PeerCommand::Video(picture) = picture(0, key, size as usize * if key { 3 } else { 1 }) else {
+                unreachable!()
+            };
+            key = false;
+            let tx = &rig.clients[sharer].tx;
+            tx.send(PeerCommand::Video(EncodedFrame { time: frame * 3000, ..picture })).unwrap();
+            let sound = vec![0xfc; 300].into();
+            tx.send(PeerCommand::ScreenSound(EncodedFrame { time: frame * 1600, data: sound })).unwrap();
+            frame += 1;
+            tokio::time::sleep(Duration::from_micros(32_000)).await;
+        }
+        println!(
+            "{:>3} s: limit {:>5} kbit/s, pictures and sounds {got:?}, {:?}",
+            start.elapsed().as_secs(),
+            limit / 1000,
+            rig.pauses
+        );
+        seconds_seen.push(Second { limit, got });
+    }
+    rig.frame = frame;
+    seconds_seen
+}
+
+/// Somebody shares a screen; one viewer has a fast connection, and the other one takes only so
+/// many bits per second. Returns the two viewers with the sharer first.
+async fn watched_by_two(slow: &Arc<AtomicU64>) -> (Rig, usize, [usize; 2]) {
+    let mut rig = Rig::new();
+    let sharer = rig.join(1, 10).await;
+    let fast = rig.join(2, 10).await;
+    let link = slow_link(rig.addr, slow.clone()).await;
+    let slow = rig.join_over(link, 3, 10).await;
+    rig.settle().await;
+    rig.sfu.watch(2, Some(UserId(1)));
+    rig.sfu.watch(3, Some(UserId(1)));
+    (rig, sharer, [fast, slow])
+}
+
+/// What 1080p60 asks for, and the least it goes down to for viewers.
+const BITS: (u64, u64) = (1_900_000, 7_500_000);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bitrate_follows_the_slowest_viewer() {
+    let (mut rig, sharer, viewers) = watched_by_two(&Arc::new(AtomicU64::new(4_000_000))).await;
+    let seen = share(&mut rig, sharer, &viewers, BITS, 25).await;
+    // A second is about 30 pictures.
+    assert!(seen[1..].iter().all(|s| s.got[0] >= 20), "the fast viewer has to wait");
+    let last = &seen[15..];
+    assert!(last.iter().all(|s| (BITS.0..4_000_000).contains(&s.limit)), "the limit does not fit");
+    assert!(last.iter().map(|s| s.got[2]).sum::<usize>() >= last.len() * 25, "the slow viewer misses pictures");
+    assert_eq!(rig.pauses, []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_is_too_slow_gets_only_the_sound_for_a_while() {
+    let rate = Arc::new(AtomicU64::new(1_000_000));
+    let (mut rig, sharer, viewers) = watched_by_two(&rate).await;
+    let seen = share(&mut rig, sharer, &viewers, BITS, 16).await;
+    assert_eq!(rig.pauses, [(UserId(3), true)]);
+    for s in &seen[13..] {
+        // Probes repeat old packets, which may complete an old picture.
+        assert!(s.got[2] <= 2 && s.got[3] >= 20, "not only the sound: {:?}", s.got);
+        assert!(s.got[0] >= 25 && s.limit > 4_000_000, "the other one still has less");
+    }
+    // The connection becomes better, though not good enough for what the other one gets.
+    rate.store(4_000_000, Ordering::Relaxed);
+    let seen = share(&mut rig, sharer, &viewers, BITS, 28).await;
+    assert_eq!(rig.pauses, [(UserId(3), true), (UserId(3), false)]);
+    assert!(seen[25..].iter().all(|s| s.got[2] >= 20 && s.limit < 4_000_000), "it does not go on");
 }

@@ -79,7 +79,7 @@ fn filter(listen: &Listen) -> Result<Retained<SCContentFilter>, String> {
         // Any will do: programs are heard wherever their windows are.
         let display = content.displays().firstObject().ok_or("нет экрана")?;
         let new = SCContentFilter::alloc();
-        let Listen::Apps(wanted) = listen else {
+        let Listen::App(wanted) = listen else {
             // The configuration leaves out this process, but not our others.
             let ours: Vec<_> = content.applications().iter().filter(|a| is_us(a.processID())).collect();
             return Ok(SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
@@ -89,7 +89,7 @@ fn filter(listen: &Listen) -> Result<Retained<SCContentFilter>, String> {
                 &NSArray::new(),
             ));
         };
-        let is_wanted = |a: &Retained<SCRunningApplication>| wanted.contains(&a.applicationName().to_string());
+        let is_wanted = |a: &Retained<SCRunningApplication>| a.applicationName().to_string() == *wanted;
         let apps: Vec<_> = content.applications().iter().filter(is_wanted).collect();
         if apps.is_empty() {
             return Err("программа закрыта".into());

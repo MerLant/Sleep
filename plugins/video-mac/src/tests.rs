@@ -226,6 +226,46 @@ fn a_delta_frame_without_a_keyframe_is_an_error() {
     assert!(viewer.decode(&[0, 0, 0, 1, 0x41, 1, 2, 3], 0).is_err());
 }
 
+/// Blocks of random colours: never enough bits.
+fn noise(width: u32, height: u32) -> Vec<codec::Frame> {
+    let picture = |n: u32| {
+        let block = |x: u32, y: u32| (n * 7919 + (y / 8) * 1009 + x / 8 + 1).wrapping_mul(2_654_435_761).to_be_bytes();
+        let pixels = (0..width * height).flat_map(|i| {
+            let [r, g, b, _] = block(i % width, i / width);
+            [r, g, b, 255]
+        });
+        upload(&frame(width, height, pixels.collect()))
+    };
+    (0..8).map(picture).collect()
+}
+
+/// Fewer frames have to be better ones: about as many bits as before in all.
+#[test]
+fn skipped_frames_leave_their_bits_to_the_others() {
+    let config = EncoderConfig { width: 1280, height: 720, fps: 60, bitrate: 6_000_000 };
+    let (tx, packets) = mpsc::channel();
+    let on_packet = move |time, _, data: &[u8]| tx.send((time, data.len())).unwrap_or_default();
+    let mut encoder = codec::Encoder::new(config, Box::new(on_packet)).unwrap();
+    let frames = noise(1280, 720);
+    let mut time = 0;
+    for fps in [60, 30, 15] {
+        encoder.set_rate(config.bitrate, fps);
+        // The first two seconds are for the encoder to settle.
+        let settled = time + 2 * 90_000;
+        let mut sizes = vec![];
+        for n in 0..fps * 5 {
+            encoder.encode(&frames[n as usize % 8], time, false).unwrap();
+            time += u64::from(90_000 / fps);
+            // It may leave out a frame.
+            sizes.extend(packets.recv_timeout(Duration::from_millis(40)));
+        }
+        sizes.retain(|(at, _)| *at >= settled);
+        let rate = sizes.iter().map(|(_, size)| size * 8).sum::<usize>() / 3;
+        println!("{fps} fps: {} kbit/s, {} frames", rate / 1000, sizes.len());
+        assert!((3_000_000..9_000_000).contains(&rate), "{fps} fps: {rate} bit/s");
+    }
+}
+
 /// `cargo test -p sleep-plugin-video-mac --release -- --ignored --nocapture`
 #[test]
 #[ignore = "benchmark"]

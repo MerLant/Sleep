@@ -6,14 +6,28 @@ use std::sync::Arc;
 
 use crate::events::Events;
 use crate::panel::{Panel, Values};
-use crate::sound::Listen;
+use crate::ui::Image;
 
 /// Something that can be shown: a screen or a window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
     pub id: String,
     pub title: String,
+    pub kind: Kind,
+    /// What it looks like now, no larger than a [`PREVIEW`]. `None` if the system does
+    /// not tell.
+    pub picture: Option<Image>,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    Screen,
+    /// With the `id` of the [`App`](crate::sound::App) it belongs to, if that is known.
+    Window(Option<String>),
+}
+
+/// The largest width and height of a [picture](Source::picture).
+pub const PREVIEW: (u32, u32) = (416, 234);
 
 /// What the user has chosen in the plugin's [panel](Panel). The stream should fit
 /// into the limits, keep the proportions, and have even sides.
@@ -24,8 +38,9 @@ pub struct Request {
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
-    /// The client starts the plugin's [`Sound`](crate::sound::Sound) with it.
-    pub listen: Option<Listen>,
+    /// Whether fewer frames may be sent while the network does not take enough bits, and
+    /// fewer bits while a viewer cannot take them.
+    pub adaptive: bool,
     /// Whatever else the panel has to tell the plugin's `start`.
     pub options: Values,
 }
@@ -146,13 +161,14 @@ pub trait Viewer: Send {
     }
 }
 
+pub type OpenPanel = fn(&Values, Option<&Request>) -> Result<Box<dyn Panel>, String>;
 pub type StartShare = fn(Request, u32, Sink) -> Result<Box<dyn Share>, String>;
 
 #[derive(Clone, Copy)]
 pub struct Sharing {
     /// Where the user chooses what to show, and how. Gets what the last one wanted to
-    /// remember.
-    pub panel: fn(&Values) -> Result<Box<dyn Panel>, String>,
+    /// remember. If something is shown already, also what: the user may change it.
+    pub panel: OpenPanel,
     /// Gets the bits per second the network takes at first.
     pub start: StartShare,
 }
