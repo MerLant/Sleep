@@ -173,16 +173,28 @@ mod tests {
         let api = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugin");
         let dir = std::env::temp_dir().join(format!("sleep-plugin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
-            .arg(api.join("include"))
-            .arg(api.join("examples/gain.c"))
-            .arg("-o")
-            .arg(dir.join(PLUGIN_FILE))
-            .arg("-lm")
-            .status()
-            .unwrap();
-        assert!(built.success());
+        let target = format!(
+            "{}-{}",
+            std::env::consts::ARCH,
+            if cfg!(windows) {
+                "pc-windows-msvc"
+            } else if cfg!(target_os = "macos") {
+                "apple-darwin"
+            } else {
+                "unknown-linux-gnu"
+            }
+        );
+        let mut compiler = cc::Build::new();
+        compiler.target(&target).host(&target).opt_level(2).cargo_metadata(false);
+        let compiler = compiler.warnings(true).extra_warnings(true).warnings_into_errors(true).get_compiler();
+        let mut build = compiler.to_command();
+        build.current_dir(&dir).arg("-I").arg(api.join("include")).arg(api.join("examples/gain.c"));
+        if compiler.is_like_msvc() {
+            build.args(["/LD", "/utf-8"]).arg(format!("/Fe{PLUGIN_FILE}"));
+        } else {
+            build.args(["-shared", "-fPIC", "-o", PLUGIN_FILE, "-lm"]);
+        }
+        assert!(build.status().unwrap().success());
 
         let load = |dir: &Path| loader::load(dir).and_then(add_nodes);
         load(&dir).unwrap();
@@ -211,8 +223,10 @@ mod tests {
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::copy(dir.join(PLUGIN_FILE), copy.join(PLUGIN_FILE)).unwrap();
         assert!(load(&copy).unwrap_err().contains("занят"));
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::remove_dir_all(&copy).unwrap();
+        for folder in [&dir, &copy] {
+            // Windows keeps the file of a loaded library.
+            assert!(std::fs::remove_dir_all(folder).is_ok() || cfg!(windows));
+        }
         assert!(load(&dir.with_extension("none")).is_err());
     }
 

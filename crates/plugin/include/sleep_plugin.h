@@ -25,6 +25,9 @@
 
 #define SLEEP_MAX_CHANNELS 2
 
+// Hides what decoding and the network add to the time a picture takes.
+#define Clock_DELAY 25000000
+
 // The `abi_version` of everything a plugin exports.
 #define SLEEP_ABI_VERSION 1
 
@@ -242,8 +245,8 @@ typedef struct sleep_video {
   //
   // If `view` is not null, a plugin that can draw by itself, without a detour
   // through memory, puts there what the system's windows are made of: an NSView
-  // on macOS, there is nothing for other systems yet. The client puts it into
-  // its window, and from then on decides about its place and size; the plugin
+  // on macOS, an HWND of the calling thread on Windows, there is nothing for
+  // other systems yet. The client puts it into its window, and from then on decides about its place and size; the plugin
   // fits the picture into it, keeps its proportions, and leaves the rest black.
   //
   // Otherwise the plugin hands over pictures. Every one has to be able to do

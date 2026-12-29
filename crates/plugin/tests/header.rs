@@ -87,7 +87,7 @@ fn header() -> String {
         ..Config::default()
     };
     config.export.include = NAMES.iter().map(|(rust, _)| (*rust).to_owned()).collect();
-    config.export.exclude = vec!["ENTRY".into(), "Entry".into()];
+    config.export.exclude = ["ENTRY", "Entry", "START_CODE", "NAL_IDR", "NAL_SPS", "NAL_PPS"].map(Into::into).into();
     config.export.rename = NAMES.iter().map(|(rust, c)| ((*rust).to_owned(), (*c).to_owned())).collect();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let files = ["lib.rs", "raw.rs", "video.rs"];

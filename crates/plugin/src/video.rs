@@ -118,8 +118,8 @@ pub struct RawVideo {
     ///
     /// If `view` is not null, a plugin that can draw by itself, without a detour
     /// through memory, puts there what the system's windows are made of: an NSView
-    /// on macOS, there is nothing for other systems yet. The client puts it into
-    /// its window, and from then on decides about its place and size; the plugin
+    /// on macOS, an HWND of the calling thread on Windows, there is nothing for
+    /// other systems yet. The client puts it into its window, and from then on decides about its place and size; the plugin
     /// fits the picture into it, keeps its proportions, and leaves the rest black.
     ///
     /// Otherwise the plugin hands over pictures. Every one has to be able to do
@@ -251,7 +251,7 @@ pub trait Share: Send {
 pub trait Viewer: Send {
     /// Takes one access unit. After an error, the next one is a keyframe.
     fn decode(&mut self, data: &[u8], time: u64) -> Result<(), String>;
-    /// What it draws in, an `NSView` on macOS. Null if it sends pictures.
+    /// What it draws in, an `NSView` or an `HWND`. Null if it sends pictures.
     fn view(&self) -> *mut c_void {
         std::ptr::null_mut()
     }

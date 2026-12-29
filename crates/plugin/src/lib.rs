@@ -6,6 +6,8 @@
 //! it in the C interface of [`raw`]. Plugins that show screens are described in
 //! [`video`].
 
+pub mod annexb;
+pub mod clock;
 mod export;
 pub mod filter;
 pub mod host;

@@ -12,7 +12,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, warn};
 
 use crate::turn::{Incoming, Relay};
-use crate::{AUDIO_CLOCK, DATAGRAM, MAX_TICK, VIDEO_CLOCK, bind_udp, local_ip_towards, rtc_config};
+use crate::{AUDIO_CLOCK, DATAGRAM, MAX_TICK, PreciseTimers, VIDEO_CLOCK, bind_udp, local_ip_towards, rtc_config};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
@@ -94,6 +94,8 @@ pub struct Peer {
     remote: Vec<IpAddr>,
     /// Our address at the relay.
     relayed: Option<SocketAddr>,
+    /// For sending, and for the sound of the same call.
+    _timers: PreciseTimers,
 }
 
 impl Peer {
@@ -125,6 +127,7 @@ impl Peer {
             relay: None,
             remote: vec![],
             relayed: None,
+            _timers: PreciseTimers::new(),
         };
         Ok((peer, offer))
     }

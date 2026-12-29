@@ -29,6 +29,7 @@ axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 cpal = "0.18"
 dashmap = "6"
+cc = "1"
 cbindgen = { version = "0.29", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
@@ -81,6 +82,7 @@ objc2-core-video = "0.3"
 objc2-foundation = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-video-toolbox = "0.3"
+windows = "0.62"
 webrtc-audio-processing = { version = "2.1", features = ["bundled"] }
 
 [profile.dev]
@@ -94,3 +96,27 @@ debug = false
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# GPUI 0.3 with native views on Windows, where the video plugin draws:
+# https://github.com/zed-industries/gpui/pull/407. The commit before the pull
+# request was merged with main: gpui-component 1.2 does not build with newer ones.
+# To be removed when a release of GPUI has them.
+[patch.crates-io]
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui-macros = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_derive_refineable = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_http_client = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_platform_apple = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_platform_ios = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_platform_linux = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_platform_macos = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_platform_web = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_platform_windows = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_refineable = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_renderer_d3d11 = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_renderer_wgpu = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_scheduler = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_shared_string = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_sum_tree = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }
+gpui_util = { git = "https://github.com/zed-industries/gpui", rev = "a05bcd67a28bcd00524db9b6ead0f8e321475f8f" }

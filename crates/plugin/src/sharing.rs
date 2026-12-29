@@ -90,7 +90,7 @@ impl Encoding {
     pub fn start<E: Encoder + 'static>(
         request: &Request,
         sink: Sink,
-        open: fn(EncoderConfig, OnPacket) -> Result<E, String>,
+        open: impl Fn(EncoderConfig, OnPacket) -> Result<E, String> + Send + 'static,
     ) -> Result<(Self, Frames<E::Frame>), String> {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
@@ -140,7 +140,7 @@ fn encode<E: Encoder>(
     control: &Control,
     request: &Request,
     sink: &Sink,
-    open: fn(EncoderConfig, OnPacket) -> Result<E, String>,
+    open: impl Fn(EncoderConfig, OnPacket) -> Result<E, String>,
 ) -> Result<(), String> {
     let start = Instant::now();
     let mut encoder: Option<(E, EncoderConfig, (u32, u32))> = None;

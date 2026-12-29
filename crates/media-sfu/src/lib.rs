@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use metrics::{counter, gauge};
-use sleep_media_core::{DATAGRAM, MAX_TICK, rtc_config};
+use sleep_media_core::{DATAGRAM, MAX_TICK, PreciseTimers, rtc_config};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, UserId};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, Mid};
@@ -82,6 +82,7 @@ impl Sfu {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::unbounded_channel();
         let engine = async move {
+            let _timers = PreciseTimers::new();
             let engine = Engine {
                 socket: UdpSocket::from_std(socket)?,
                 candidates,

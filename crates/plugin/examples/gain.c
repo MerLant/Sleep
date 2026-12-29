@@ -1,6 +1,10 @@
 /* The smallest useful plugin: a volume knob for the microphone.
  *
  *   cc -shared -fPIC -O2 -I crates/plugin/include crates/plugin/examples/gain.c -o plugin.dylib
+ *
+ * On Windows, in the "x64 Native Tools Command Prompt":
+ *
+ *   cl /LD /O2 /utf-8 /I crates/plugin/include crates/plugin/examples/gain.c /Fe:plugin.dll
  */
 #include <math.h>
 #include <stdlib.h>
@@ -29,6 +33,8 @@ static int32_t process(void *data, sleep_block *block, char *error, uint32_t err
   return 0;
 }
 
+static void destroy(void *data) { free(data); }
+
 static const sleep_param params[] = {{"gain", "Усиление", "дБ", SLEEP_RANGE, -20, 20, 1, 0}};
 
 static const sleep_plugin plugins[] = {{
@@ -43,7 +49,7 @@ static const sleep_plugin plugins[] = {{
     .configure = configure,
     .event = event,
     .process = process,
-    .destroy = free,
+    .destroy = destroy,
 }};
 
 static const sleep_library library = {SLEEP_ABI_VERSION, 1, plugins};

@@ -13,3 +13,6 @@ tracing.workspace = true
 turn-client-proto.workspace = true
 turn-server-proto.workspace = true
 socket2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Media", "Win32_System_Threading"] }

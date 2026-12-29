@@ -3,7 +3,6 @@
 //! the way to the screen. On other systems the plugin is empty.
 #![cfg(target_os = "macos")]
 
-mod annexb;
 mod capture;
 mod codec;
 #[cfg(test)]

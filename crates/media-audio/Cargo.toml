@@ -20,3 +20,9 @@ rubato.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 webrtc-audio-processing = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Finds the C compiler of the system, for the example of a plugin.
+cc.workspace = true
+# The example runs under the conditions of a call.
+sleep-media-core.workspace = true

@@ -35,6 +35,7 @@ fn main() -> Result<(), String> {
     let list = sources(&names)?;
     println!("{} sources", list.len());
     let source = list.iter().find(|s| s.title.contains(wanted)).ok_or("no such source")?;
+    println!("{}", source.title);
 
     let (tx, events) = mpsc::channel();
     let start = Instant::now();
