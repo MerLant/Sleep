@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::files;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Heard, Settings};
 use crate::voice::Voice;
 
 pub struct Credentials {
@@ -762,12 +762,15 @@ impl Actor {
     }
 
     fn audio_settings(&self) -> sleep_media_audio::Settings {
+        let gain = |user: Option<UserId>, heard| user.map_or(1.0, |user| self.settings.gain(user, heard));
         sleep_media_audio::Settings {
             input: self.settings.input_device.clone(),
             output: self.settings.output_device.clone(),
             extensions: self.settings.active_extensions(Track::Microphone),
             voices: self.settings.active_extensions(Track::Voices),
-            screen_gain: self.settings.stream_volume as f32 / 100.0,
+            gains: self.settings.gains(),
+            screen_gain: gain(self.voice.as_ref().and_then(Voice::watched), Heard::Screen),
+            monitor_gain: gain(self.login.as_ref().and_then(|l| l.me), Heard::Sounds),
             muted: self.muted || self.deafened,
             deafened: self.deafened,
         }
@@ -800,6 +803,8 @@ impl Actor {
         } else {
             voice.stop_watching();
         }
+        // Every screen has its own volume.
+        self.apply_audio();
         self.to_server(ClientCommand::VoiceWatch { user_id: watched });
     }
 

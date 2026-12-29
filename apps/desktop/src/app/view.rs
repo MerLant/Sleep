@@ -7,16 +7,17 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
+use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Sizable};
-use sleep_media_audio::{Control, Extension, Place, Track};
+use sleep_media_audio::{Control, Extension, Track};
 use sleep_media_video::Listen;
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, section};
 
 use super::{AppView, Center, Stage, TYPING_SHOWN};
 use crate::backend::Command;
-use crate::settings::Quality;
+use crate::settings::{Heard, Quality, Volumes};
 
 type Cx<'a> = Context<'a, AppView>;
 
@@ -28,16 +29,23 @@ const GROUP_MS: i64 = 5 * 60 * 1000;
 
 impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        let mixer = self.voice.as_ref().filter(|_| self.mixer).map(|v| v.channel);
         let content = match self.stage {
             Stage::Starting => empty("Sleep", "Подключение…").into_any_element(),
             Stage::SignedOut => self.sign_in_view(cx).into_any_element(),
-            Stage::Main => div()
-                .size_full()
-                .flex()
-                .child(self.sidebar(cx))
-                .child(self.center_view(cx))
-                .child(self.members_view())
-                .into_any_element(),
+            Stage::Main => {
+                let right = match mixer {
+                    Some(channel) => self.mixer_view(channel, cx).into_any_element(),
+                    None => self.members_view(cx).into_any_element(),
+                };
+                div()
+                    .size_full()
+                    .flex()
+                    .child(self.sidebar(cx))
+                    .child(self.center_view(cx))
+                    .child(right)
+                    .into_any_element()
+            }
         };
         div()
             .id("window")
@@ -633,12 +641,12 @@ impl AppView {
             Some((width, height)) => format!("Экран: {} · {width}×{height}", self.model.name(user)),
             None => format!("Экран: {}", self.model.name(user)),
         };
-        let volume = self.settings.stream_volume;
+        let volume = self.settings.volume(user, Heard::Screen);
         let step = |id, label, to: Option<u32>| {
             Button::new(id).xsmall().outline().label(label).disabled(to.is_none()).on_click(cx.listener(
                 move |this, _, _, cx| {
                     if let Some(to) = to {
-                        this.set_stream_volume(to);
+                        this.set_volume(user, Heard::Screen, to);
                         cx.notify();
                     }
                 },
@@ -652,7 +660,7 @@ impl AppView {
             .child(icon("volume-2").size_4().text_color(color::faint()))
             .child(step("quieter", "−", volume.checked_sub(10)))
             .child(div().w(px(40.0)).text_center().child(format!("{volume} %")))
-            .child(step("louder", "+", Some(volume + 10).filter(|v| *v <= 200)));
+            .child(step("louder", "+", Some(volume + 10).filter(|v| *v <= Volumes::MAX)));
         let close = icon_button("stop-watching", "x", "Закрыть").small().on_click(cx.listener(|this, _, _, cx| {
             this.stop_watching(cx);
             cx.notify();
@@ -867,10 +875,7 @@ impl AppView {
                     )
                 };
                 let warning = self.settings.misplaced(track, i).then(|| {
-                    let text = match extension.place {
-                        Place::AfterGate => "Стоит до «Только голос»: слышно, только пока вы говорите",
-                        _ => "Стоит после «Только голос»: обычно это место раньше",
-                    };
+                    let text = "Стоит после «Только голос»: обычно это место раньше";
                     div().text_xs().text_color(color::moon()).child(text)
                 });
                 div()
@@ -1170,9 +1175,124 @@ impl AppView {
         div().flex().flex_col().gap_2().child(section(title)).child(div().flex().flex_wrap().gap_2().children(rows))
     }
 
-    // ---- right: members ----
+    // ---- right: volumes or members ----
 
-    fn members_view(&self) -> impl IntoElement {
+    fn right_panel(&self, title: impl Into<SharedString>, button: Option<Button>, cx: &mut Cx) -> Div {
+        let button = button.map(|b| {
+            b.small().on_click(cx.listener(|this, _, _, cx| {
+                this.mixer = !this.mixer;
+                cx.notify();
+            }))
+        });
+        div().flex_none().h_full().bg(color::panel()).flex().flex_col().child(
+            div()
+                .h(px(48.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(color::line())
+                .text_color(color::muted())
+                .child(title.into())
+                .children(button),
+        )
+    }
+
+    /// A slider for everything that is heard in the voice channel.
+    fn mixer_view(&mut self, channel: ChannelId, cx: &mut Cx) -> impl IntoElement + use<> {
+        // Of our own sounds, we hear the clips.
+        let clips = !self.settings.with_files().is_empty();
+        let mut people = vec![];
+        for p in self.model.participants(channel) {
+            let mine = Some(p.user_id) == self.model.me;
+            let faders = [
+                (Heard::Voice, "mic", "Голос", !mine),
+                (Heard::Sounds, "music", "Саундпад", !mine || clips),
+                (Heard::Screen, "monitor-up", "Стрим", !mine && p.sharing),
+            ];
+            let rows: Vec<_> = faders
+                .into_iter()
+                .filter(|(.., shown)| *shown)
+                .map(|(heard, symbol, label, _)| self.fader_row(p.user_id, heard, symbol, label, cx))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let name = self.model.name(p.user_id).to_owned();
+            let speaking = self.model.speaking.contains(&p.user_id);
+            let title = if mine { format!("{name} (вы)") } else { name.clone() };
+            let head = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(avatar(&name, p.user_id.0, 26.0, speaking))
+                .child(div().flex_1().truncate().child(title));
+            people.push(div().flex().flex_col().gap_1().child(head).children(rows));
+        }
+        let body = if people.is_empty() {
+            empty("Здесь только вы", "Когда кто-нибудь зайдёт, появится его громкость").into_any_element()
+        } else {
+            div()
+                .id("mixer")
+                .size_full()
+                .overflow_y_scroll()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .children(people)
+                .child(div().text_xs().text_color(color::muted()).child("Меняется только для вас"))
+                .into_any_element()
+        };
+        self.right_panel("Громкость", Some(icon_button("mixer-close", "x", "Показать участников")), cx)
+            .w(px(272.0))
+            .child(div().flex_1().min_h_0().child(body))
+    }
+
+    fn fader_row(
+        &mut self,
+        user: UserId,
+        heard: Heard,
+        symbol: &'static str,
+        label: &'static str,
+        cx: &mut Cx,
+    ) -> impl IntoElement + use<> {
+        let volume = self.settings.volume(user, heard);
+        let slider = self.fader(user, heard, cx);
+        let symbol = icon(symbol).size_3p5().text_color(if volume == 0 { color::danger() } else { color::faint() });
+        div()
+            .h_7()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(symbol)
+            .child(div().w(px(58.0)).flex_none().text_color(color::muted()).child(label))
+            .child(
+                div().flex_1().min_w_0().px_2().child(
+                    Slider::new(&slider)
+                        .bg(color::moon())
+                        .text_color(color::text())
+                        .accessibility_label(format!("{label}: {}", self.model.name(user))),
+                ),
+            )
+            .child(
+                div().w(px(52.0)).flex_none().flex().justify_end().child(
+                    Button::new(("fader-reset", user.0 as usize * 3 + heard as usize))
+                        .ghost()
+                        .xsmall()
+                        .label(format!("{volume} %"))
+                        .tooltip("Вернуть 100 %")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_volume(user, heard, Volumes::NORMAL);
+                            cx.notify();
+                        })),
+                ),
+            )
+    }
+
+    fn members_view(&self, cx: &mut Cx) -> impl IntoElement {
         let members = self.model.members();
         let online = members.iter().filter(|u| self.model.online.contains(&u.id)).count();
         let rows = members.into_iter().map(|u| {
@@ -1194,24 +1314,9 @@ impl AppView {
                     .map(|r| div().text_xs().text_color(color::faint()).child(r)),
                 )
         });
-        div()
+        let mixer = self.voice.is_some().then(|| icon_button("mixer-open", "sliders-vertical", "Громкость каждого"));
+        self.right_panel(format!("В сети: {online}"), mixer, cx)
             .w(px(216.0))
-            .flex_none()
-            .h_full()
-            .bg(color::panel())
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(48.0))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(color::line())
-                    .text_color(color::muted())
-                    .child(format!("В сети: {online}")),
-            )
             .child(div().id("members").flex_1().min_h_0().overflow_y_scroll().px_3().py_2().children(rows))
     }
 }

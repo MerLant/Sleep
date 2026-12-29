@@ -92,6 +92,9 @@ impl Voice {
             AudioEvent::Packet { time, data } => {
                 let _ = to_peer.send(PeerCommand::Audio(EncodedFrame { time, data }));
             }
+            AudioEvent::Sounds { time, data } => {
+                let _ = to_peer.send(PeerCommand::Sounds(EncodedFrame { time, data }));
+            }
             AudioEvent::Speaking { source, speaking } => {
                 let user = source.map_or(me, UserId);
                 let _ = to_ui.send(Update::Speaking { user, speaking });
@@ -142,6 +145,11 @@ impl Voice {
             TrackKind::Voice => {
                 if let Some(audio) = &self.audio {
                     audio.play(track.user_id.0, frame.time, frame.data);
+                }
+            }
+            TrackKind::Sounds => {
+                if let Some(audio) = &self.audio {
+                    audio.play_sounds(track.user_id.0, frame.time, frame.data);
                 }
             }
             TrackKind::ScreenSound => {
@@ -294,6 +302,11 @@ impl Voice {
         self.share.as_ref().map_or(&[], |s| &s.plugins)
     }
 
+    /// Whose screen we watch.
+    pub fn watched(&self) -> Option<UserId> {
+        self.watching.as_ref().map(|w| w.user)
+    }
+
     /// The plugin that shows somebody's screen.
     pub fn watch_plugin(&self) -> Option<&'static str> {
         self.watching.as_ref().map(|w| w.plugin)
@@ -307,8 +320,8 @@ impl Voice {
 
     pub fn bandwidth(&mut self, bps: u64) {
         if let Some(s) = &self.share {
-            // Leave room for voice, retransmissions and packet headers.
-            let usable = (bps * 85 / 100).saturating_sub(64_000 + u64::from(s.sound)).min(u64::from(u32::MAX));
+            // Leave room for voice, clips, retransmissions and packet headers.
+            let usable = (bps * 85 / 100).saturating_sub(128_000 + u64::from(s.sound)).min(u64::from(u32::MAX));
             let _ = s.wishes.send(Wish::Bitrate(usable as u32));
         }
     }

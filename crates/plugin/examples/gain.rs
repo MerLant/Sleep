@@ -29,7 +29,7 @@ impl Node for Gain {
     }
 
     fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        for (samples, _) in block.channels() {
+        for samples in block.samples.iter_mut().take(block.channels as usize) {
             samples.iter_mut().for_each(|s| *s *= self.0);
         }
         Ok(())

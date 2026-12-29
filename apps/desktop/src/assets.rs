@@ -32,6 +32,7 @@ icons!(
     "phone-off",
     "plus",
     "settings",
+    "sliders-vertical",
     "square",
     "trash",
     "user-plus",

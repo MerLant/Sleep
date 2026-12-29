@@ -1,10 +1,12 @@
 //! User preferences (TOML) and the login token (system keychain).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sleep_media_audio::{Active, Extension, GATE, Place, Track, Values, extensions};
+use sleep_media_audio::{Active, Extension, GATE, Gains, Place, Track, Values, extensions};
+use sleep_protocol::UserId;
 use tracing::warn;
 
 const SERVICE: &str = "sleep-desktop";
@@ -46,6 +48,45 @@ pub struct Slot {
     pub values: Values,
 }
 
+/// What we hear of a participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Heard {
+    Voice,
+    /// Clips they play. Of ourselves, those we play and hear.
+    Sounds,
+    /// The sound of their screen.
+    Screen,
+}
+
+/// How loud a participant is, in percent. User ids mean something only together
+/// with their server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Volumes {
+    pub server: String,
+    pub user: UserId,
+    pub voice: u32,
+    pub sounds: u32,
+    pub screen: u32,
+}
+
+impl Volumes {
+    pub const NORMAL: u32 = 100;
+    pub const MAX: u32 = 200;
+
+    fn of(&mut self, heard: Heard) -> &mut u32 {
+        match heard {
+            Heard::Voice => &mut self.voice,
+            Heard::Sounds => &mut self.sounds,
+            Heard::Screen => &mut self.screen,
+        }
+    }
+
+    /// Squared: closer to how loudness is perceived. 200 % are 12 dB.
+    fn gain(percent: u32) -> f32 {
+        (percent.min(Self::MAX) as f32 / Self::NORMAL as f32).powi(2)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -55,14 +96,14 @@ pub struct Settings {
     pub output_device: Option<String>,
     pub stream_quality: Quality,
     pub stream_fps: u32,
-    /// Of the screens we watch, in percent.
-    pub stream_volume: u32,
     /// Folders of the plugins the user allows to run.
     pub plugins: Vec<String>,
     /// From the microphone to the encoder, in this order.
     pub extensions: Vec<Slot>,
     /// From the channel to the speakers, for every voice.
     pub voices: Vec<Slot>,
+    /// Of those whose volume has been changed.
+    pub volumes: Vec<Volumes>,
 }
 
 impl Default for Settings {
@@ -74,10 +115,10 @@ impl Default for Settings {
             output_device: None,
             stream_quality: Quality::Hd,
             stream_fps: 60,
-            stream_volume: 100,
             plugins: vec![],
             extensions: vec![],
             voices: vec![],
+            volumes: vec![],
         }
     }
 }
@@ -97,6 +138,32 @@ impl Settings {
         let mut settings = Self::read();
         settings.complete_extensions();
         settings
+    }
+
+    /// In percent.
+    pub fn volume(&self, user: UserId, heard: Heard) -> u32 {
+        let known = self.volumes.iter().find(|v| v.user == user && v.server == self.server);
+        known.map_or(Volumes::NORMAL, |v| *v.clone().of(heard)).min(Volumes::MAX)
+    }
+
+    pub fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
+        let known = self.volumes.iter().position(|v| v.user == user && v.server == self.server);
+        let at = known.unwrap_or_else(|| {
+            let [voice, sounds, screen] = [Volumes::NORMAL; 3];
+            self.volumes.push(Volumes { server: self.server.clone(), user, voice, sounds, screen });
+            self.volumes.len() - 1
+        });
+        *self.volumes[at].of(heard) = percent.min(Volumes::MAX);
+    }
+
+    pub fn gain(&self, user: UserId, heard: Heard) -> f32 {
+        Volumes::gain(self.volume(user, heard))
+    }
+
+    /// For everyone on this server whose volume has been changed.
+    pub fn gains(&self) -> HashMap<i64, Gains> {
+        let here = self.volumes.iter().filter(|v| v.server == self.server);
+        here.map(|v| (v.user.0, Gains { voice: Volumes::gain(v.voice), sounds: Volumes::gain(v.sounds) })).collect()
     }
 
     pub fn slots(&self, track: Track) -> &[Slot] {
@@ -156,16 +223,14 @@ impl Settings {
         on.filter_map(|s| self.usable(Track::Microphone, s)).filter(|e| !e.file_types.is_empty()).collect()
     }
 
-    /// On the wrong side of the gate: it would cut off a sound, or noise
-    /// would be cleaned out of what is already mixed.
+    /// On the wrong side of the gate, which should hear what the others hear.
     pub fn misplaced(&self, track: Track, index: usize) -> bool {
         let slot = &self.slots(track)[index];
         let gate = self.slots(track).iter().position(|s| s.id == GATE && s.on);
         let (Some(extension), Some(gate), true) = (Extension::find(&slot.id), gate, slot.on) else { return false };
         match extension.place {
             Place::BeforeGate => index > gate,
-            Place::AfterGate => index < gate,
-            Place::Anywhere => false,
+            Place::Beside | Place::Anywhere => false,
         }
     }
 
@@ -267,6 +332,25 @@ mod tests {
         let active = |s: &Settings| s.active_extensions(Track::Voices).into_iter().map(|a| a.id).collect::<Vec<_>>();
         assert!(active(&s).is_empty());
         assert_eq!(active(&parse("")), ["clarity"]);
+    }
+
+    #[test]
+    fn volumes_belong_to_a_person_on_a_server() {
+        let mut s = parse("server = \"a\"");
+        let (one, two) = (UserId(1), UserId(2));
+        s.set_volume(one, Heard::Voice, 50);
+        s.set_volume(one, Heard::Sounds, 0);
+        s.set_volume(two, Heard::Screen, 900);
+        let mut s = parse(&toml::to_string_pretty(&s).unwrap());
+        let volumes =
+            |s: &Settings, user| [Heard::Voice, Heard::Sounds, Heard::Screen].map(|heard| s.volume(user, heard));
+        assert_eq!((volumes(&s, one), volumes(&s, two)), ([50, 0, 100], [100, 100, 200]));
+        assert_eq!(s.gains()[&1], Gains { voice: 0.25, sounds: 0.0 });
+        assert_eq!((s.gains()[&2], s.gain(two, Heard::Screen)), (Gains::default(), 4.0));
+        // Somebody else has the same number there.
+        s.server = "b".into();
+        assert_eq!(volumes(&s, one), [100; 3]);
+        assert!(s.gains().is_empty());
     }
 
     #[test]

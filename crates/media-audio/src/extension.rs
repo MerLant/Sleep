@@ -132,10 +132,10 @@ impl Extension {
         extensions().into_iter().find(|e| e.id == id)
     }
 
-    /// Received voices have been through the gate of their sender, and what
-    /// belongs after a gate brings sounds of its own: neither is for them.
+    /// Received voices have been through the gate of their sender, and nobody else
+    /// would hear what is put beside them.
     pub fn fits(&self, track: Track) -> bool {
-        track == Track::Microphone || (self.id != GATE && self.place != Place::AfterGate)
+        track == Track::Microphone || (self.id != GATE && self.place != Place::Beside)
     }
 
     /// Every parameter's value in declared order.

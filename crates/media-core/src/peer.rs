@@ -55,6 +55,8 @@ pub enum PeerCommand {
     Video(EncodedFrame),
     /// The sound of our screen.
     ScreenSound(EncodedFrame),
+    /// Clips that go beside the voice.
+    Sounds(EncodedFrame),
     /// Bitrate the shared screen would like to reach, with its sound; 0 when not
     /// sharing.
     DesiredScreenBitrate(u64),
@@ -81,8 +83,8 @@ pub enum PeerEvent {
     Closed(String),
 }
 
-/// The client's single connection to the SFU. Sends a microphone, a screen, and
-/// the sound of that screen; receives whatever the server offers later.
+/// The client's single connection to the SFU. Sends a microphone, a screen, the
+/// sound of that screen, and clips; receives whatever the server offers later.
 pub struct Peer {
     rtc: Rtc,
     socket: UdpSocket,
@@ -91,6 +93,7 @@ pub struct Peer {
     audio: Mid,
     video: Mid,
     screen_sound: Mid,
+    sounds: Mid,
     /// When to open a relay, and to which server.
     fallback: Option<(Instant, PeerCommand)>,
     relay: Option<Relay>,
@@ -118,8 +121,10 @@ impl Peer {
         let mut api = rtc.sdp_api();
         let audio = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         let video = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
-        // The server takes the first audio track for the voice.
+        // The server tells audio tracks apart by their order: the voice, the sound of
+        // the screen, clips.
         let screen_sound = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        let sounds = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         let (offer, pending) = api.apply().ok_or_else(|| PeerError::Sdp("empty offer".into()))?;
         let offer = offer.to_sdp_string();
         let peer = Self {
@@ -130,6 +135,7 @@ impl Peer {
             audio,
             video,
             screen_sound,
+            sounds,
             fallback: None,
             relay: None,
             remote: vec![],
@@ -261,9 +267,10 @@ impl Peer {
             PeerCommand::Audio(frame) => self.write(self.audio, AUDIO_CLOCK, frame),
             PeerCommand::Video(frame) => self.write(self.video, VIDEO_CLOCK, frame),
             PeerCommand::ScreenSound(frame) => self.write(self.screen_sound, AUDIO_CLOCK, frame),
+            PeerCommand::Sounds(frame) => self.write(self.sounds, AUDIO_CLOCK, frame),
             PeerCommand::DesiredScreenBitrate(bps) => {
-                // 64 kbit/s on top for the voice track.
-                self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::from(bps + 64_000));
+                // 128 kbit/s on top for the voice and clips.
+                self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::from(bps + 128_000));
             }
             PeerCommand::RequestKeyframe(mid) => {
                 if let Some(mut w) = self.rtc.writer(Mid::from(mid.as_str())) {

@@ -11,6 +11,7 @@ use sleep_protocol::ChannelKind;
 
 use super::{AppView, Center};
 use crate::backend::Command;
+use crate::settings::Heard;
 
 pub fn start(window: &Window, cx: &mut Context<AppView>) {
     let Ok(script) = std::env::var("SLEEP_SCRIPT") else { return };
@@ -54,7 +55,13 @@ impl AppView {
             ("source", i) => self.chosen = i.parse().ok(),
             ("sound", "all") => self.listen = Some(Listen::Everything),
             ("sound", id) => self.toggle_app(id),
-            ("volume", percent) => self.set_stream_volume(percent.parse().unwrap_or(100)),
+            // Of the watched screen.
+            ("volume", percent) => {
+                if let (Some(user), Ok(percent)) = (self.watching, percent.parse()) {
+                    self.set_volume(user, Heard::Screen, percent);
+                }
+            }
+            ("mixer", _) => self.mixer = !self.mixer,
             ("settings", _) => self.open_settings(),
             // `extension:1` switches the second row, `extension-up:1` moves it up.
             ("extension", i) => {

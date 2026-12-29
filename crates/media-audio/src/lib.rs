@@ -2,6 +2,9 @@
 //! Opus → jitter buffer → nodes → mix → speakers. The nodes are the user's
 //! choice, see [`extensions`]; every received voice has its own.
 //!
+//! Clips that nodes put beside the microphone are a track of their own, so that
+//! every listener can set their volume apart from the voice.
+//!
 //! The sound of a shared screen goes its own way, in stereo and without nodes: it
 //! is encoded by [`ScreenEncoder`], and joins the voices in the mix.
 //!
@@ -21,7 +24,7 @@ mod screen;
 mod testing;
 
 pub use device::{input_devices, output_devices};
-pub use engine::{AudioEngine, AudioEvent, Player, Settings};
+pub use engine::{AudioEngine, AudioEvent, Gains, Player, Settings};
 pub use extension::{Active, CLARITY, Extension, GATE, RNNOISE, Values, add_nodes, extensions};
 pub use screen::ScreenEncoder;
 pub use sleep_plugin::{Control, Param, Place, Track};

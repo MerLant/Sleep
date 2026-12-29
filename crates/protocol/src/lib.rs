@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped on any incompatible change; the server sends it in [`ServerEvent::Ready`].
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Stays 1 until the first release; the server sends it in [`ServerEvent::Ready`].
+pub const PROTOCOL_VERSION: u32 = 1;
 
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 pub const MESSAGE_PAGE: u32 = 50;
@@ -160,6 +160,9 @@ pub enum TrackKind {
     Screen,
     /// What the programs of someone who shows their screen play, in stereo.
     ScreenSound,
+    /// What someone plays into the channel beside their voice, such as clips of a
+    /// soundpad. Apart, so that every listener can choose its volume.
+    Sounds,
 }
 
 /// Tells the receiver whose media arrives on which SDP `mid`.

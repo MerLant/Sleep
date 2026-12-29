@@ -39,6 +39,10 @@ pub const MAX_CHANNELS: usize = 2;
 pub struct Block {
     /// Changed in place, nominally -1 to 1.
     pub samples: [[f32; CHUNK]; MAX_CHANNELS],
+    /// Sound for the others that is not the track itself, such as a clip: add to it,
+    /// and set the sounds flag. It is sent beside the voice, no other node changes
+    /// it, and every listener sets its volume apart. Microphone only.
+    pub sounds: [[f32; CHUNK]; MAX_CHANNELS],
     /// Sound for the user's own speakers: add to it, and set the monitor flag.
     pub monitor: [[f32; CHUNK]; MAX_CHANNELS],
     /// 1 or 2, never more than the plugin's `max_channels`. Not for nodes to
@@ -46,30 +50,32 @@ pub struct Block {
     pub channels: u32,
     /// Probability that somebody speaks in this track, 0 to 1.
     pub speech: f32,
-    /// Active, monitor, music. They matter for the microphone only; a received
+    /// Active, monitor, sounds. They matter for the microphone only; a received
     /// voice is just played.
     pub flags: u32,
 }
 
 impl Block {
-    /// The block will be sent. The gate clears it while nobody speaks. A node
+    /// `samples` will be sent. The gate clears it while nobody speaks. A node
     /// that sets it where it was clear must overwrite `samples`: they still
     /// hold what the gate stopped.
     pub const ACTIVE: u32 = 1;
     /// `monitor` holds something.
     pub const MONITOR: u32 = 2;
-    /// Encode as music rather than speech.
-    pub const MUSIC: u32 = 4;
+    /// `sounds` holds something, and will be sent.
+    pub const SOUNDS: u32 = 4;
 
     /// A block as it leaves a microphone.
     pub fn mono(samples: [f32; CHUNK], speech: f32) -> Self {
         let silence = [0.0; CHUNK];
-        Self { samples: [samples, silence], monitor: [silence; 2], channels: 1, speech, flags: Self::ACTIVE }
-    }
-
-    /// `samples` and `monitor` of every channel in use.
-    pub fn channels(&mut self) -> impl Iterator<Item = (&mut [f32; CHUNK], &mut [f32; CHUNK])> {
-        self.samples.iter_mut().zip(&mut self.monitor).take(self.channels as usize)
+        Self {
+            samples: [samples, silence],
+            sounds: [silence; 2],
+            monitor: [silence; 2],
+            channels: 1,
+            speech,
+            flags: Self::ACTIVE,
+        }
     }
 
     pub fn has(&self, flag: u32) -> bool {
@@ -112,9 +118,10 @@ pub enum Track {
 pub enum Place {
     Anywhere,
     BeforeGate,
-    /// For nodes that bring sounds of their own. They are offered for the
-    /// microphone only, not for received voices.
-    AfterGate,
+    /// For nodes that bring [sounds](Block::sounds) of their own: neither the gate nor
+    /// the order matters to them. They are offered for the microphone only, not for
+    /// received voices.
+    Beside,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

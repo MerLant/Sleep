@@ -186,8 +186,10 @@ async fn the_sound_of_a_screen_reaches_only_who_watches_it() {
         for i in range {
             let data = vec![0xfc, i as u8, 7, 7, 7].into();
             rig.clients[a].tx.send(PeerCommand::ScreenSound(EncodedFrame { time: i * 960, data })).unwrap();
-            // The voice goes on beside it.
+            // The voice and a clip go on beside it.
             rig.clients[a].tx.send(voice(i)).unwrap();
+            let data = vec![0xfc, i as u8, 9, 9, 9].into();
+            rig.clients[a].tx.send(PeerCommand::Sounds(EncodedFrame { time: i * 960, data })).unwrap();
         }
     };
     // Which kinds of tracks have brought something.
@@ -198,7 +200,13 @@ async fn the_sound_of_a_screen_reaches_only_who_watches_it() {
         for event in seen.drain(..) {
             let PeerEvent::Media { mid, frame, .. } = event else { continue };
             let kind = tracks.iter().find(|t| t.mid == mid).expect("mid is mapped").kind;
-            assert_eq!(frame.data[2..], if kind == TrackKind::Voice { [1, 2, 3] } else { [7; 3] });
+            let sent = match kind {
+                TrackKind::Voice => [1, 2, 3],
+                TrackKind::ScreenSound => [7; 3],
+                TrackKind::Sounds => [9; 3],
+                TrackKind::Screen => unreachable!(),
+            };
+            assert_eq!(frame.data[2..], sent);
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
@@ -208,19 +216,19 @@ async fn the_sound_of_a_screen_reaches_only_who_watches_it() {
     };
     send(&rig, 0..10);
     rig.settle().await;
-    assert_eq!(heard(&mut rig), [TrackKind::Voice]);
+    assert_eq!(heard(&mut rig), [TrackKind::Voice, TrackKind::Sounds]);
 
     rig.sfu.watch(2, Some(UserId(1)));
     rig.settle().await;
     send(&rig, 10..20);
     rig.settle().await;
-    assert_eq!(heard(&mut rig), [TrackKind::Voice, TrackKind::ScreenSound]);
+    assert_eq!(heard(&mut rig), [TrackKind::Voice, TrackKind::ScreenSound, TrackKind::Sounds]);
 
     rig.sfu.watch(2, None);
     rig.settle().await;
     send(&rig, 20..30);
     rig.settle().await;
-    assert_eq!(heard(&mut rig), [TrackKind::Voice]);
+    assert_eq!(heard(&mut rig), [TrackKind::Voice, TrackKind::Sounds]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -229,7 +237,7 @@ async fn leaving_removes_tracks_and_rejoining_restores_them() {
     let a = rig.join(1, 10).await;
     let b = rig.join(2, 10).await;
     rig.settle().await;
-    assert_eq!(rig.clients[b].tracks.len(), 3);
+    assert_eq!(rig.clients[b].tracks.len(), 4);
 
     rig.sfu.leave(1);
     rig.settle().await;
@@ -240,7 +248,7 @@ async fn leaving_removes_tracks_and_rejoining_restores_them() {
     rig.settle().await;
     let b = 0;
     assert!(rig.clients[b].tracks.iter().all(|t| t.user_id == UserId(4)));
-    assert_eq!(rig.clients[b].tracks.len(), 3);
+    assert_eq!(rig.clients[b].tracks.len(), 4);
     let tx = rig.clients[a].tx.clone();
     tokio::spawn(async move {
         for i in 0..200 {

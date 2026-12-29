@@ -15,6 +15,7 @@ use gpui::{
     px,
 };
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::slider::{SliderEvent, SliderState};
 use sleep_media_audio::{Extension, Param, Track};
 use sleep_media_video::{App, Listen, Listener, Picture, Source, Viewer, Watcher};
 use sleep_protocol::*;
@@ -23,7 +24,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::backend::{Backend, Command, Credentials, Screen, Update};
 use crate::model::Model;
 use crate::plugins;
-use crate::settings::Settings;
+use crate::settings::{Heard, Settings, Volumes};
 
 #[derive(PartialEq)]
 enum Stage {
@@ -86,6 +87,10 @@ pub struct AppView {
     typing_sent: Option<Instant>,
 
     voice: Option<VoiceUi>,
+    /// The volumes are shown in place of the members.
+    mixer: bool,
+    /// Their sliders, made when they are first shown.
+    faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
     muted: bool,
     deafened: bool,
     sources: Option<Vec<Source>>,
@@ -226,6 +231,8 @@ impl AppView {
             typing: HashMap::new(),
             typing_sent: None,
             voice: None,
+            mixer: false,
+            faders: HashMap::new(),
             muted: false,
             deafened: false,
             sources: None,
@@ -262,6 +269,8 @@ impl AppView {
         match update {
             Update::SignedIn => {
                 self.stage = Stage::Main;
+                // They may belong to another server.
+                self.faders.clear();
                 self.busy = false;
                 self.sign_in_error = None;
             }
@@ -609,9 +618,32 @@ impl AppView {
         self.backend.send(Command::Share(Some((source, self.listen.clone()))));
     }
 
-    fn set_stream_volume(&mut self, percent: u32) {
-        self.settings.stream_volume = percent;
+    fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
+        self.settings.set_volume(user, heard, percent);
+        // The next one starts at the new volume.
+        self.faders.remove(&(user, heard));
         self.save_settings();
+    }
+
+    fn fader(&mut self, user: UserId, heard: Heard, cx: &mut Context<Self>) -> Entity<SliderState> {
+        const STEP: f32 = 5.0;
+        let volume = self.settings.volume(user, heard) as f32;
+        let (slider, _) = self.faders.entry((user, heard)).or_insert_with(|| {
+            let slider = cx.new(|_| SliderState::new().max(Volumes::MAX as f32).step(STEP).default_value(volume));
+            let moved = cx.subscribe(&slider, move |this, _, event, cx| {
+                match event {
+                    // Heard at once, but written down only when it is let go.
+                    SliderEvent::Change(to) => {
+                        this.settings.set_volume(user, heard, to.end().round() as u32);
+                        this.backend.send(Command::Configure(this.settings.clone()));
+                    }
+                    SliderEvent::Release(_) => this.settings.save(),
+                }
+                cx.notify();
+            });
+            (slider, moved)
+        });
+        slider.clone()
     }
 
     fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {

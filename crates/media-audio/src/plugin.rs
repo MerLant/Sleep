@@ -81,10 +81,10 @@ impl Node for External {
         let before = block.clone();
         let done = plugin.run(|| node.process(block)).and_then(|()| {
             // Would poison every node that follows, and the encoder.
-            let sound = |block: &mut Block| {
-                block.channels().all(|(s, monitor)| s.iter().chain(monitor.iter()).all(|s| s.is_finite()))
-            };
-            if block.channels == before.channels && sound(block) {
+            let mut sound = [&block.samples, &block.sounds, &block.monitor]
+                .into_iter()
+                .flat_map(|part| part.iter().take(before.channels as usize).flatten());
+            if block.channels == before.channels && sound.all(|s| s.is_finite()) {
                 Ok(())
             } else {
                 Err("плагин выдал неверный звук".into())

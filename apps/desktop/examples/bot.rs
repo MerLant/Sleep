@@ -1,5 +1,5 @@
-//! A test participant: joins the first voice channel, hums, and shares a
-//! moving test picture with sound. Lets one person try voice and screen sharing.
+//! A test participant: joins the first voice channel, hums, plays a higher tone
+//! like a soundpad, and shares a moving test picture with sound. Lets one person try voice and screen sharing.
 //!
 //! `cargo run -p sleep-desktop --example bot -- <host:port> <token> <video plugin folder> [seconds]`
 
@@ -55,7 +55,9 @@ async fn main() -> Result<()> {
     let (video, wanted) = (tx.clone(), keyframe.clone());
     std::thread::spawn(move || share(&video, &wanted).inspect_err(|e| println!("video: {e}")));
     let voice = tx.clone();
-    std::thread::spawn(move || hum(&voice).inspect_err(|e| println!("voice: {e}")));
+    std::thread::spawn(move || hum(&voice, 0, 220.0, PeerCommand::Audio).inspect_err(|e| println!("voice: {e}")));
+    let clips = tx.clone();
+    std::thread::spawn(move || hum(&clips, 1, 660.0, PeerCommand::Sounds).inspect_err(|e| println!("clips: {e}")));
     let sound = tx.clone();
     std::thread::spawn(move || play(&sound).inspect_err(|e| println!("sound: {e}")));
 
@@ -71,7 +73,7 @@ async fn main() -> Result<()> {
     let mut viewer = watcher.open(false, on_shown).map_err(|e| anyhow!(e))?;
 
     let (mut me, mut session) = (UserId(0), 0);
-    let (mut heard, mut tracks) = (0u64, HashMap::new());
+    let (mut heard, mut clips, mut tracks) = (0u64, 0u64, HashMap::new());
     let mut opus = opus::Decoder::new(48_000, opus::Channels::Stereo)?;
     let mut sound = vec![];
     let start = Instant::now();
@@ -117,6 +119,10 @@ async fn main() -> Result<()> {
                         sound.clear();
                     }
                 }
+                PeerEvent::Media { mid, .. } if tracks.get(&mid) == Some(&TrackKind::Sounds) => {
+                    clips += 1;
+                    if clips % 50 == 1 { println!("soundpad packets received: {clips}"); }
+                }
                 PeerEvent::Media { video: false, .. } => {
                     heard += 1;
                     if heard % 50 == 1 { println!("voice packets received: {heard}"); }
@@ -151,16 +157,22 @@ fn share(peer: &UnboundedSender<PeerCommand>, keyframe: &AtomicBool) -> Result<(
     Ok(())
 }
 
-/// A quiet 220 Hz tone, on for two seconds and off for two.
-fn hum(peer: &UnboundedSender<PeerCommand>) -> Result<()> {
+/// A quiet tone, on for two seconds and off for two. `turn` says whether it is on in
+/// the first two or in the others.
+fn hum(
+    peer: &UnboundedSender<PeerCommand>,
+    turn: u64,
+    hz: f64,
+    command: fn(EncodedFrame) -> PeerCommand,
+) -> Result<()> {
     let mut opus = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Audio)?;
     let start = Instant::now();
     for n in 0u64.. {
-        if n / 100 % 2 == 0 {
-            let tone = |i| ((n * 960 + i) as f64 * 220.0 * std::f64::consts::TAU / 48_000.0).sin() as f32 * 0.02;
+        if n / 100 % 2 == turn {
+            let tone = |i| ((n * 960 + i) as f64 * hz * std::f64::consts::TAU / 48_000.0).sin() as f32 * 0.02;
             let pcm: Vec<f32> = (0..960).map(tone).collect();
             let data = opus.encode_vec_float(&pcm, 1275)?.into();
-            if peer.send(PeerCommand::Audio(EncodedFrame { time: n * 960, data })).is_err() {
+            if peer.send(command(EncodedFrame { time: n * 960, data })).is_err() {
                 return Ok(());
             }
         }

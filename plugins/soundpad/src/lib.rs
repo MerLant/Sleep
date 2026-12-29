@@ -7,14 +7,14 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use sleep_plugin::{Block, CHUNK, Control, Event, Files, Node, Param, Place, Plugin, Track, soft_clip};
+use sleep_plugin::{Block, CHUNK, Control, Event, Files, Node, Param, Place, Plugin, Track};
 
 sleep_plugin::export! {
     nodes: &[Plugin {
         id: "soundpad",
         name: "Саундпад",
         about: "Включает звуки в голосовой канал",
-        place: Place::AfterGate,
+        place: Place::Beside,
         max_channels: 2,
         on_by_default: Some(Track::Microphone),
         params: &[
@@ -96,19 +96,14 @@ impl Node for Soundpad {
             *position += rest.len().min(CHUNK);
         }
         self.playing.retain(|(clip, position)| *position < clip.len());
-        let was_active = block.has(Block::ACTIVE);
         // Clips are mono: the same in every channel.
-        for (samples, monitor) in block.channels() {
-            if !was_active {
-                samples.fill(0.0);
-            }
-            samples.iter_mut().zip(&own).for_each(|(s, o)| *s = soft_clip(*s + o));
-            if self.monitored {
-                monitor.iter_mut().zip(&own).for_each(|(m, o)| *m += o);
-            }
-        }
-        block.flags |= Block::ACTIVE | Block::MUSIC;
+        let add = |to: &mut [[f32; CHUNK]]| {
+            to.iter_mut().for_each(|side| side.iter_mut().zip(&own).for_each(|(s, o)| *s += o));
+        };
+        add(&mut block.sounds);
+        block.flags |= Block::SOUNDS;
         if self.monitored {
+            add(&mut block.monitor);
             block.flags |= Block::MONITOR;
         }
         Ok(())
@@ -136,12 +131,13 @@ mod tests {
         pad.loader.send(vec![0.1; CHUNK + 10]).unwrap();
         pad.loader.send(vec![0.2; CHUNK]).unwrap();
         let first = run(&mut pad);
-        // The microphone must not leak out with the clip.
-        assert!((first.samples[1][0] - 0.3).abs() < 1e-6 && first.has(Block::ACTIVE));
-        assert_eq!(first.monitor, first.samples);
-        assert_eq!(first.samples[0], first.samples[1]);
+        // The voice stays as it is, and the gate stays closed for it.
+        assert!(first.samples == [[0.7; CHUNK]; 2] && !first.has(Block::ACTIVE));
+        assert!((first.sounds[1][0] - 0.3).abs() < 1e-6 && first.has(Block::SOUNDS));
+        assert_eq!(first.monitor, first.sounds);
+        assert_eq!(first.sounds[0], first.sounds[1]);
         let second = run(&mut pad);
-        assert_eq!((second.samples[0][9], second.samples[0][10]), (0.1, 0.0));
+        assert_eq!((second.sounds[0][9], second.sounds[0][10]), (0.1, 0.0));
         assert_eq!(run(&mut pad).flags, 0);
     }
 
@@ -154,7 +150,7 @@ mod tests {
         pad.event(Event::File(path.clone()));
         let started = (0..500).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            run(&mut pad).has(Block::ACTIVE)
+            run(&mut pad).has(Block::SOUNDS)
         });
         assert!(started && !run(&mut pad).has(Block::MONITOR));
         pad.event(Event::Stop);

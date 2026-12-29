@@ -206,7 +206,7 @@ impl Peer {
             match t.state {
                 OutState::ToOpen => {
                     let kind = match t.kind {
-                        TrackKind::Voice | TrackKind::ScreenSound => MediaKind::Audio,
+                        TrackKind::Voice | TrackKind::ScreenSound | TrackKind::Sounds => MediaKind::Audio,
                         TrackKind::Screen => MediaKind::Video,
                     };
                     t.state = OutState::Opening(api.add_media(kind, Direction::SendOnly, None, None, None));
@@ -251,7 +251,10 @@ impl Peer {
     }
 
     fn wants(&self, t: &TrackOut) -> bool {
-        t.kind == TrackKind::Voice || self.watching == Some(t.user)
+        match t.kind {
+            TrackKind::Voice | TrackKind::Sounds => true,
+            TrackKind::Screen | TrackKind::ScreenSound => self.watching == Some(t.user),
+        }
     }
 
     /// Returns true when the frame was sent.
@@ -542,8 +545,9 @@ impl Engine {
             }
             Event::MediaAdded(m) => {
                 let known = |kind| p.tracks_in.iter().any(|t| t.kind == kind);
-                // In the order of the offer, where the voice comes first.
+                // In the order of the offer: the voice, the sound of the screen, clips.
                 let kind = match m.kind {
+                    MediaKind::Audio if known(TrackKind::ScreenSound) => TrackKind::Sounds,
                     MediaKind::Audio if known(TrackKind::Voice) => TrackKind::ScreenSound,
                     MediaKind::Audio => TrackKind::Voice,
                     MediaKind::Video => TrackKind::Screen,
