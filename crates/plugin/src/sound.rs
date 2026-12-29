@@ -1,5 +1,5 @@
-//! The sound of other programs, to go with a screen that is shown. It does not
-//! depend on what is shown: see [`Sound`].
+//! The sound of other programs, to go with a screen that the same plugin shows. It
+//! need not belong to what is shown: see [`Sound`].
 
 use std::any::Any;
 
@@ -15,7 +15,7 @@ pub struct App {
 /// What to capture. Never the client itself: the others would hear themselves.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Listen {
-    /// All that the computer plays.
+    /// All that the computer plays, but not the client.
     Everything,
     /// These, by the `id` of an [`App`], mixed together. Never empty.
     Apps(Vec<String>),

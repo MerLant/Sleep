@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{Context, ExternalPaths, FileDropEvent, PlatformInput, Window};
 use sleep_media_audio::{Extension, Track};
-use sleep_media_video::Listen;
+use sleep_media_video::{Input, Item, Sharer};
 use sleep_protocol::ChannelKind;
 
 use super::{AppView, Center};
@@ -46,15 +46,35 @@ impl AppView {
             }
             ("unwatch", _) => self.stop_watching(cx),
             ("picker", _) => self.toggle_share(),
-            ("share", _) => {
-                self.chosen = self.chosen.or(Some(0));
-                self.start_share();
+            ("share", _) => self.start_share(),
+            // `sharer:video-mac` opens the panel of this plugin. There, `click:Без звука`
+            // clicks the first thing whose name begins so, and `set:cursor=0` sets a value.
+            ("sharer", folder) => {
+                if let Some(sharer) = Sharer::all(&self.settings.plugins).into_iter().find(|s| s.plugin() == folder) {
+                    self.open_picker(sharer);
+                }
             }
-            // `source:1` chooses the second one, `sound:all` everything that is heard,
-            // `sound:Firefox` switches one program.
-            ("source", i) => self.chosen = i.parse().ok(),
-            ("sound", "all") => self.listen = Some(Listen::Everything),
-            ("sound", id) => self.toggle_app(id),
+            ("click", name) => {
+                let Some(picker) = &self.picker else { return };
+                let items = picker.sections.iter().flatten().flat_map(|s| &s.items);
+                let ids = items.flat_map(|item| match item {
+                    Item::Options(choices) | Item::List(choices) => {
+                        choices.iter().map(|c| (c.id.clone(), c.label.as_str())).collect()
+                    }
+                    Item::Button { id, label, .. } => vec![(id.clone(), label.as_str())],
+                    Item::Text(_) | Item::Param { .. } => vec![],
+                });
+                if let Some((id, _)) = { ids }.find(|(_, label)| label.starts_with(name)) {
+                    picker.panel.input(id, Input::Click);
+                }
+            }
+            ("set", to) => {
+                if let (Some(picker), Some((id, value))) = (&self.picker, to.split_once('='))
+                    && let Ok(value) = value.parse()
+                {
+                    picker.panel.input(id, Input::Value(value));
+                }
+            }
             // Of the watched screen.
             ("volume", percent) => {
                 if let (Some(user), Ok(percent)) = (self.watching, percent.parse()) {

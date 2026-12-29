@@ -250,15 +250,16 @@ impl Drop for Capture {
     }
 }
 
-pub fn start(request: Request, sink: Sink) -> Result<Box<dyn Share>, String> {
+pub fn start(request: Request, bitrate: u32, sink: Sink) -> Result<Box<dyn Share>, String> {
     let gpu = Gpu::open().map_err(text)?;
     if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
         return Err("нужна Windows 10 версии 1903 или новее".into());
     }
     let target = Target::find(&request.source)?;
     let encoder = gpu.clone();
-    let (encoding, frames) =
-        Encoding::start(&request, sink.clone(), move |config, packets| Encoder::new(encoder.clone(), config, packets))?;
+    let (encoding, frames) = Encoding::start(&request, bitrate, sink.clone(), move |config, packets| {
+        Encoder::new(encoder.clone(), config, packets)
+    })?;
     let capture = capture(target, &gpu, &request, sink, frames).map_err(text)?;
     Ok(Box::new(encoding.fed_by(capture)))
 }

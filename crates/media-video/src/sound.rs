@@ -3,7 +3,7 @@
 
 use std::any::Any;
 
-use sleep_plugin::loader::{InUse, Plugin, loaded};
+use sleep_plugin::loader::{InUse, Plugin};
 pub use sleep_plugin::sound::{App, Listen, SoundEvent};
 use sleep_plugin::sound::{Sink, Sound};
 
@@ -17,19 +17,8 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Of these plugins, given by folder in the order they were switched on, the
-    /// last one that fits, as for [`Watcher`](crate::Watcher).
-    pub fn find(folders: &[String]) -> Option<Self> {
-        loaded(folders).into_iter().rev().find_map(Self::of)
-    }
-
     pub fn of(plugin: &'static Plugin) -> Option<Self> {
         Some(Self { plugin, sound: plugin.exports.sound? })
-    }
-
-    /// Folder name of the plugin.
-    pub fn plugin(self) -> &'static str {
-        &self.plugin.folder
     }
 
     /// Programs that can be captured. Slow, and may ask for permission.
@@ -54,7 +43,7 @@ mod tests {
     use std::sync::mpsc;
 
     use sleep_plugin::export::Exports;
-    use sleep_plugin::loader;
+    use sleep_plugin::video::Video;
 
     use super::*;
 
@@ -82,11 +71,10 @@ mod tests {
 
     #[test]
     fn sound_lasts_until_it_is_stopped() {
-        let exports = Exports { sound: Some(SOUND), ..Exports::NONE };
-        loader::add(Plugin::new(Path::new("hearing"), exports).unwrap());
-        assert!(Listener::find(&[]).is_none());
-        let listener = Listener::find(&["hearing".into()]).unwrap();
-        assert_eq!((listener.plugin(), listener.apps().unwrap()[0].name.as_str()), ("hearing", "Плеер"));
+        let video = Video { sharing: None, watch: Some(|_, _| Err("не сейчас".into())) };
+        let exports = Exports { video: Some(video), sound: Some(SOUND), ..Exports::NONE };
+        let listener = Listener::of(Plugin::new(Path::new("hearing"), exports).unwrap()).unwrap();
+        assert_eq!(listener.apps().unwrap()[0].name, "Плеер");
 
         let start = |listen| {
             let (tx, events) = mpsc::channel();

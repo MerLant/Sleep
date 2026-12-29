@@ -44,6 +44,13 @@ struct Port {
     output: bool,
 }
 
+/// Whether it is this client, or another one that runs beside it: that one plays
+/// the voices of a channel, too.
+fn is_us(pid: u32) -> bool {
+    let executable = |pid: &str| Some(std::fs::read_link(format!("/proc/{pid}/exe")).ok()?.file_name()?.to_owned());
+    pid == std::process::id() || executable(&pid.to_string()).is_some_and(|name| Some(name) == executable("self"))
+}
+
 /// What we know about streams and their ports, by the number of the object.
 #[derive(Default)]
 struct Graph {
@@ -59,7 +66,7 @@ impl Graph {
     /// is not known whose it is.
     fn name(&self, player: u32) -> Option<&str> {
         let program = self.programs.get(self.players.get(&player)?)?;
-        if program.id == Some(std::process::id()) {
+        if program.id.is_some_and(is_us) {
             return None;
         }
         let name = program.name.as_deref().unwrap_or("Без названия");

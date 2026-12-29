@@ -86,16 +86,17 @@ pub struct Encoding {
 }
 
 impl Encoding {
-    /// `open` is called for the first frame, and whenever their size changes.
+    /// `bitrate` is what the network takes at first. `open` is called for the first frame, and whenever their size changes.
     pub fn start<E: Encoder + 'static>(
         request: &Request,
+        bitrate: u32,
         sink: Sink,
         open: impl Fn(EncoderConfig, OnPacket) -> Result<E, String> + Send + 'static,
     ) -> Result<(Self, Frames<E::Frame>), String> {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
-            bitrate: AtomicU32::new(request.bitrate),
+            bitrate: AtomicU32::new(bitrate),
         });
         let (tx, frames) = sync_channel(1);
         let (shared, request) = (control.clone(), request.clone());

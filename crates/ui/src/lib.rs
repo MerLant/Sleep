@@ -91,8 +91,8 @@ pub fn avatar(name: &str, seed: i64, size: f32, speaking: bool) -> Div {
         .child(initial)
 }
 
-pub fn section(title: &'static str) -> Div {
-    div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(color::faint()).child(title)
+pub fn section(title: impl Into<SharedString>) -> Div {
+    div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(color::faint()).child(title.into())
 }
 
 /// Centred explanation for an empty area.

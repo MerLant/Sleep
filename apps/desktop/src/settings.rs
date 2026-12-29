@@ -1,6 +1,6 @@
 //! User preferences (TOML) and the login token (system keychain).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -10,33 +10,6 @@ use sleep_protocol::UserId;
 use tracing::warn;
 
 const SERVICE: &str = "sleep-desktop";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Quality {
-    Hd,
-    Qhd,
-    Uhd,
-}
-
-impl Quality {
-    pub const ALL: [Self; 3] = [Self::Hd, Self::Qhd, Self::Uhd];
-
-    pub fn limits(self) -> (u32, u32) {
-        match self {
-            Self::Hd => (1920, 1080),
-            Self::Qhd => (2560, 1440),
-            Self::Uhd => (3840, 2160),
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hd => "1080p",
-            Self::Qhd => "1440p",
-            Self::Uhd => "4K",
-        }
-    }
-}
 
 /// An extension with its switch and parameters. Those of plugins that are
 /// not loaded stay in the list, unseen, with their place and values.
@@ -94,8 +67,8 @@ pub struct Settings {
     pub username: String,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
-    pub stream_quality: Quality,
-    pub stream_fps: u32,
+    /// The plugin that has shown the screen last.
+    pub sharer: Option<String>,
     /// Folders of the plugins the user allows to run.
     pub plugins: Vec<String>,
     /// From the microphone to the encoder, in this order.
@@ -104,6 +77,8 @@ pub struct Settings {
     pub voices: Vec<Slot>,
     /// Of those whose volume has been changed.
     pub volumes: Vec<Volumes>,
+    /// What plugins remember about showing the screen, by folder.
+    pub sharing: BTreeMap<String, sleep_media_video::Values>,
 }
 
 impl Default for Settings {
@@ -113,12 +88,12 @@ impl Default for Settings {
             username: String::new(),
             input_device: None,
             output_device: None,
-            stream_quality: Quality::Hd,
-            stream_fps: 60,
+            sharer: None,
             plugins: vec![],
             extensions: vec![],
             voices: vec![],
             volumes: vec![],
+            sharing: BTreeMap::new(),
         }
     }
 }
@@ -359,6 +334,8 @@ mod tests {
         s.extensions.reverse();
         s.extensions[0].on = false;
         s.extensions[0].values.insert("volume".into(), 70.0);
+        s.sharer = Some("video-mac".into());
+        s.sharing.insert("video-mac".into(), [("apps".into(), "Firefox\nМузыка".into())].into());
         assert_eq!(parse(&toml::to_string_pretty(&s).unwrap()), s);
     }
 }

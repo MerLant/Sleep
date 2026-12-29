@@ -5,6 +5,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::events::Events;
+use crate::panel::{Panel, Values};
+use crate::sound::Listen;
 
 /// Something that can be shown: a screen or a window.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,17 +15,19 @@ pub struct Source {
     pub title: String,
 }
 
-/// What the client asks for. The stream should fit into the limits, keep the
-/// proportions, and have even sides.
-#[derive(Debug, Clone)]
+/// What the user has chosen in the plugin's [panel](Panel). The stream should fit
+/// into the limits, keep the proportions, and have even sides.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     /// The `id` of a [`Source`].
     pub source: String,
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
-    /// Bits per second the network takes at first.
-    pub bitrate: u32,
+    /// The client starts the plugin's [`Sound`](crate::sound::Sound) with it.
+    pub listen: Option<Listen>,
+    /// Whatever else the panel has to tell the plugin's `start`.
+    pub options: Values,
 }
 
 #[derive(Debug)]
@@ -142,12 +146,15 @@ pub trait Viewer: Send {
     }
 }
 
+pub type StartShare = fn(Request, u32, Sink) -> Result<Box<dyn Share>, String>;
+
 #[derive(Clone, Copy)]
 pub struct Sharing {
-    /// Everything that can be shown, screens first. Runs on any thread, may be
-    /// slow and may ask the user for permission.
-    pub sources: fn() -> Result<Vec<Source>, String>,
-    pub start: fn(Request, Sink) -> Result<Box<dyn Share>, String>,
+    /// Where the user chooses what to show, and how. Gets what the last one wanted to
+    /// remember.
+    pub panel: fn(&Values) -> Result<Box<dyn Panel>, String>,
+    /// Gets the bits per second the network takes at first.
+    pub start: StartShare,
 }
 
 /// Runs on the main thread. If the flag is set, the viewer may have a view of its

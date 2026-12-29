@@ -14,13 +14,13 @@ use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
 use sleep_media_audio::{Control, Extension, Track};
-use sleep_media_video::Listen;
+use sleep_media_video::{Input as PanelInput, Item, Section, Sharer};
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
-use super::{AppView, Center, Stage, TYPING_SHOWN};
+use super::{AppView, Center, Picker, Stage, TYPING_SHOWN};
 use crate::backend::Command;
-use crate::settings::{Heard, Quality, Volumes};
+use crate::settings::{Heard, Volumes};
 
 type Cx<'a> = Context<'a, AppView>;
 
@@ -197,6 +197,9 @@ impl AppView {
 
     /// Channels and chat share one pane. Switching between them never resizes the video.
     fn main_view(&mut self, width: gpui::Pixels, cx: &mut Cx) -> Div {
+        if self.center != Center::SharePicker {
+            self.picker = None;
+        }
         let wide = width > px(1080.0);
         let native_video = self.native.is_some() && self.center == Center::Content && self.watching.is_some();
         let menu = self.participant_menu(cx).map(|menu| {
@@ -1004,7 +1007,7 @@ impl AppView {
                         .label(if voice.sharing {
                             "Остановить показ"
                         } else {
-                            "Выбрать экран или окно…"
+                            "Показать экран…"
                         })
                         .disabled(!voice.connected && !voice.sharing)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1081,7 +1084,7 @@ impl AppView {
         let share = if voice.sharing {
             icon_button("share", "monitor-off", "Остановить показ").danger()
         } else {
-            icon_button("share", "monitor-up", "Выбрать экран или окно…").outline().disabled(!voice.connected)
+            icon_button("share", "monitor-up", "Показать экран…").outline().disabled(!voice.connected)
         }
         .on_click(cx.listener(|this, _, _, cx| {
             this.toggle_share();
@@ -1298,123 +1301,127 @@ impl AppView {
         div().w_full().flex().child(row).into_any_element()
     }
 
+    /// The plugin decides what can be chosen; we only draw it, and start.
     fn picker_view(&self, cx: &mut Cx) -> impl IntoElement {
-        let body = match &self.sources {
-            None if !self.can_share() => {
-                empty("Для демонстрации нужен видеоплагин", crate::plugins::INSTALL_VIDEO).into_any_element()
-            }
-            None => empty("", "Ищу экраны и окна…").into_any_element(),
-            Some(sources) if sources.is_empty() => empty("", "Показать нечего").into_any_element(),
-            Some(sources) => {
-                let rows: Vec<_> = sources
-                    .iter()
-                    .enumerate()
-                    .map(|(i, source)| {
-                        div()
-                            .id(("source", i))
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(self.chosen == Some(i), |d| d.bg(color::raised()).text_color(color::moon()))
-                            .hover(|s| s.bg(color::raised()))
-                            .truncate()
-                            .child(source.title.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.chosen = Some(i);
-                                cx.notify();
-                            }))
-                    })
-                    .collect();
-                div().id("sources").size_full().overflow_y_scroll().p_3().children(rows).into_any_element()
-            }
+        let body = match &self.picker {
+            None => empty("Для демонстрации нужен видеоплагин", crate::plugins::INSTALL_VIDEO).into_any_element(),
+            Some(Picker { failed: Some(e), .. }) => empty("Плагин не может показать экран", e).into_any_element(),
+            Some(Picker { sections: None, .. }) => empty("", "Ищу экраны и окна…").into_any_element(),
+            Some(Picker { sections: Some(sections), .. }) => div()
+                .id("panel")
+                .size_full()
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .p_4()
+                .children(sections.iter().enumerate().map(|(i, s)| self.panel_section(i, s, cx)))
+                .into_any_element(),
         };
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(self.header("Выберите экран или окно для показа", Some(self.close_button(cx))))
+            .child(self.header("Демонстрация экрана", Some(self.close_button(cx))))
+            .children(self.sharers(cx))
             .child(div().flex_1().min_h_0().child(body))
-            .children(self.sources.as_ref().is_some_and(|s| !s.is_empty()).then(|| self.picker_footer(cx)))
-    }
-
-    /// The sound, which need not belong to what is shown, and the start.
-    fn picker_footer(&self, cx: &mut Cx) -> impl IntoElement {
-        let set = |id: &'static str, label: &'static str, listen: Option<Listen>| {
-            choice(id, label, self.listen == listen).on_click(cx.listener(move |this, _, _, cx| {
-                this.listen = listen.clone();
-                cx.notify();
-            }))
-        };
-        let sound = if self.can_share_sound() {
-            let apps = self.apps.iter().enumerate().map(|(i, app)| {
-                let on = matches!(&self.listen, Some(Listen::Apps(chosen)) if chosen.contains(&app.id));
-                let id = app.id.clone();
-                choice(("app", i), app.name.clone(), on).on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_app(&id);
-                    cx.notify();
-                }))
-            });
-            let apps = div().id("apps").max_h(px(150.0)).overflow_y_scroll().flex().flex_wrap().gap_2().children(apps);
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().flex().gap_2().child(set("sound-none", "Без звука", None)).child(set(
-                    "sound-all",
-                    "Весь компьютер",
-                    Some(Listen::Everything),
-                )))
-                .when(!self.apps.is_empty(), |d| {
-                    d.child(div().text_xs().text_color(color::muted()).child("Или одна или несколько программ:"))
-                        .child(apps)
-                })
-        } else {
-            div().text_xs().text_color(color::muted()).child("Включённые плагины не умеют передавать звук")
-        };
-        div()
-            .flex_none()
-            .p_4()
-            .border_t_1()
-            .border_color(color::line())
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section("Звук"))
-            .child(sound)
-            .child(
-                div().flex().justify_end().child(
+            .children(self.picker.as_ref().map(|picker| {
+                div().flex_none().p_4().border_t_1().border_color(color::line()).flex().justify_end().child(
                     Button::new("start-share")
                         .primary()
                         .label("Начать демонстрацию")
-                        .disabled(self.chosen.is_none())
+                        .disabled(picker.stream.is_none())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.start_share();
                             cx.notify();
                         })),
-                ),
-            )
+                )
+            }))
+    }
+
+    /// Which plugin shows the screen, if there are several.
+    fn sharers(&self, cx: &mut Cx) -> Option<Div> {
+        let sharers = Sharer::all(&self.settings.plugins);
+        let current = self.picker.as_ref()?.panel.plugin();
+        let button = |sharer: Sharer| {
+            let folder = sharer.plugin();
+            let title = self.plugins.iter().find(|p| p.folder == folder).map_or(folder, |p| &p.title);
+            choice(SharedString::from(folder), title.to_owned(), folder == current).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.open_picker(sharer);
+                    cx.notify();
+                },
+            ))
+        };
+        (sharers.len() > 1)
+            .then(|| div().flex_none().px_4().flex().flex_wrap().gap_2().children(sharers.into_iter().map(button)))
+    }
+
+    fn panel_section(&self, index: usize, section: &Section, cx: &mut Cx) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_none()
+            .child(sleep_ui::section(section.title.clone()))
+            .children(section.items.iter().enumerate().map(|(i, item)| self.panel_item((index, i), item, cx)))
+    }
+
+    fn panel_item(&self, (section, index): (usize, usize), item: &Item, cx: &mut Cx) -> AnyElement {
+        let place = SharedString::from(format!("panel-{section}-{index}"));
+        let name = |id: &str| SharedString::from(format!("{place}-{id}"));
+        match item {
+            Item::Text(text) => div().text_xs().text_color(color::muted()).child(text.clone()).into_any_element(),
+            Item::Options(choices) => {
+                let choices = choices.iter().map(|c| {
+                    choice(name(&c.id), c.label.clone(), c.chosen).on_click(cx.listener(panel_click(c.id.clone())))
+                });
+                let row = div().id(place.clone()).max_h(px(150.0)).overflow_y_scroll();
+                row.flex().flex_wrap().gap_2().children(choices).into_any_element()
+            }
+            Item::List(choices) => {
+                let rows = choices.iter().map(|c| {
+                    div()
+                        .id(name(&c.id))
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(c.chosen, |d| d.bg(color::raised()).text_color(color::moon()))
+                        .hover(|s| s.bg(color::raised()))
+                        .truncate()
+                        .child(c.label.clone())
+                        .on_click(cx.listener(panel_click(c.id.clone())))
+                });
+                // The rest of the panel should be in sight, too.
+                div().id(place.clone()).max_h(px(180.0)).overflow_y_scroll().children(rows).into_any_element()
+            }
+            Item::Param { id, name, value, control } => {
+                let id = id.clone();
+                let set = move |this: &mut Self, value| {
+                    if let Some(picker) = &this.picker {
+                        picker.panel.input(id.clone(), PanelInput::Value(value));
+                    }
+                };
+                param_row(place, name.clone(), *value, *control, set, cx).into_any_element()
+            }
+            Item::Button { id, label, enabled } => div()
+                .flex()
+                .flex_none()
+                .child(
+                    Button::new(place)
+                        .small()
+                        .outline()
+                        .label(label.clone())
+                        .disabled(!enabled)
+                        .on_click(cx.listener(panel_click(id.clone()))),
+                )
+                .into_any_element(),
+        }
     }
 
     fn settings_view(&self, cx: &mut Cx) -> impl IntoElement {
-        let quality = div().flex().gap_2().children(Quality::ALL.map(|q| {
-            choice(("quality", q as usize), q.label(), self.settings.stream_quality == q).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.settings.stream_quality = q;
-                    this.save_settings();
-                    cx.notify();
-                },
-            ))
-        }));
-        let fps = div().flex().gap_2().children([30u32, 60].map(|f| {
-            choice(("fps", f as usize), format!("{f} к/с"), self.settings.stream_fps == f).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.settings.stream_fps = f;
-                    this.save_settings();
-                    cx.notify();
-                },
-            ))
-        }));
         div().size_full().flex().flex_col().child(self.header("Настройки", Some(self.close_button(cx)))).child(
             div()
                 .id("settings-body")
@@ -1430,16 +1437,6 @@ impl AppView {
                 .child(self.pipeline_group(Track::Microphone, cx))
                 .child(self.pipeline_group(Track::Voices, cx))
                 .child(self.plugins_group(cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(section("Демонстрация экрана"))
-                        .child(quality)
-                        .child(fps)
-                        .child(div().text_xs().text_color(color::muted()).child("Действует со следующей демонстрации")),
-                )
                 .child(
                     div().flex().child(
                         Button::new("sign-out")
@@ -1632,37 +1629,10 @@ impl AppView {
             .iter()
             .enumerate()
             .map(|(n, param)| {
+                let id = format!("param-{}", control_id(track, index, n)).into();
                 let value = param.repair(values.get(param.id).copied());
-                let id = control_id(track, index, n);
-                let control = match param.control {
-                    Control::Switch => Switch::new(("param", id))
-                        .small()
-                        .checked(value != 0.0)
-                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                            this.set_value(track, index, param, f32::from(*on));
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    Control::Range { min, max, step, unit } => {
-                        let button = |name, label, to: f32, usable| {
-                            Button::new((name, id)).xsmall().outline().label(label).disabled(!usable).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_value(track, index, param, to);
-                                    cx.notify();
-                                }),
-                            )
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(button("less", "−", value - step, value > min))
-                            .child(div().w(px(56.0)).text_center().child(format!("{value:.0} {unit}")))
-                            .child(button("more", "+", value + step, value < max))
-                            .into_any_element()
-                    }
-                };
-                div().flex().items_center().justify_between().text_xs().child(param.name).child(control)
+                let set = move |this: &mut Self, value| this.set_value(track, index, param, value);
+                param_row(id, param.name, value, param.control, set, cx)
             })
             .collect();
         div().flex().flex_col().gap_2().children(rows)
@@ -1854,6 +1824,57 @@ fn channel_group(channel: ChannelId) -> SharedString {
 fn full_name(id: impl Into<gpui::ElementId>, name: String) -> impl IntoElement {
     let whole = name.clone();
     div().id(id).truncate().tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx)).child(name)
+}
+
+/// Tells the plugin what was clicked in its panel.
+fn panel_click(id: String) -> impl Fn(&mut AppView, &gpui::ClickEvent, &mut Window, &mut Cx) + 'static {
+    move |this, _, _, _| {
+        if let Some(picker) = &this.picker {
+            picker.panel.input(id.clone(), PanelInput::Click);
+        }
+    }
+}
+
+/// A switch or a number, with its name.
+fn param_row(
+    id: SharedString,
+    name: impl Into<SharedString>,
+    value: f32,
+    control: Control,
+    set: impl Fn(&mut AppView, f32) + Clone + 'static,
+    cx: &mut Cx,
+) -> Div {
+    let control = match control {
+        Control::Switch => Switch::new(id)
+            .small()
+            .checked(value != 0.0)
+            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                set(this, f32::from(*on));
+                cx.notify();
+            }))
+            .into_any_element(),
+        Control::Range { min, max, step, unit } => {
+            let button = |name, label, to: f32, usable| {
+                let set = set.clone();
+                let id = SharedString::from(format!("{id}-{name}"));
+                Button::new(id).xsmall().outline().label(label).disabled(!usable).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        set(this, to.clamp(min, max));
+                        cx.notify();
+                    },
+                ))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(button("less", "−", value - step, value > min))
+                .child(div().w(px(56.0)).text_center().child(format!("{value:.0} {unit}")))
+                .child(button("more", "+", value + step, value < max))
+                .into_any_element()
+        }
+    };
+    div().flex_none().flex().items_center().justify_between().text_xs().child(name.into()).child(control)
 }
 
 /// Tells the same control of different tracks, nodes and parameters apart.

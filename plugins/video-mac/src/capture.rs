@@ -31,6 +31,7 @@ use sleep_plugin::sharing::{Encoding, Frames, fit};
 use sleep_plugin::video::{Request, Share, Sink, Source};
 
 use crate::codec::{Encoder, Frame};
+use crate::panel;
 
 /// The permission prompt may be on the screen meanwhile.
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -135,7 +136,7 @@ fn find(id: &str) -> Result<(Retained<SCContentFilter>, (f64, f64)), String> {
     }
 }
 
-fn configuration((width, height): (u32, u32), fps: u32) -> Retained<SCStreamConfiguration> {
+fn configuration((width, height): (u32, u32), request: &Request) -> Retained<SCStreamConfiguration> {
     // SAFETY: setters with valid values; the last one exists since macOS 14.
     unsafe {
         let c = SCStreamConfiguration::new();
@@ -144,12 +145,12 @@ fn configuration((width, height): (u32, u32), fps: u32) -> Retained<SCStreamConf
         c.setScalesToFit(true);
         // A little less than a frame: at exactly one, a refresh of the screen
         // that comes a moment early is skipped.
-        c.setMinimumFrameInterval(CMTime::new(10, fps.clamp(1, 240) as i32 * 11));
+        c.setMinimumFrameInterval(CMTime::new(10, request.fps.clamp(1, 240) as i32 * 11));
         c.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
         c.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_601_4);
         // Viewers take the picture for sRGB, while most Macs have P3 screens.
         c.setColorSpaceName(kCGColorSpaceSRGB);
-        c.setShowsCursor(true);
+        c.setShowsCursor(panel::shows_cursor(&request.options));
         c.setQueueDepth(SURFACES);
         if c.respondsToSelector(sel!(setCaptureResolution:)) {
             c.setCaptureResolution(SCCaptureResolutionType::Best);
@@ -258,7 +259,7 @@ impl Output {
         }
         *size = wanted;
         // SAFETY: a live stream and a valid configuration.
-        unsafe { stream.updateConfiguration_completionHandler(&configuration(wanted, self.request.fps), None) }
+        unsafe { stream.updateConfiguration_completionHandler(&configuration(wanted, &self.request), None) }
     }
 }
 
@@ -289,12 +290,12 @@ fn completion(done: Sender<Result<(), String>>) -> RcBlock<dyn Fn(*mut NSError)>
     })
 }
 
-pub fn start(request: Request, sink: Sink) -> Result<Box<dyn Share>, String> {
+pub fn start(request: Request, bitrate: u32, sink: Sink) -> Result<Box<dyn Share>, String> {
     let (filter, content) = find(&request.source)?;
-    let (encoding, frames) = Encoding::start(&request, sink.clone(), Encoder::new)?;
+    let (encoding, frames) = Encoding::start(&request, bitrate, sink.clone(), Encoder::new)?;
     let output = Output { request, sink, frames, size: Mutex::default() };
     let size = output.fit(content);
-    let configuration = configuration(size, output.request.fps);
+    let configuration = configuration(size, &output.request);
     *output.size.lock().unwrap_or_else(PoisonError::into_inner) = size;
     let receiver = Receiver::new(output);
     let queue = DispatchQueue::new("sleep.capture", None);

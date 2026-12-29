@@ -17,7 +17,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use sleep_media_audio::{Extension, Param, Track};
-use sleep_media_video::{App, Listen, Listener, Picture, Source, Viewer, Watcher};
+use sleep_media_video::{Panel, PanelEvent, Picture, Section, Sharer, Stream, Viewer, Watcher};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -60,6 +60,16 @@ struct VoiceUi {
     channel: ChannelId,
     connected: bool,
     sharing: bool,
+}
+
+/// Where the user chooses what to show. A plugin says what is in it.
+struct Picker {
+    panel: Panel,
+    /// `None` until the plugin is ready.
+    sections: Option<Vec<Section>>,
+    /// What would be shown now.
+    stream: Option<Stream>,
+    failed: Option<String>,
 }
 
 pub struct AppView {
@@ -107,13 +117,8 @@ pub struct AppView {
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
     muted: bool,
     deafened: bool,
-    sources: Option<Vec<Source>>,
-    /// Programs whose sound can be shared.
-    apps: Vec<App>,
-    /// The chosen one of `sources`.
-    chosen: Option<usize>,
-    /// The sound to go with it, whatever is chosen.
-    listen: Option<Listen>,
+    /// Only while its page is open.
+    picker: Option<Picker>,
     watching: Option<UserId>,
     /// Size of the picture that is shown.
     picture: Option<(u32, u32)>,
@@ -256,10 +261,7 @@ impl AppView {
             faders: HashMap::new(),
             muted: false,
             deafened: false,
-            sources: None,
-            apps: vec![],
-            chosen: None,
-            listen: None,
+            picker: None,
             watching: None,
             picture: None,
             native: None,
@@ -351,16 +353,7 @@ impl AppView {
                     self.files = files;
                 }
             }
-            Update::Sources(sources, apps) => {
-                (self.sources, self.apps, self.chosen) = (Some(sources), apps, None);
-                // The last choice holds, as far as the programs still run.
-                if let Some(Listen::Apps(chosen)) = &mut self.listen {
-                    chosen.retain(|id| self.apps.iter().any(|a| a.id == *id));
-                    if chosen.is_empty() {
-                        self.listen = None;
-                    }
-                }
-            }
+            Update::Panel(plugin, event) => self.panel_event(plugin, event),
             Update::Sharing(sharing) => {
                 if let Some(v) = &mut self.voice {
                     v.sharing = sharing;
@@ -646,41 +639,44 @@ impl AppView {
 
     fn toggle_share(&mut self) {
         if self.voice.as_ref().is_some_and(|v| v.sharing) {
-            self.backend.send(Command::Share(None));
-        } else {
-            self.sources = None;
-            self.center = Center::SharePicker;
-            if self.can_share() {
-                self.backend.send(Command::ListSources);
+            return self.backend.send(Command::Share(None));
+        }
+        self.center = Center::SharePicker;
+        self.plugins = plugins::list();
+        let sharers = Sharer::all(&self.settings.plugins);
+        // The one used last; at first the one that was switched on last.
+        let last = sharers.iter().find(|s| Some(s.plugin()) == self.settings.sharer.as_deref());
+        if let Some(sharer) = last.or(sharers.last()) {
+            self.open_picker(*sharer);
+        }
+    }
+
+    fn open_picker(&mut self, sharer: Sharer) {
+        let values = self.settings.sharing.get(sharer.plugin()).cloned().unwrap_or_default();
+        let panel = sharer.open(values, self.backend.on_panel(sharer.plugin()));
+        self.picker = Some(Picker { panel, sections: None, stream: None, failed: None });
+    }
+
+    fn panel_event(&mut self, plugin: &str, event: PanelEvent) {
+        let Some(picker) = self.picker.as_mut().filter(|p| p.panel.plugin() == plugin) else { return };
+        match event {
+            PanelEvent::Shown { sections, stream, values } => {
+                (picker.sections, picker.stream) = (Some(sections), stream);
+                if self.settings.sharing.get(plugin) != Some(&values) {
+                    self.settings.sharing.insert(plugin.to_owned(), values);
+                    self.save_settings();
+                }
             }
+            PanelEvent::Failed(e) => (picker.sections, picker.stream, picker.failed) = (None, None, Some(e)),
         }
-    }
-
-    fn can_share(&self) -> bool {
-        sleep_media_video::can_share(&self.settings.plugins)
-    }
-
-    fn can_share_sound(&self) -> bool {
-        Listener::find(&self.settings.plugins).is_some()
-    }
-
-    /// Adds a program to those that will be heard, or takes it away.
-    fn toggle_app(&mut self, id: &str) {
-        let mut apps = match self.listen.take() {
-            Some(Listen::Apps(apps)) => apps,
-            _ => vec![],
-        };
-        match apps.iter().position(|a| a == id) {
-            Some(i) => drop(apps.remove(i)),
-            None => apps.push(id.to_owned()),
-        }
-        self.listen = (!apps.is_empty()).then_some(Listen::Apps(apps));
     }
 
     fn start_share(&mut self) {
-        let Some(source) = self.chosen.and_then(|i| self.sources.as_ref()?.get(i)).cloned() else { return };
+        let Some(stream) = self.picker.as_mut().and_then(|p| p.stream.take()) else { return };
         self.center = Center::Content;
-        self.backend.send(Command::Share(Some((source, self.listen.clone()))));
+        self.settings.sharer = Some(stream.plugin().to_owned());
+        self.save_settings();
+        self.backend.send(Command::Share(Some(stream)));
     }
 
     fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {

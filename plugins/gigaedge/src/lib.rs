@@ -65,8 +65,29 @@ type FreeProcess = unsafe extern "C" fn(Handle);
 type AddLoudness = unsafe extern "C" fn(Handle, u32, f32, f32, f32, u32, u32) -> c_int;
 type Process = unsafe extern "C" fn(Handle, *const u8, u64, *mut *mut u8, *mut u64) -> c_int;
 
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn free(p: *mut c_void);
+}
+
+/// The library's `malloc` is that of `ucrtbase.dll`. Ours may be another one:
+/// it is linked statically in builds for users.
+///
+/// # Safety
+/// `p` must come from the library.
+#[cfg(windows)]
+unsafe fn free(p: *mut c_void) {
+    type Free = unsafe extern "C" fn(*mut c_void);
+    static FREE: std::sync::LazyLock<Option<Free>> = std::sync::LazyLock::new(|| {
+        // SAFETY: a part of Windows, in memory since the library was opened.
+        let runtime = Box::leak(Box::new(unsafe { Library::new("ucrtbase.dll") }.ok()?));
+        // SAFETY: the type is that of C's `free`.
+        unsafe { function(runtime, "free") }.ok()
+    });
+    if let Some(free) = *FREE {
+        // SAFETY: guaranteed by the caller.
+        unsafe { free(p) }
+    }
 }
 
 /// Opened once and never closed: ONNX Runtime does not support unloading.
@@ -76,9 +97,29 @@ fn library(directory: &Path) -> Result<&'static Library, String> {
     if let Some(lib) = *open {
         return Ok(lib);
     }
-    // SAFETY: the library's initialisers have no requirements.
-    let lib = unsafe { Library::new(directory.join(LIBRARY)) }.map_err(|e| e.to_string())?;
+    let lib = open_library(&directory.join(LIBRARY)).map_err(|e| e.to_string())?;
     Ok(open.insert(Box::leak(Box::new(lib))))
+}
+
+#[cfg(not(windows))]
+fn open_library(path: &Path) -> Result<Library, libloading::Error> {
+    // SAFETY: the library's initialisers have no requirements.
+    unsafe { Library::new(path) }
+}
+
+/// Looks for the libraries it needs next to it first: Windows has an
+/// `onnxruntime.dll` of its own, of another version.
+#[cfg(windows)]
+fn open_library(path: &Path) -> Result<Library, libloading::Error> {
+    use libloading::os::windows::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library as Windows,
+    };
+    // The flags want a full path with backslashes.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // SAFETY: the library's initialisers have no requirements.
+    let library =
+        unsafe { Windows::load_with_flags(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+    library.map(Library::from)
 }
 
 /// # Safety
@@ -292,7 +333,7 @@ impl Config {
         let model = model.canonicalize().map_err(|e| e.to_string())?;
         let unique = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
         let file = std::env::temp_dir().join(format!("sleep-gigaedge-{}-{unique}.yaml", std::process::id()));
-        let path = file.to_str().and_then(|p| CString::new(p).ok()).ok_or("путь к временной папке")?;
+        let path = c_path(&file).ok_or_else(|| format!("библиотека не поймёт путь {}", file.display()))?;
         let yaml = format!(
             "model:\n  model_path: '{}'\n\
              feature_params:\n  sampling_freq: 48000\n  frame_size_ms: 32\n  frame_stride_ms: 16\n  window_type: hanning\n\
@@ -302,6 +343,31 @@ impl Config {
         std::fs::write(&file, yaml).map_err(|e| e.to_string())?;
         Ok(Self { file, path })
     }
+}
+
+#[cfg(not(windows))]
+fn c_path(path: &Path) -> Option<CString> {
+    CString::new(path.to_str()?).ok()
+}
+
+/// The library opens the config by a path in the system's 8-bit encoding, while
+/// the user's name in it may be in Cyrillic. The model's path is in UTF-8.
+#[cfg(windows)]
+fn c_path(path: &Path) -> Option<CString> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::Globalization::{CP_ACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    use windows::core::{BOOL, PCSTR};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut bytes = vec![0; wide.len() * 4];
+    let mut lossy = BOOL(0);
+    // SAFETY: the pointer is to a variable that outlives the call.
+    let len = unsafe {
+        WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, &wide, Some(&mut bytes), PCSTR::null(), Some(&mut lossy))
+    };
+    bytes.truncate(usize::try_from(len).ok()?);
+    if bytes.is_empty() || lossy.as_bool() { None } else { CString::new(bytes).ok() }
 }
 
 impl Drop for Config {
@@ -363,6 +429,27 @@ mod tests {
         // by some 8 dB; after speech it is far more.
         assert!(after < before / 2.0);
         assert!(mean < Duration::from_millis(3));
+    }
+
+    /// The one of Windows would be loaded without a word, and fail later.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the GigaEdge library"]
+    fn the_libraries_come_from_our_folder() {
+        use libloading::os::windows::Library as Windows;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+        let own = installed().join("lib").canonicalize().unwrap();
+        library(&installed()).unwrap();
+        for name in ["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"] {
+            let mut path = [0; 1024];
+            let module = Windows::open_already_loaded(name).unwrap().into_raw();
+            // SAFETY: the module stays loaded.
+            let len = unsafe { GetModuleFileNameW(Some(HMODULE(module as _)), &mut path) } as usize;
+            let path = PathBuf::from(String::from_utf16(&path[..len]).unwrap()).canonicalize().unwrap();
+            assert_eq!(path.parent(), Some(&*own), "{name}");
+        }
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //!
 //! The client's own nodes implement [`Node`]; so do those of plugins, which are
 //! libraries that say what they have with [`export!`]. Plugins that show screens
-//! are described in [`video`], those that capture the sound of programs in
-//! [`sound`].
+//! are described in [`video`], what the user can set for that in [`panel`], and the
+//! sound of programs that goes with it in [`sound`].
 
 pub mod annexb;
 pub mod clock;
@@ -13,6 +13,7 @@ pub mod export;
 pub mod filter;
 #[cfg(feature = "loader")]
 pub mod loader;
+pub mod panel;
 pub mod sharing;
 pub mod sound;
 pub mod video;

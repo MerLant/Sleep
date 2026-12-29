@@ -11,7 +11,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use sleep_media_audio::{AudioEngine, AudioEvent, Player, ScreenEncoder};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_media_video::{Listen, Listener, Listening, Request, Share, ShareEvent, SoundEvent, Source, Viewer};
+use sleep_media_video::{Listen, Listener, Listening, Share, ShareEvent, SoundEvent, Stream, Viewer};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, Turn, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::{info, warn};
@@ -39,8 +39,7 @@ pub struct Voice {
 /// `wishes` is dropped: a system may take long to start or stop a capture.
 struct Sharing {
     number: u64,
-    /// Those for the picture and for the sound.
-    plugins: Vec<&'static str>,
+    plugin: &'static str,
     /// Bits per second of the sound.
     sound: u32,
     wishes: Sender<Wish>,
@@ -212,21 +211,18 @@ impl Voice {
     pub fn share(
         &mut self,
         number: u64,
-        source: &Source,
-        sound: Option<(Listener, Listen)>,
-        limits: (u32, u32),
-        fps: u32,
+        stream: Stream,
         on_started: impl FnOnce(Result<(), String>) + Send + 'static,
     ) -> Result<()> {
         self.stop_share();
         let (peer, updates) = (self.peer.clone(), self.updates.clone());
-        let request = Request { limits, fps, bitrate: FIRST_VIDEO_BITRATE };
+        let (sound, fps) = (stream.sound(), stream.request.fps);
         let live = Arc::new(Mutex::new(true));
         let (wishes, inbox) = channel();
         let sound_bitrate = if sound.is_some() { ScreenEncoder::BITRATE } else { 0 };
         let sharing = Sharing {
             number,
-            plugins: [Some(source.plugin()), sound.as_ref().map(|(l, _)| l.plugin())].into_iter().flatten().collect(),
+            plugin: stream.plugin(),
             sound: sound_bitrate,
             wishes,
             started: false,
@@ -256,9 +252,8 @@ impl Voice {
                 }
             }
         };
-        let source = source.clone();
         std::thread::Builder::new().name("video-share".into()).spawn(move || {
-            let mut share = match Share::start(&source, request, on_event) {
+            let mut share = match Share::start(&stream, FIRST_VIDEO_BITRATE, on_event) {
                 Ok(share) => share,
                 Err(e) => return on_started(Err(e)),
             };
@@ -297,9 +292,9 @@ impl Voice {
         self.share.as_ref().is_some_and(|s| s.started)
     }
 
-    /// The plugins that show our screen, or are about to.
-    pub fn share_plugins(&self) -> &[&'static str] {
-        self.share.as_ref().map_or(&[], |s| &s.plugins)
+    /// The plugin that shows our screen, or is about to.
+    pub fn share_plugin(&self) -> Option<&'static str> {
+        self.share.as_ref().map(|s| s.plugin)
     }
 
     /// Whose screen we watch.
@@ -396,9 +391,10 @@ mod tests {
     use std::path::Path;
 
     use sleep_plugin::export::Exports;
-    use sleep_plugin::loader::{self, Plugin};
+    use sleep_plugin::loader::Plugin;
+    use sleep_plugin::panel::Values;
     use sleep_plugin::sound::{self, Sound};
-    use sleep_plugin::video::{self, Sharing, Sink, Video};
+    use sleep_plugin::video::{self, Request, Sharing, Sink, Video};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
@@ -406,13 +402,8 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     /// Starts when the test lets it, like a system that asks for permission.
-    const SLOW: Video = Video {
-        sharing: Some(Sharing {
-            sources: || Ok(vec![video::Source { id: "screen".into(), title: String::new() }]),
-            start,
-        }),
-        watch: None,
-    };
+    const SLOW: Video =
+        Video { sharing: Some(Sharing { panel: |_| Err("не нужно".into()), start }), watch: None };
     static GO: Mutex<Option<Receiver<()>>> = Mutex::new(None);
     static STOPPED: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
@@ -427,7 +418,7 @@ mod tests {
         }
     }
 
-    fn start(_: video::Request, sink: Sink) -> Result<Box<dyn video::Share>, String> {
+    fn start(_: Request, _: u32, sink: Sink) -> Result<Box<dyn video::Share>, String> {
         GO.lock().as_ref().unwrap().recv_timeout(WAIT).map_err(|e| e.to_string())?;
         sink.format(640, 360, 1_000_000);
         sink.packet(0, true, &[1]);
@@ -456,10 +447,7 @@ mod tests {
     #[test]
     fn a_slow_start_holds_nothing_up_and_can_be_stopped() {
         let exports = Exports { video: Some(SLOW), sound: Some(LOUD), ..Exports::NONE };
-        loader::add(Plugin::new(Path::new("slow"), exports).unwrap());
-        let slow = ["slow".to_owned()];
-        let source = sleep_media_video::sources(&slow).0.remove(0);
-        let listener = Listener::find(&slow).unwrap();
+        let slow = Plugin::new(Path::new("slow"), exports).unwrap();
         let ((go, waits), (gone, stopped)) = (channel(), channel());
         (*GO.lock(), *STOPPED.lock()) = (Some(waits), Some(gone));
 
@@ -478,19 +466,21 @@ mod tests {
         let (tx, started) = channel();
         let share = |voice: &mut Voice, number, listen| {
             let tx = tx.clone();
-            voice.share(number, &source, Some((listener, listen)), (640, 360), 30, move |r| drop(tx.send(r))).unwrap();
+            let (source, listen, options) = ("screen".into(), Some(listen), Values::new());
+            let request = Request { source, max_width: 640, max_height: 360, fps: 30, listen, options };
+            voice.share(number, Stream::new(slow, request).unwrap(), move |r| drop(tx.send(r))).unwrap();
         };
 
         // Stopped before the plugin was ready: nothing is sent, and it stops, too.
         share(&mut voice, 1, Listen::Apps(vec!["1".into()]));
         assert_eq!((voice.share_number(), voice.sharing()), (Some(1), false));
-        assert_eq!(voice.share_plugins(), ["slow"; 2]);
+        assert_eq!(voice.share_plugin(), Some("slow"));
         voice.stop_share();
         go.send(()).unwrap();
         assert_eq!(started.recv_timeout(WAIT).unwrap(), Ok(()));
         stopped.recv_timeout(WAIT).unwrap();
         assert_eq!((packets(&mut sent), voice.share_number()), ((0, 0), None));
-        assert!(voice.share_plugins().is_empty());
+        assert!(voice.share_plugin().is_none());
 
         share(&mut voice, 2, Listen::Apps(vec!["1".into()]));
         go.send(()).unwrap();

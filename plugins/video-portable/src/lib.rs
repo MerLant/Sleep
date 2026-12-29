@@ -7,6 +7,7 @@ mod codec;
 #[cfg(target_os = "linux")]
 mod sound;
 
+use sleep_plugin::panel::{Basics, Offer, RATES, SIZES};
 use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
 
@@ -15,9 +16,11 @@ const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, start: sound::start
 #[cfg(not(target_os = "linux"))]
 const SOUND: Option<Sound> = None;
 
+const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES };
+
 sleep_plugin::export! {
     video: Some(Video {
-        sharing: Some(Sharing { sources: capture::sources, start: capture::start }),
+        sharing: Some(Sharing { panel: |values| Ok(Box::new(Basics::open(OFFER, values))), start: capture::start }),
         // The client draws the pictures.
         watch: Some(|_, pictures| Ok(Box::new(codec::Viewer::new(pictures)?))),
     }),

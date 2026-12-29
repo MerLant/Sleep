@@ -6,6 +6,7 @@
 
 mod capture;
 mod codec;
+mod panel;
 mod sound;
 #[cfg(test)]
 mod tests;
@@ -14,10 +15,12 @@ mod view;
 use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
 
+const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, start: sound::start });
+
 sleep_plugin::export! {
     video: Some(Video {
-        sharing: Some(Sharing { sources: capture::sources, start: capture::start }),
+        sharing: Some(Sharing { panel: panel::open, start: capture::start }),
         watch: Some(|native, pictures| Ok(Box::new(codec::Viewer::new(native, pictures)?))),
     }),
-    sound: Some(Sound { apps: sound::apps, start: sound::start }),
+    sound: SOUND,
 }

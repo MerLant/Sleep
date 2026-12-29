@@ -8,7 +8,7 @@ publish.workspace = true
 [package.metadata.sleep]
 name = "GigaEdge Enhance"
 about = "Нейросетевое шумоподавление и выравнивание громкости"
-platforms = ["macos", "linux-x86_64"]
+platforms = ["macos", "linux-x86_64", "windows-x86_64"]
 
 # The official library build and the `quality48` model (MIT, Sber).
 [[package.metadata.sleep.files]]
@@ -40,9 +40,46 @@ unzip = { "lib" = "lib", "share/licenses" = "licenses" }
 # Link-time files: the versioned ONNX Runtime is the one loaded.
 skip = ["lib/cmake", "lib/libonnxruntime.dylib"]
 
+[[package.metadata.sleep.files]]
+platform = "windows-x86_64"
+url = "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-windows-x64-onnx-v1.0.0.zip"
+sha256 = "a2159f2a40abea8a28d9a7a526c902bfecf4488f999186801b3af67c7ed59cc1"
+unzip = { "bin" = "lib", "share/licenses" = "licenses" }
+skip = [
+    "bin/fmt.dll",
+    "bin/giga-edge-enhance.exe",
+    "bin/model_packer.exe",
+    "bin/onnxruntime_providers_shared.dll",
+]
+
+# Microsoft's Visual C++ runtime, which the library needs and not every PC has.
+# A Python wheel is a zip archive with a permanent address.
+[[package.metadata.sleep.files]]
+platform = "windows-x86_64"
+url = "https://files.pythonhosted.org/packages/98/33/be9ef68901200813fc174a06758b4ae48ca4eb58fa783280dd879d5fd048/msvc_runtime-14.51.36231-cp312-cp312-win_amd64.whl"
+sha256 = "89f70d1a37bb64164cdb09d02dd82d6b1400e1310be2995b4ed5a9f23efe2222"
+unzip = { "msvc_runtime-14.51.36231.data/data/Scripts" = "lib" }
+# What is left: msvcp140, msvcp140_1, vcruntime140 and vcruntime140_1.
+skip = [
+    "msvc_runtime-14.51.36231.data/data/Scripts/concrt140.dll",
+    "msvc_runtime-14.51.36231.data/data/Scripts/msvcp140_2.dll",
+    "msvc_runtime-14.51.36231.data/data/Scripts/msvcp140_atomic_wait.dll",
+    "msvc_runtime-14.51.36231.data/data/Scripts/msvcp140_codecvt_ids.dll",
+    "msvc_runtime-14.51.36231.data/data/Scripts/vcamp140.dll",
+    "msvc_runtime-14.51.36231.data/data/Scripts/vccorlib140.dll",
+    "msvc_runtime-14.51.36231.data/data/Scripts/vcomp140.dll",
+    "msvc_runtime-14.51.36231.data/data/Scripts/vcruntime140_threads.dll",
+]
+
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 libloading.workspace = true
 sleep-plugin.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Globalization"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_LibraryLoader"] }

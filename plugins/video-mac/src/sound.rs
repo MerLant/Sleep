@@ -11,7 +11,7 @@ use objc2::{AllocAnyThread, DefinedClass, class, define_class, msg_send};
 use objc2_core_audio_types::AudioBuffer;
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMBlockBuffer, CMSampleBuffer, CMTime};
-use objc2_foundation::{NSArray, NSError};
+use objc2_foundation::{NSArray, NSError, NSURL};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
     SCStreamOutputType,
@@ -37,8 +37,22 @@ fn is_program(pid: i32) -> bool {
     }
 }
 
+/// The file name of the program a process runs.
+fn executable(pid: i32) -> Option<String> {
+    // SAFETY: as above; both results may be nil.
+    unsafe {
+        let app: Option<Retained<AnyObject>> =
+            msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        let url: Option<Retained<NSURL>> = msg_send![&app?, executableURL];
+        url?.lastPathComponent().map(|n| n.to_string())
+    }
+}
+
+/// Whether it is this client, or another one that runs beside it: that one plays
+/// the voices of a channel, too.
 fn is_us(pid: i32) -> bool {
-    pid as u32 == std::process::id()
+    let ours = || std::env::current_exe().ok()?.file_name().map(|n| n.to_string_lossy().into_owned());
+    pid as u32 == std::process::id() || executable(pid).is_some_and(|name| Some(name) == ours())
 }
 
 pub fn apps() -> Result<Vec<App>, String> {
@@ -66,11 +80,12 @@ fn filter(listen: &Listen) -> Result<Retained<SCContentFilter>, String> {
         let display = content.displays().firstObject().ok_or("нет экрана")?;
         let new = SCContentFilter::alloc();
         let Listen::Apps(wanted) = listen else {
-            // We are left out by the configuration.
+            // The configuration leaves out this process, but not our others.
+            let ours: Vec<_> = content.applications().iter().filter(|a| is_us(a.processID())).collect();
             return Ok(SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
                 new,
                 &display,
-                &NSArray::new(),
+                &NSArray::from_retained_slice(&ours),
                 &NSArray::new(),
             ));
         };
