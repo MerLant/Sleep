@@ -20,7 +20,7 @@ use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
 use super::plugin_ui::Owner;
-use super::{AppView, Center, Picker, Stage, TYPING_SHOWN};
+use super::{AppView, Ask, Center, Picker, Stage, TYPING_SHOWN};
 use crate::backend::Command;
 use crate::settings::{Heard, Volumes};
 
@@ -1499,34 +1499,35 @@ impl AppView {
             .map(|(i, plugin)| {
                 let name = &plugin.folder;
                 let allowed = self.settings.plugins.contains(name);
-                let asking = self.trusting.as_ref() == Some(name);
-                let (about, tone) = if asking {
-                    (TRUST, color::moon())
-                } else if self.updated.contains(name) {
-                    ("Новая версия заработает после перезапуска", color::moon())
-                } else if allowed {
-                    ("Работает с полным доступом к компьютеру", color::muted())
-                } else {
-                    ("Не запущен", color::muted())
+                let asking = self.asking.as_ref().filter(|(asked, _)| asked == name).map(|(_, ask)| *ask);
+                let (about, tone) = match asking {
+                    Some(Ask::Allow) => (TRUST, color::moon()),
+                    Some(Ask::Remove) => ("Удалить плагин? Его настройки и сохранённые файлы останутся", color::moon()),
+                    None if self.updated.contains(name) => ("Новая версия заработает после перезапуска", color::moon()),
+                    None if allowed => ("Работает с полным доступом к компьютеру", color::muted()),
+                    None => ("Не запущен", color::muted()),
                 };
                 let description = (!plugin.about.is_empty())
                     .then(|| div().text_xs().text_color(color::muted()).child(plugin.about.clone()));
+                let danger = |button: Button, sure| if sure { button.danger() } else { button.outline() };
                 let target = name.clone();
+                let button = Button::new(("plugin", i)).small();
                 let button = if allowed {
-                    Button::new(("plugin", i))
-                        .small()
+                    button
                         .outline()
                         .label("Выключить")
                         .on_click(act(cx, move |this, cx| this.forbid_plugin(&target, cx)))
                 } else {
-                    let button = Button::new(("plugin", i)).small();
-                    let button = if asking {
-                        button.danger().label("Доверяю, включить")
-                    } else {
-                        button.outline().label("Включить")
-                    };
-                    button.on_click(act(cx, move |this, cx| this.allow_plugin(target.clone(), cx)))
+                    let sure = asking == Some(Ask::Allow);
+                    danger(button, sure)
+                        .label(if sure { "Доверяю, включить" } else { "Включить" })
+                        .on_click(act(cx, move |this, cx| this.allow_plugin(target.clone(), cx)))
                 };
+                let target = name.clone();
+                let sure = asking == Some(Ask::Remove);
+                let remove = danger(Button::new(("plugin-remove", i)).small(), sure)
+                    .label(if sure { "Точно удалить" } else { "Удалить" })
+                    .on_click(act(cx, move |this, cx| this.remove_plugin(&target, cx)));
                 div()
                     .flex()
                     .items_center()
@@ -1544,6 +1545,7 @@ impl AppView {
                             .child(div().text_xs().text_color(tone).child(about)),
                     )
                     .child(button)
+                    .child(remove)
             })
             .collect();
         let hint = "Чтобы установить или обновить плагин, перетащите его файл .sleepplugin в окно Sleep";

@@ -51,6 +51,13 @@ enum Center {
     Page(&'static str),
 }
 
+/// What needs a second click.
+#[derive(PartialEq, Clone, Copy)]
+enum Ask {
+    Allow,
+    Remove,
+}
+
 struct Fields {
     server: Entity<InputState>,
     username: Entity<InputState>,
@@ -140,8 +147,8 @@ pub struct AppView {
     plugin_ui: PluginUi,
     /// Folders with a plugin, allowed to run or not.
     plugins: Vec<plugins::Installed>,
-    /// The plugin whose warning is shown; the next click allows it.
-    trusting: Option<String>,
+    /// The plugin that is asked about; the next click on the same button does it.
+    asking: Option<(String, Ask)>,
     /// Plugin files that wait for an answer; the first one is asked about.
     offers: VecDeque<plugins::Offer>,
     /// Name of the plugin that is being unpacked.
@@ -278,7 +285,7 @@ impl AppView {
             devices: (vec![], vec![]),
             plugin_ui: PluginUi::default(),
             plugins: vec![],
-            trusting: None,
+            asking: None,
             offers: VecDeque::new(),
             installing: None,
             updated: vec![],
@@ -828,12 +835,30 @@ impl AppView {
     // ---- plugins ----
 
     fn allow_plugin(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.trusting.as_ref() != Some(&name) {
-            self.trusting = Some(name);
+        if self.asked(&name, Ask::Allow) {
+            self.run_plugin(name, cx);
+        }
+    }
+
+    /// What it has kept stays, in case it is installed again.
+    fn remove_plugin(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.asked(name, Ask::Remove) {
             return;
         }
-        self.trusting = None;
-        self.run_plugin(name, cx);
+        self.forbid_plugin(name, cx);
+        self.updated.retain(|p| p != name);
+        if let Err(e) = plugins::uninstall(name) {
+            self.notify(format!("Плагин «{name}» не удалился: {e:#}"), cx);
+        }
+        self.plugins = plugins::list();
+    }
+
+    /// Whether this has been asked already. Otherwise it is now.
+    fn asked(&mut self, plugin: &str, ask: Ask) -> bool {
+        let question = Some((plugin.to_owned(), ask));
+        let asked = self.asking == question;
+        self.asking = question.filter(|_| !asked);
+        asked
     }
 
     /// Only after the user has agreed.
@@ -947,7 +972,7 @@ impl AppView {
     fn open_settings(&mut self) {
         self.backend.send(Command::ListDevices);
         self.plugins = plugins::list();
-        self.trusting = None;
+        self.asking = None;
         self.center = Center::Settings;
     }
 }

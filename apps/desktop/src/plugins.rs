@@ -4,8 +4,11 @@
 //!
 //! A package is unpacked into `.incoming` and moved into place when the plugin
 //! is not in memory: at once if it is new, at the next start if an older version
-//! has been loaded. Files of a loaded library must not be replaced.
+//! has been loaded. Files of a loaded library must not be replaced, nor removed: a
+//! plugin that is deleted while it is loaded leaves a note there, and goes at the next
+//! start.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,7 +51,7 @@ fn list_in(plugins: &Path) -> Vec<Installed> {
         .into_iter()
         .flatten()
         .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| p.join(PLUGIN_FILE).is_file())
+        .filter(|p| p.join(PLUGIN_FILE).is_file() && !p.file_name().is_some_and(|f| note(plugins, f).exists()))
         .filter_map(|p| {
             let folder = p.file_name()?.to_str()?.to_owned();
             let (title, about) = match Manifest::read(&p) {
@@ -108,6 +111,9 @@ fn install_in(plugins: &Path, package: &mut Package, loaded: bool) -> Result<Out
     package.unpack(&part)?;
     remove(&incoming.join(&id))?;
     fs::rename(&part, incoming.join(&id))?;
+    if note(plugins, &id).exists() {
+        fs::remove_file(note(plugins, &id))?;
+    }
     if loaded {
         return Ok(Outcome::AfterRestart);
     }
@@ -116,6 +122,29 @@ fn install_in(plugins: &Path, package: &mut Package, loaded: bool) -> Result<Out
 }
 
 const INCOMING: &str = ".incoming";
+const REMOVED: &str = ".removed";
+
+/// Exists while the plugin waits to be deleted.
+fn note(plugins: &Path, id: impl AsRef<OsStr>) -> PathBuf {
+    let mut name = id.as_ref().to_owned();
+    name.push(REMOVED);
+    plugins.join(INCOMING).join(name)
+}
+
+/// Deletes a plugin that has been switched off. Its [data] stays.
+pub fn uninstall(id: &str) -> Result<()> {
+    uninstall_in(&directory()?, id, loader::is_in_memory(id))
+}
+
+fn uninstall_in(plugins: &Path, id: &str, loaded: bool) -> Result<()> {
+    // An update that waits for a restart.
+    remove(&plugins.join(INCOMING).join(id))?;
+    if !loaded {
+        return remove(&plugins.join(id));
+    }
+    fs::create_dir_all(plugins.join(INCOMING))?;
+    Ok(fs::write(note(plugins, id), "")?)
+}
 
 fn remove(folder: &Path) -> Result<()> {
     if folder.exists() {
@@ -129,11 +158,17 @@ fn move_into_place(plugins: &Path, id: &str) -> Result<()> {
     Ok(fs::rename(plugins.join(INCOMING).join(id), plugins.join(id))?)
 }
 
-/// Finishes the installations that waited for a restart.
+/// Finishes what waited for a restart.
 fn finish_installing(plugins: &Path) -> Vec<String> {
     let mut notices = vec![];
     for entry in fs::read_dir(plugins.join(INCOMING)).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = name.strip_suffix(REMOVED) {
+            if let Err(e) = remove(&plugins.join(id)).and_then(|()| Ok(fs::remove_file(entry.path())?)) {
+                notices.push(format!("Плагин «{id}» не удалился: {e:#}"));
+            }
+            continue;
+        }
         // Ids have no dots: this is an unfinished `.part`, or not ours.
         if name.contains('.') {
             continue;
@@ -198,6 +233,21 @@ mod tests {
         assert_eq!((library().as_str(), titles()), ("3", vec!["Демо 3".to_owned()]));
         assert!(!plugins.join("demo/only-in-1").exists() && !plugins.join("other.part").exists());
         assert!(finish_installing(&plugins).is_empty());
+
+        // Deleted while it is loaded: out of sight at once, gone after a restart.
+        install_in(&plugins, &mut package("4"), true).unwrap();
+        uninstall_in(&plugins, "demo", true).unwrap();
+        assert!(titles().is_empty() && plugins.join("demo").exists());
+        // Unless it is installed again before.
+        install_in(&plugins, &mut package("5"), true).unwrap();
+        assert!(finish_installing(&plugins).is_empty());
+        assert_eq!(titles(), ["Демо 5"]);
+        uninstall_in(&plugins, "demo", true).unwrap();
+        assert!(finish_installing(&plugins).is_empty());
+        assert!(!plugins.join("demo").exists() && !note(&plugins, "demo").exists());
+        install_in(&plugins, &mut package("6"), false).unwrap();
+        uninstall_in(&plugins, "demo", false).unwrap();
+        assert!(!plugins.join("demo").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 }

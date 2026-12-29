@@ -124,6 +124,7 @@ impl AppView {
             }
             // Twice in a row, like the button: the first click shows the warning.
             ("plugin", name) => self.allow_plugin(name.to_owned(), cx),
+            ("plugin-remove", name) => self.remove_plugin(name, cx),
             ("plugin-off", name) => self.forbid_plugin(name, cx),
             // `mouse:100x300-400x500` presses the button at the first point and lets it go at
             // the last one; with one point it is a click.
