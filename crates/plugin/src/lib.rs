@@ -3,17 +3,17 @@
 //!
 //! The client's own nodes implement [`Node`] directly. A plugin written in
 //! Rust implements the same trait and calls [`export_plugins!`], which wraps
-//! it in the C interface of [`raw`]. Plugins that capture the
-//! screen are described in [`screen`], video codecs in [`codec`].
+//! it in the C interface of [`raw`]. Plugins that show screens are described in
+//! [`video`].
 
-pub mod codec;
 mod export;
 pub mod filter;
 pub mod host;
 #[cfg(feature = "loader")]
 pub mod loader;
 pub mod raw;
-pub mod screen;
+pub mod sharing;
+pub mod video;
 
 use std::path::{Path, PathBuf};
 

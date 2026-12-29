@@ -7407,6 +7407,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "keyring",
+ "openh264",
  "opus",
  "parking_lot",
  "reqwest 0.13.5",
@@ -7475,7 +7476,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sleep-plugin",
- "thiserror 2.0.27",
  "tracing",
 ]
 
@@ -7503,15 +7503,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sleep-plugin-openh264"
-version = "0.1.0"
-dependencies = [
- "openh264",
- "sleep-media-video",
- "sleep-plugin",
-]
-
-[[package]]
 name = "sleep-plugin-package"
 version = "0.1.0"
 dependencies = [
@@ -7520,30 +7511,6 @@ dependencies = [
  "sleep-plugin",
  "toml 1.2.3+spec-1.1.0",
  "zip",
-]
-
-[[package]]
-name = "sleep-plugin-pinray"
-version = "0.1.0"
-dependencies = [
- "pinray",
- "sleep-plugin",
-]
-
-[[package]]
-name = "sleep-plugin-screencapturekit"
-version = "0.1.0"
-dependencies = [
- "block2 0.6.2",
- "dispatch2",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-screen-capture-kit",
- "sleep-plugin",
 ]
 
 [[package]]
@@ -7569,9 +7536,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "sleep-plugin-videotoolbox"
+name = "sleep-plugin-video-mac"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "dispatch2",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -7579,8 +7547,19 @@ dependencies = [
  "objc2-core-media",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
  "objc2-video-toolbox",
  "openh264",
+ "sleep-media-video",
+ "sleep-plugin",
+]
+
+[[package]]
+name = "sleep-plugin-video-portable"
+version = "0.1.0"
+dependencies = [
+ "openh264",
+ "pinray",
  "sleep-media-video",
  "sleep-plugin",
 ]

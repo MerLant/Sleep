@@ -653,9 +653,8 @@ impl AppView {
 
     fn picker_view(&self, cx: &mut Cx) -> impl IntoElement {
         let body = match &self.sources {
-            None if !self.missing_for_sharing().is_empty() => {
-                empty("Для демонстрации не хватает плагинов", crate::plugins::install_hint(&self.missing_for_sharing()))
-                    .into_any_element()
+            None if !self.can_share() => {
+                empty("Для демонстрации нужен видеоплагин", crate::plugins::INSTALL_VIDEO).into_any_element()
             }
             None => empty("", "Ищу экраны и окна…").into_any_element(),
             Some(sources) => {
@@ -663,7 +662,7 @@ impl AppView {
                     .iter()
                     .enumerate()
                     .map(|(i, source)| {
-                        let target = source.target.clone();
+                        let chosen = source.clone();
                         div()
                             .id(("source", i))
                             .px_3()
@@ -674,7 +673,7 @@ impl AppView {
                             .truncate()
                             .child(source.title.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_share(target.clone());
+                                this.start_share(chosen.clone());
                                 cx.notify();
                             }))
                     })

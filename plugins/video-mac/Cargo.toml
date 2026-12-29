@@ -1,13 +1,13 @@
 [package]
-name = "sleep-plugin-screencapturekit"
+name = "sleep-plugin-video-mac"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
-name = "ScreenCaptureKit"
-about = "Захват экрана на macOS"
+name = "Экран на Mac"
+about = "Показывает экран и смотрит чужой на видеоядре Mac, без копирования кадров"
 platforms = ["macos"]
 
 [lib]
@@ -23,4 +23,10 @@ objc2-core-media.workspace = true
 objc2-core-video.workspace = true
 objc2-foundation.workspace = true
 objc2-screen-capture-kit.workspace = true
+objc2-video-toolbox.workspace = true
 sleep-plugin.workspace = true
+
+# The tests go through the client's side of the interface.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+openh264.workspace = true
+sleep-media-video.workspace = true

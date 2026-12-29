@@ -40,4 +40,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# The examples encode test pictures.
+openh264.workspace = true
 opus.workspace = true
+
+[lints.cargo]
+# Wrong about openh264, which the examples use.
+unused_dependencies = "allow"

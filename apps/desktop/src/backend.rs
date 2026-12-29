@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{Extension, Track};
 use sleep_media_core::{PeerEvent, local_ip_towards};
-use sleep_media_video::capture::{Source, Target};
-use sleep_media_video::{Codec, View};
+use sleep_media_video::{Picture, Shown, Source, Viewer};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -25,7 +25,7 @@ use url::Url;
 use crate::files;
 use crate::plugins::{self, Marker};
 use crate::settings::{self, Settings};
-use crate::voice::{Screen, Voice};
+use crate::voice::Voice;
 
 pub struct Credentials {
     pub server: String,
@@ -66,9 +66,9 @@ pub enum Command {
     },
     ListSources,
     ListDevices,
-    Share(Option<Target>),
-    /// With a view for the codec to draw in, if the window can show one.
-    Watch(Option<(UserId, Option<Arc<View>>)>),
+    Share(Option<Source>),
+    /// The viewer is part of the window, if that can show it.
+    Watch(Option<(UserId, Viewer)>),
     Configure(Settings),
     ListFiles(&'static Extension),
     AddFiles(&'static Extension, Vec<PathBuf>),
@@ -116,10 +116,21 @@ pub enum Update {
     Notice(String),
 }
 
+/// The newest picture of a viewer that does not draw by itself. The UI takes it;
+/// older ones are dropped.
+#[derive(Clone, Default)]
+pub struct Screen(Arc<Mutex<Option<Picture>>>);
+
+impl Screen {
+    pub fn take(&self) -> Option<Picture> {
+        self.0.lock().take()
+    }
+}
+
 #[derive(Clone)]
 pub struct Backend {
     commands: UnboundedSender<Command>,
-    pub screen: Screen,
+    updates: UnboundedSender<Update>,
 }
 
 impl Backend {
@@ -127,16 +138,31 @@ impl Backend {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (commands, inbox) = unbounded_channel();
         let (updates, update_rx) = unbounded_channel();
-        let screen = Screen::default();
-        let shared = screen.clone();
+        let shared = updates.clone();
         std::thread::Builder::new().name("backend".into()).spawn(move || {
-            runtime.block_on(Actor::new(settings, updates, shared).run(inbox));
+            runtime.block_on(Actor::new(settings, shared).run(inbox));
         })?;
-        Ok((Self { commands, screen }, update_rx))
+        Ok((Self { commands, updates }, update_rx))
     }
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Passes on what a viewer of this user's screen reports. Pictures are left in
+    /// `screen`.
+    pub fn on_shown(&self, user: UserId, screen: Screen) -> impl FnMut(Shown) + Send + 'static {
+        let updates = self.updates.clone();
+        move |shown| {
+            let update = match shown {
+                // Notify only when the UI has taken the previous picture.
+                Shown::Picture(picture) => screen.0.lock().replace(picture).is_none().then_some(Update::Picture),
+                Shown::Drawn { width, height } => Some(Update::Drawn(user, (width, height))),
+            };
+            if let Some(update) = update {
+                let _ = updates.send(update);
+            }
+        }
     }
 }
 
@@ -273,11 +299,10 @@ struct Actor {
     /// When the media connection came up; `None` until then.
     connected: Option<Instant>,
     rejoin_pause: Duration,
-    screen: Screen,
 }
 
 impl Actor {
-    fn new(settings: Settings, updates: UnboundedSender<Update>, screen: Screen) -> Self {
+    fn new(settings: Settings, updates: UnboundedSender<Update>) -> Self {
         let (internal, inbox) = unbounded_channel();
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
         Self {
@@ -294,7 +319,6 @@ impl Actor {
             generation: 0,
             connected: None,
             rejoin_pause: Duration::ZERO,
-            screen,
         }
     }
 
@@ -415,7 +439,7 @@ impl Actor {
                 let (updates, plugins) = (self.updates.clone(), self.settings.plugins.clone());
                 // Slow on macOS, and may show the permission prompt.
                 tokio::task::spawn_blocking(move || {
-                    let _ = updates.send(match sleep_media_video::capture::sources(&plugins) {
+                    let _ = updates.send(match sleep_media_video::sources(&plugins) {
                         Ok(list) => Update::Sources(list),
                         Err(e) => Update::Notice(format!("Нет доступа к захвату экрана: {e}")),
                     });
@@ -428,18 +452,16 @@ impl Actor {
                     let _ = updates.send(Update::Devices { inputs, outputs });
                 });
             }
-            Command::Share(target) => self.share(target.as_ref()),
-            Command::Watch(screen) => {
-                self.watch(screen);
-            }
+            Command::Share(source) => self.share(source.as_ref()),
+            Command::Watch(viewer) => self.watch(viewer),
             Command::Configure(settings) => {
                 self.settings = settings;
                 let forbidden = |p: &str| !self.settings.plugins.iter().any(|allowed| allowed == p);
-                let sharing = self.voice.as_ref().is_some_and(|v| v.share_plugins().into_iter().any(forbidden));
+                let sharing = self.voice.as_ref().and_then(Voice::share_plugin).is_some_and(forbidden);
                 let watching = self.voice.as_ref().and_then(Voice::watch_plugin).is_some_and(forbidden);
                 if watching {
                     self.watch(None);
-                    self.update(Update::WatchEnded("плагин с кодеком выключен".into()));
+                    self.update(Update::WatchEnded("видеоплагин выключен".into()));
                 }
                 if sharing {
                     self.share(None);
@@ -644,15 +666,9 @@ impl Actor {
         let internal = self.internal.clone();
         Marker::Running.set(&plugins::in_use(&self.settings, &[]));
         let started = server.and_then(|server| {
-            Voice::start(
-                server,
-                channel,
-                self.audio_settings(),
-                self.screen.clone(),
-                self.updates.clone(),
-                me,
-                move |event| drop(internal.send(Internal::Peer { generation, event })),
-            )
+            Voice::start(server, channel, self.audio_settings(), self.updates.clone(), me, move |event| {
+                drop(internal.send(Internal::Peer { generation, event }))
+            })
         });
         match started {
             Ok((voice, offer)) => {
@@ -752,7 +768,7 @@ impl Actor {
     /// Notes which plugins the voice session uses now.
     fn mark_plugins(&self) {
         if let Some(v) = &self.voice {
-            let video: Vec<_> = v.share_plugins().into_iter().chain(v.watch_plugin()).collect();
+            let video: Vec<_> = v.share_plugin().into_iter().chain(v.watch_plugin()).collect();
             Marker::Running.set(&plugins::in_use(&self.settings, &video));
         }
     }
@@ -767,20 +783,15 @@ impl Actor {
         }
     }
 
-    fn watch(&mut self, screen: Option<(UserId, Option<Arc<View>>)>) {
+    fn watch(&mut self, viewer: Option<(UserId, Viewer)>) {
         let Some(voice) = &mut self.voice else { return };
-        let mut watched = screen.as_ref().map(|(user, _)| *user);
-        if let Some((user, view)) = screen {
-            let codec = Codec::for_decoding(&self.settings.plugins);
-            let result = codec.context("нет плагина, который декодирует видео").and_then(|codec| {
-                let video: Vec<_> = voice.share_plugins().into_iter().chain([codec.plugin()]).collect();
-                Marker::Running.set(&plugins::in_use(&self.settings, &video));
-                voice.watch(user, codec, view)
-            });
-            if let Err(e) = result {
-                voice.stop_watching();
-                watched = None;
-                self.update(Update::WatchEnded(format!("{e:#}")));
+        let mut watched = None;
+        if let Some((user, viewer)) = viewer {
+            let video: Vec<_> = voice.share_plugin().into_iter().chain([viewer.plugin()]).collect();
+            Marker::Running.set(&plugins::in_use(&self.settings, &video));
+            match voice.watch(user, viewer) {
+                Ok(()) => watched = Some(user),
+                Err(e) => self.update(Update::WatchEnded(format!("{e:#}"))),
             }
         } else {
             voice.stop_watching();
@@ -789,20 +800,15 @@ impl Actor {
         self.to_server(ClientCommand::VoiceWatch { user_id: watched });
     }
 
-    fn share(&mut self, target: Option<&Target>) {
+    fn share(&mut self, source: Option<&Source>) {
         let Some(voice) = &mut self.voice else { return };
-        let codec = Codec::for_encoding(&self.settings.plugins);
-        let result = match (target, codec) {
-            (Some(t), Some(codec)) => {
-                let video: Vec<_> = [t.plugin(), codec.plugin()].into_iter().chain(voice.watch_plugin()).collect();
-                Marker::Running.set(&plugins::in_use(&self.settings, &video));
-                voice.share(t, codec, self.settings.stream_quality.limits(), self.settings.stream_fps)
-            }
-            (Some(_), None) => Err(anyhow!("нет плагина, который кодирует видео")),
-            (None, _) => {
-                voice.stop_share();
-                Ok(())
-            }
+        let result = if let Some(source) = source {
+            let video: Vec<_> = [source.plugin()].into_iter().chain(voice.watch_plugin()).collect();
+            Marker::Running.set(&plugins::in_use(&self.settings, &video));
+            voice.share(source, self.settings.stream_quality.limits(), self.settings.stream_fps)
+        } else {
+            voice.stop_share();
+            Ok(())
         };
         let sharing = voice.sharing();
         self.mark_plugins();

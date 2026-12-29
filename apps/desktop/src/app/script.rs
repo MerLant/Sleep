@@ -45,8 +45,8 @@ impl AppView {
             ("unwatch", _) => self.stop_watching(cx),
             ("picker", _) => self.toggle_share(),
             ("share", _) => {
-                if let Some(target) = self.sources.as_ref().and_then(|s| s.first()).map(|s| s.target.clone()) {
-                    self.start_share(target);
+                if let Some(source) = self.sources.as_ref().and_then(|s| s.first()).cloned() {
+                    self.start_share(source);
                 }
             }
             ("settings", _) => self.open_settings(),

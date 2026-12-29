@@ -4,17 +4,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
-use crate::codec::{self, RawCodec};
 use crate::host::{PLUGIN_FILE, check_version};
 use crate::raw;
-use crate::screen::{self, RawScreen};
+use crate::video::{self, RawVideo};
 
 /// The interfaces a library has, one or several.
 #[derive(Clone, Copy, Default)]
 pub struct Exports {
     pub nodes: Option<&'static raw::Library>,
-    pub screen: Option<&'static RawScreen>,
-    pub codec: Option<&'static RawCodec>,
+    pub video: Option<&'static RawVideo>,
 }
 
 /// A plugin that is loaded, and stays so until the client exits.
@@ -88,59 +86,50 @@ unsafe fn exports(library: &'static libloading::Library) -> Result<Exports, Stri
         }
     }
     // SAFETY: guaranteed by the caller.
-    unsafe {
-        Ok(Exports {
-            nodes: get(library, raw::ENTRY)?,
-            screen: get(library, screen::ENTRY)?,
-            codec: get(library, codec::ENTRY)?,
-        })
-    }
+    unsafe { Ok(Exports { nodes: get(library, raw::ENTRY)?, video: get(library, video::ENTRY)? }) }
 }
 
 impl Plugin {
     /// Checks what can be checked without calling the plugin. Leaks, as plugins
     /// are never unloaded.
     pub fn new(directory: &Path, exports: Exports) -> Result<&'static Self, String> {
-        let Exports { nodes, screen, codec } = exports;
-        let versions = [nodes.map(|e| e.abi_version), screen.map(|e| e.abi_version), codec.map(|e| e.abi_version)];
+        let Exports { nodes, video } = exports;
+        let versions = [nodes.map(|e| e.abi_version), video.map(|e| e.abi_version)];
         if versions.iter().all(Option::is_none) {
             return Err("это не плагин Sleep".into());
         }
         versions.into_iter().flatten().try_for_each(check_version)?;
-        let complete = screen.is_none_or(|s| s.list.is_some() && s.start.is_some() && s.stop.is_some())
-            && codec.is_none_or(is_complete);
-        if !complete {
+        if !video.is_none_or(RawVideo::is_complete) {
             return Err("в плагине нет обязательных функций".into());
         }
         Ok(Box::leak(Box::new(Self { folder: folder_of(directory)?, directory: directory.to_owned(), exports })))
     }
 }
 
-fn is_complete(raw: &RawCodec) -> bool {
-    let encodes = raw.open_encoder.is_some();
-    let encoder = raw.encode.is_some() && raw.set_bitrate.is_some() && raw.close_encoder.is_some();
-    let formats = !raw.formats.is_null() && raw.format_count > 0;
-    let decodes = raw.open_decoder.is_some();
-    let decoder = raw.decode.is_some() && raw.close_decoder.is_some();
-    let view = raw.open_view.is_none() || raw.close_view.is_some();
-    (encodes || decodes) && (!encodes || encoder && formats) && (!decodes || decoder) && view
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::{Describe, Video, export};
+
+    struct Watcher;
+    impl Describe for Watcher {
+        const VIDEO: Video = Video { sharing: None, watch: Some(|_, _| Err("не сейчас".into())) };
+    }
 
     #[test]
     fn useless_libraries_are_refused() {
         let new = |exports| Plugin::new(Path::new("/plugins/one"), exports).map(|p| p.folder.as_str());
-        let screen = |abi_version| -> &'static RawScreen {
-            Box::leak(Box::new(RawScreen { abi_version, list: None, start: None, stop: None }))
-        };
         assert!(new(Exports::default()).unwrap_err().contains("не плагин"));
-        let old = Exports { screen: Some(screen(raw::ABI_VERSION + 1)), ..Exports::default() };
-        assert!(new(old).unwrap_err().contains("версии"));
-        let empty = Exports { screen: Some(screen(raw::ABI_VERSION)), ..Exports::default() };
-        assert!(new(empty).unwrap_err().contains("обязательных"));
+        let video = |raw: RawVideo| new(Exports { video: Some(Box::leak(Box::new(raw))), ..Exports::default() });
+        let old = RawVideo { abi_version: raw::ABI_VERSION + 1, ..export::<Watcher>() };
+        assert!(video(old).unwrap_err().contains("версии"));
+        assert_eq!(video(export::<Watcher>()), Ok("one"));
+        for useless in [
+            RawVideo { watch: None, decode: None, close: None, ..export::<Watcher>() },
+            RawVideo { decode: None, ..export::<Watcher>() },
+        ] {
+            assert!(video(useless).unwrap_err().contains("обязательных"));
+        }
         let nodes = Box::leak(Box::new(raw::Library {
             abi_version: raw::ABI_VERSION,
             plugin_count: 0,

@@ -1,7 +1,6 @@
 //! Shows decoded pictures: an `NSView` with an `AVSampleBufferDisplayLayer`,
 //! which takes them from GPU memory, scales them and converts the colours.
 
-use std::any::Any;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
@@ -17,7 +16,6 @@ use objc2_core_media::{
 };
 use objc2_core_video::CVPixelBuffer;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use sleep_plugin::codec;
 
 const SECOND: i64 = 1_000_000_000;
 
@@ -34,8 +32,8 @@ struct Objects {
 // SAFETY: the view is only touched on the main thread: created there, and
 // released there by `Drop for View`. The layer takes pictures from any thread.
 unsafe impl Send for Objects {}
-unsafe impl Sync for Objects {}
 
+/// `None` only while it is dropped.
 pub struct View(Option<Objects>);
 
 impl View {
@@ -56,15 +54,13 @@ impl View {
         }
     }
 
-    /// For a decoder. The view has to stay open for longer than it is used.
-    pub fn of(view: &dyn codec::View) -> Result<Layer, String> {
-        let view = (view as &dyn Any).downcast_ref::<Self>().and_then(|v| v.0.as_ref());
-        Ok(Layer { layer: view.ok_or("чужое представление")?.layer.clone(), clock: Clock::default() })
+    /// For a decoder, which the view has to outlive.
+    pub fn layer(&self) -> Layer {
+        let objects = self.0.as_ref().expect("not dropped yet");
+        Layer { layer: objects.layer.clone(), clock: Clock::default() }
     }
-}
 
-impl codec::View for View {
-    fn platform_view(&self) -> *mut c_void {
+    pub fn platform_view(&self) -> *mut c_void {
         self.0.as_ref().map_or(ptr::null_mut(), |o| Retained::as_ptr(&o.view).cast_mut().cast())
     }
 }

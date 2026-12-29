@@ -1,7 +1,7 @@
 //! A test participant: joins the first voice channel, hums, and shares a
 //! moving test picture. Lets one person try voice and screen sharing.
 //!
-//! `cargo run -p sleep-desktop --example bot -- <host:port> <token> <codec plugin folder> [seconds]`
+//! `cargo run -p sleep-desktop --example bot -- <host:port> <token> <video plugin folder> [seconds]`
 
 use std::path::Path;
 use std::sync::Arc;
@@ -10,22 +10,27 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
+use openh264_plugin::{Encoder, Frame};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_media_video::{Codec, Decoder, Encoder, EncoderConfig, Frame, Output};
+use sleep_media_video::{Shown, Watcher};
+use sleep_plugin::sharing::{Encoder as _, EncoderConfig};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+/// The examples have to encode pictures of their own, not a screen.
+#[path = "../../../plugins/video-portable/src/codec.rs"]
+#[allow(dead_code)]
+mod openh264_plugin;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let [_, server, token, plugin, rest @ ..] = args.as_slice() else {
-        bail!("usage: bot <host:port> <token> <codec plugin folder> [seconds]")
+        bail!("usage: bot <host:port> <token> <video plugin folder> [seconds]")
     };
     let plugin = sleep_plugin::loader::load(Path::new(plugin)).map_err(|e| anyhow!(e))?;
-    let folders = [plugin.folder.clone()];
-    let encoding = Codec::for_encoding(&folders).context("the plugin does not encode video")?;
-    let decoding = Codec::for_decoding(&folders).context("the plugin does not decode video")?;
+    let watcher = Watcher::of(plugin).context("the plugin cannot show what others share")?;
     let seconds = rest.first().map_or(Ok(3600), |s| s.parse())?;
 
     let mut request = format!("ws://{server}/api/v1/ws").into_client_request()?;
@@ -46,19 +51,20 @@ async fn main() -> Result<()> {
     // Picture and hum run on their own threads: drawing must not delay voice.
     let keyframe = Arc::new(AtomicBool::new(true));
     let (video, wanted) = (tx.clone(), keyframe.clone());
-    std::thread::spawn(move || share(&video, encoding, &wanted).inspect_err(|e| println!("video: {e}")));
+    std::thread::spawn(move || share(&video, &wanted).inspect_err(|e| println!("video: {e}")));
     let voice = tx.clone();
     std::thread::spawn(move || hum(&voice).inspect_err(|e| println!("voice: {e}")));
 
     // Watches whoever shares and reports what arrives.
     let mut pictures = 0u64;
-    let mut decoder = Decoder::new(decoding, None, move |output| {
-        let Output::Picture(p) = output else { return };
+    let on_shown = move |shown| {
+        let Shown::Picture(p) = shown else { return };
         pictures += 1;
         if pictures % 60 == 1 {
-            println!("screen: picture {pictures}, {}x{}", p.width(), p.height());
+            println!("screen: picture {pictures}, {}x{}", p.width, p.height);
         }
-    })?;
+    };
+    let mut viewer = watcher.open(false, on_shown).map_err(|e| anyhow!(e))?;
 
     let (mut me, mut session) = (UserId(0), 0);
     let mut heard = 0u64;
@@ -98,7 +104,7 @@ async fn main() -> Result<()> {
                     if heard % 50 == 1 { println!("voice packets received: {heard}"); }
                 }
                 PeerEvent::Media { video: true, frame, .. } => {
-                    if let Err(e) = decoder.decode(&frame.data, frame.time) { println!("decode: {e}"); }
+                    if let Err(e) = viewer.decode(&frame.data, frame.time) { println!("decode: {e}"); }
                 }
                 PeerEvent::Closed(reason) => bail!("media closed: {reason}"),
                 _ => {}
@@ -109,17 +115,19 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn share(peer: &UnboundedSender<PeerCommand>, codec: Codec, keyframe: &AtomicBool) -> Result<()> {
+fn share(peer: &UnboundedSender<PeerCommand>, keyframe: &AtomicBool) -> Result<()> {
     let (width, height, fps) = (1280u32, 720u32, 30u32);
     let config = EncoderConfig { width, height, fps, bitrate: 3_000_000 };
     let to_peer = peer.clone();
-    let mut encoder = Encoder::new(codec, config, move |p| {
-        let _ = to_peer.send(PeerCommand::Video(EncodedFrame { time: p.time, data: p.data }));
-    })?;
+    let on_packet = move |time, _, data: &[u8]| {
+        let _ = to_peer.send(PeerCommand::Video(EncodedFrame { time, data: data.into() }));
+    };
+    let mut encoder = Encoder::new(config, Box::new(on_packet)).map_err(|e| anyhow!(e))?;
     let start = Instant::now();
     for n in 0.. {
         let time = n * u64::from(90_000 / fps);
-        encoder.encode(&test_picture(width, height, n)?, time, keyframe.swap(false, Ordering::Relaxed))?;
+        let picture = test_picture(width, height, n);
+        encoder.encode(&picture, time, keyframe.swap(false, Ordering::Relaxed)).map_err(|e| anyhow!(e))?;
         sleep_until(start + Duration::from_secs(n + 1) / fps);
     }
     Ok(())
@@ -148,7 +156,7 @@ fn sleep_until(at: Instant) {
 }
 
 /// Red, green, blue and grey bars with a white block moving across.
-fn test_picture(width: u32, height: u32, n: u64) -> Result<Frame> {
+fn test_picture(width: u32, height: u32, n: u64) -> Frame {
     const BARS: [[u8; 4]; 4] = [[40, 40, 210, 255], [60, 180, 60, 255], [210, 80, 50, 255], [90, 90, 90, 255]];
     let block = (n as u32 * 8) % width;
     let mut data = Vec::with_capacity((width * height * 4) as usize);
@@ -158,5 +166,5 @@ fn test_picture(width: u32, height: u32, n: u64) -> Result<Frame> {
             data.extend(if white { [255; 4] } else { BARS[(x * 4 / width) as usize] });
         }
     }
-    Ok(Frame::bgra(width, height, width * 4, data)?)
+    Frame { width, height, stride: width * 4, data: Arc::new(data) }
 }

@@ -1,8 +1,7 @@
 //! The C interface of audio plugins, and the adapter from [`Plugin`] to it.
 //!
-//! `include/sleep_plugin.h` is generated from the types and comments here, in
-//! [`codec`](crate::codec) and in [`screen`](crate::screen): see
-//! `tests/header.rs`.
+//! `include/sleep_plugin.h` is generated from the types and comments here
+//! and in [`video`](crate::video): see `tests/header.rs`.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;

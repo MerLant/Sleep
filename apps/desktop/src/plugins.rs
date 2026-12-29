@@ -59,18 +59,9 @@ fn read(path: &Path) -> Vec<String> {
     fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
 }
 
-/// What plugins can be needed for. Which ones do it on this system is not for
-/// the client to know.
-pub const CAPTURE: &str = "захват экрана";
-pub const CODEC: &str = "видеокодек";
-
-/// Tells what to do when no plugin does these things.
-pub fn install_hint(needs: &[&str]) -> String {
-    format!(
-        "Нужен плагин: {}. Перетащите его файл в это окно. Какой подходит вашей системе, написано в README",
-        needs.join(", ")
-    )
-}
+/// What to do without a video plugin. Which one works on this system is not for the
+/// client to know.
+pub const INSTALL_VIDEO: &str = "Перетащите файл плагина в это окно. Какой подходит вашей системе, написано в README";
 
 pub fn directory() -> Result<PathBuf> {
     Ok(dirs::config_dir().context("no config directory")?.join("sleep").join("plugins"))

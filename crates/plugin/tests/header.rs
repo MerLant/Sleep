@@ -13,8 +13,8 @@ const ABOUT: &str = "\
  *
  * A plugin is a folder with a library named plugin.dylib, plugin.so or
  * plugin.dll in it, next to whatever files it needs. The library exports one or
- * several of the functions at the end of this file: for sound, for capturing the
- * screen, and for encoding and decoding video. It is loaded into the client's
+ * several of the functions at the end of this file: for sound, and for showing
+ * the user's screen and watching those of others. It is loaded into the client's
  * process, with all of the client's rights, and never unloaded. What these
  * functions return must stay valid forever. Text is UTF-8.
  *
@@ -36,8 +36,7 @@ extern \"C\" {
 #endif
 
 SLEEP_EXPORT const sleep_library *sleep_plugin_library(void);
-SLEEP_EXPORT const sleep_screen *sleep_plugin_screen(void);
-SLEEP_EXPORT const sleep_codec *sleep_plugin_codec(void);
+SLEEP_EXPORT const sleep_video *sleep_plugin_video(void);
 
 #ifdef __cplusplus
 }
@@ -59,23 +58,18 @@ const NAMES: &[(&str, &str)] = &[
     ("VOICES", "SLEEP_VOICES"),
     ("FILE", "SLEEP_EVENT_FILE"),
     ("STOP", "SLEEP_EVENT_STOP"),
-    ("BGRA", "SLEEP_FRAME_BGRA"),
-    ("PIXEL_BUFFER", "SLEEP_FRAME_PIXEL_BUFFER"),
     ("Block", "sleep_block"),
     ("RawParam", "sleep_param"),
     ("RawEvent", "sleep_event"),
     ("RawPlugin", "sleep_plugin"),
     ("Library", "sleep_library"),
-    ("Frame", "sleep_frame"),
-    ("RawRequest", "sleep_screen_request"),
-    ("RawEvents", "sleep_screen_events"),
-    ("Add", "sleep_screen_add"),
-    ("RawScreen", "sleep_screen"),
-    ("EncoderConfig", "sleep_encoder_config"),
+    ("RawShareRequest", "sleep_share_request"),
     ("RawPacket", "sleep_packet"),
-    ("OnPacket", "sleep_on_packet"),
-    ("RawDecoderEvents", "sleep_decoder_events"),
-    ("RawCodec", "sleep_codec"),
+    ("RawShareEvents", "sleep_share_events"),
+    ("RawPicture", "sleep_picture"),
+    ("RawWatchEvents", "sleep_watch_events"),
+    ("Add", "sleep_add_source"),
+    ("RawVideo", "sleep_video"),
 ];
 
 fn header() -> String {
@@ -96,7 +90,7 @@ fn header() -> String {
     config.export.exclude = vec!["ENTRY".into(), "Entry".into()];
     config.export.rename = NAMES.iter().map(|(rust, c)| ((*rust).to_owned(), (*c).to_owned())).collect();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let files = ["lib.rs", "raw.rs", "screen.rs", "codec.rs"];
+    let files = ["lib.rs", "raw.rs", "video.rs"];
     let builder = files.iter().fold(Builder::new().with_config(config), |b, file| b.with_src(src.join(file)));
     let mut text = vec![];
     builder.generate().unwrap().write(&mut text);

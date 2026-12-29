@@ -134,16 +134,6 @@ impl<T: ?Sized, E> Running<T, E> {
     }
 
     /// # Safety
-    /// `this` must be null, or come from `open` and stay open for `'a`.
-    pub unsafe fn get<'a>(this: *mut c_void) -> Option<&'a T>
-    where
-        E: 'a,
-    {
-        // SAFETY: guaranteed by the caller.
-        unsafe { this.cast::<Self>().as_ref() }?.inner.as_deref()
-    }
-
-    /// # Safety
     /// `this` must come from `open`, and not be used again.
     pub unsafe fn close(this: *mut c_void) {
         // SAFETY: guaranteed by the caller.

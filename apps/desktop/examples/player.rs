@@ -1,8 +1,8 @@
-//! Plays a test video with a codec plugin, the way the client shows a screen:
+//! Plays a test video with a video plugin, the way the client shows a screen:
 //! in the plugin's view, or as pictures from memory. For trying out a plugin,
 //! and for measuring how smooth it is; the button switches between the two.
 //!
-//! `cargo run --release -p sleep-desktop --example player -- <codec plugin folder> [option]...`
+//! `cargo run --release -p sleep-desktop --example player -- <video plugin folder> [option]...`
 //!
 //! * `memory`: start with pictures from memory
 //! * `window` or `slot`: keep changing the size of the window, or of the video in it
@@ -25,8 +25,15 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Window, WindowBounds, WindowOptions, div, prelude::FluentBuilder,
     px, rgb, rgba, size,
 };
-use sleep_media_video::{Codec, Decoder, Encoder, EncoderConfig, Frame, Output, View, suggested_bitrate};
+use openh264_plugin::{Encoder, Frame};
+use sleep_media_video::{Picture, Shown, Viewer, Watcher};
+use sleep_plugin::sharing::{Encoder as _, EncoderConfig, suggested_bitrate};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+/// The examples have to encode pictures of their own, not a screen.
+#[path = "../../../plugins/video-portable/src/codec.rs"]
+#[allow(dead_code)]
+mod openh264_plugin;
 
 const FPS: u32 = 60;
 /// Encoded in advance and repeated, so that only decoding is measured.
@@ -54,19 +61,19 @@ fn picture(width: u32, height: u32, n: u32) -> Frame {
         let v = if n >> bit & 1 == 1 { 255 } else { 0 };
         fill((36 + 6 * bit) * unit, 50 * unit, 6 * unit, 6 * unit, [v; 3]);
     }
-    Frame::bgra(width, height, width * 4, data).expect("a whole picture")
+    Frame { width, height, stride: width * 4, data: Arc::new(data) }
 }
 
-fn record(codec: Codec, width: u32, height: u32) -> Vec<Arc<[u8]>> {
+fn record(width: u32, height: u32) -> Vec<Vec<u8>> {
     let config = EncoderConfig { width, height, fps: FPS, bitrate: suggested_bitrate(width, height, FPS) };
     let (tx, packets) = mpsc::channel();
-    let mut encoder = Encoder::new(codec, config, move |p| drop(tx.send(p.data))).expect("an encoder");
-    (0..LOOP)
-        .map(|n| {
-            encoder.encode(&picture(width, height, n), u64::from(n) * 1500, n == 0).expect("an encoded picture");
-            packets.recv_timeout(Duration::from_secs(5)).expect("a packet")
-        })
-        .collect()
+    let on_packet = move |_, _, data: &[u8]| drop(tx.send(data.to_vec()));
+    let mut encoder = Encoder::new(config, Box::new(on_packet)).expect("an encoder");
+    for n in 0..LOOP {
+        encoder.encode(&picture(width, height, n), u64::from(n) * 1500, n == 0).expect("an encoded picture");
+    }
+    // Fewer than pictures if the encoder has skipped some.
+    packets.try_iter().collect()
 }
 
 #[derive(Default)]
@@ -76,7 +83,7 @@ struct Counters {
 }
 
 /// Plays until `stop` is set.
-fn play(packets: &[Arc<[u8]>], interval: Duration, mut decoder: Decoder, counters: &Counters, stop: &AtomicBool) {
+fn play(packets: &[Vec<u8>], interval: Duration, mut viewer: Viewer, counters: &Counters, stop: &AtomicBool) {
     let start = Instant::now();
     for (n, packet) in packets.iter().cycle().enumerate() {
         let due = start + interval * n as u32;
@@ -84,7 +91,7 @@ fn play(packets: &[Arc<[u8]>], interval: Duration, mut decoder: Decoder, counter
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        match decoder.decode(packet, (interval * n as u32).as_micros() as u64 * 9 / 100) {
+        match viewer.decode(packet, (interval * n as u32).as_micros() as u64 * 9 / 100) {
             Ok(()) => drop(counters.decoded.fetch_add(1, Ordering::Relaxed)),
             Err(e) => eprintln!("cannot decode: {e}"),
         }
@@ -99,12 +106,12 @@ enum Resize {
 }
 
 struct Player {
-    codec: Codec,
-    packets: Arc<Vec<Arc<[u8]>>>,
+    watcher: Watcher,
+    packets: Arc<Vec<Vec<u8>>>,
     interval: Duration,
     stop: Arc<AtomicBool>,
     /// The newest picture from memory; the UI is woken when there is one.
-    waiting: Arc<Mutex<Option<Frame>>>,
+    waiting: Arc<Mutex<Option<Picture>>>,
     wake: UnboundedSender<()>,
     native: Option<NativeView>,
     image: Option<Arc<RenderImage>>,
@@ -117,47 +124,53 @@ struct Player {
 }
 
 impl Player {
-    fn open_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<Arc<View>> {
-        let view = self.codec.open_view()?.context("the plugin has no view")?;
-        let platform = view.platform_view().context("an empty view")?;
+    fn open(&self, native: bool) -> Result<Viewer> {
+        let (waiting, wake) = (self.waiting.clone(), self.wake.clone());
+        let viewer = self.watcher.open(native, move |shown| match shown {
+            Shown::Picture(picture) => {
+                if waiting.lock().unwrap().replace(picture).is_none() {
+                    let _ = wake.send(());
+                }
+            }
+            Shown::Drawn { width, height } => println!("the plugin draws {width}x{height}"),
+        });
+        viewer.map_err(|e| anyhow!(e))
+    }
+
+    fn open_native(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<Viewer> {
+        let viewer = self.open(true)?;
+        let view = viewer.view().context("the plugin has no view")?;
         // SAFETY: on the main thread, and the plugin promises a new view of the
         // system's kind.
-        let native = unsafe { NativeView::new(platform, window, cx) }?;
+        let native = unsafe { NativeView::new(view, window, cx) }?;
         native.set_background(if self.show_lag { rgb(0xff00ff) } else { rgb(0x000000) }, cx);
         self.native = Some(native);
-        Ok(Arc::new(view))
+        Ok(viewer)
     }
 
     fn start(&mut self, native: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.stop.store(true, Ordering::Relaxed);
         self.stop = Arc::default();
         self.native = None;
-        let view = if native { self.open_view(window, cx) } else { Err(anyhow!("asked not to")) };
-        let view = view.inspect_err(|e| println!("pictures from memory: {e:#}")).ok();
-
-        let (waiting, wake) = (self.waiting.clone(), self.wake.clone());
-        let decoder = Decoder::new(self.codec, view, move |output| match output {
-            Output::Picture(picture) => {
-                if waiting.lock().unwrap().replace(picture).is_none() {
-                    let _ = wake.send(());
-                }
-            }
-            Output::Drawn { width, height } => println!("the plugin draws {width}x{height}"),
+        let viewer = if native { self.open_native(window, cx) } else { Err(anyhow!("asked not to")) };
+        let viewer = viewer.or_else(|e| {
+            println!("pictures from memory: {e:#}");
+            self.open(false)
         });
-        match decoder {
-            Ok(decoder) => {
+        match viewer {
+            Ok(viewer) => {
                 let (packets, interval) = (self.packets.clone(), self.interval);
                 let (counters, stop) = (self.counters.clone(), self.stop.clone());
-                std::thread::spawn(move || play(&packets, interval, decoder, &counters, &stop));
+                std::thread::spawn(move || play(&packets, interval, viewer, &counters, &stop));
             }
-            Err(e) => eprintln!("no decoder: {e}"),
+            Err(e) => eprintln!("no viewer: {e}"),
         }
         cx.notify();
     }
 
     fn show(&mut self, cx: &mut Context<Self>) {
         let Some(picture) = self.waiting.lock().unwrap().take() else { return };
-        let pixels = picture.packed().and_then(|p| image::RgbaImage::from_raw(picture.width(), picture.height(), p));
+        let pixels = image::RgbaImage::from_raw(picture.width, picture.height, picture.data);
         let image = pixels.map(|p| Arc::new(RenderImage::new(vec![image::Frame::new(p)])));
         if let Some(old) = std::mem::replace(&mut self.image, image) {
             cx.drop_image(old, None);
@@ -257,10 +270,9 @@ impl Render for Player {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let folder = Path::new(args.first().context("usage: player <codec plugin folder> [option]...")?);
-    let folders = [sleep_plugin::loader::load(folder).map_err(|e| anyhow!(e))?.folder.clone()];
-    let codec = Codec::for_decoding(&folders).context("the plugin does not decode video")?;
-    let encoding = Codec::for_encoding(&folders).context("the plugin does not encode video")?;
+    let folder = Path::new(args.first().context("usage: player <video plugin folder> [option]...")?);
+    let plugin = sleep_plugin::loader::load(folder).map_err(|e| anyhow!(e))?;
+    let watcher = Watcher::of(plugin).context("the plugin cannot show what others share")?;
     let has = |name: &str| args.iter().any(|a| a == name);
     let seconds: Option<u64> = args.iter().skip(1).find_map(|a| a.parse().ok());
     let resize = match () {
@@ -272,7 +284,7 @@ fn main() -> Result<()> {
     let interval = Duration::from_secs_f64(1.0 / if has("drift") { 60.2 } else { f64::from(FPS) });
     let (width, height) = if has("4k") { (3840, 2160) } else { (1920, 1080) };
     println!("encoding {LOOP} pictures of {width}x{height}");
-    let packets = Arc::new(record(encoding, width, height));
+    let packets = Arc::new(record(width, height));
 
     gpui_platform::application().run(move |cx| {
         let options = WindowOptions {
@@ -286,7 +298,7 @@ fn main() -> Result<()> {
                 let (wake, mut woken) = unbounded_channel();
                 let counters = Arc::new(Counters::default());
                 let mut this = Player {
-                    codec,
+                    watcher,
                     packets,
                     interval,
                     stop: Arc::default(),

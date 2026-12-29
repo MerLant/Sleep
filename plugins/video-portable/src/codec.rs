@@ -1,31 +1,39 @@
+//! OpenH264, on the CPU.
+
+use std::sync::Arc;
+
 use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Encoder as H264Encoder, EncoderConfig as H264Config, FrameRate, FrameType, RateControlMode, UsageType,
 };
 use openh264::formats::{YUVBuffer, YUVSource};
 
-use sleep_plugin::codec::{self, Codec, EncoderConfig, Packets, Pictures};
-use sleep_plugin::screen::{BGRA, Frame};
+use sleep_plugin::sharing::{self, EncoderConfig, OnPacket};
+use sleep_plugin::video::{self, Pictures};
 
-pub const CODEC: Codec = Codec {
-    formats: &[BGRA],
-    encoder: Some(|config, packets| Ok(Box::new(Encoder { inner: open(&config)?, config, packets }))),
-    decoder: Some(|_, pictures| {
-        let inner = openh264::decoder::Decoder::new().map_err(text)?;
-        Ok(Box::new(Decoder { inner, pictures }))
-    }),
-    // The client shows the pictures.
-    view: None,
-};
+/// Rows of `stride` bytes, 8-bit BGRA. Clones share them.
+#[derive(Clone)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub data: Arc<Vec<u8>>,
+}
 
 fn text(e: openh264::Error) -> String {
     e.to_string()
 }
 
-struct Encoder {
+pub struct Encoder {
     inner: H264Encoder,
     config: EncoderConfig,
-    packets: Packets,
+    packets: OnPacket,
+}
+
+impl Encoder {
+    pub fn new(config: EncoderConfig, packets: OnPacket) -> Result<Self, String> {
+        Ok(Self { inner: open(&config)?, config, packets })
+    }
 }
 
 fn open(config: &EncoderConfig) -> Result<H264Encoder, String> {
@@ -37,7 +45,9 @@ fn open(config: &EncoderConfig) -> Result<H264Encoder, String> {
     H264Encoder::with_api_config(OpenH264API::from_source(), settings).map_err(text)
 }
 
-impl codec::Encoder for Encoder {
+impl sharing::Encoder for Encoder {
+    type Frame = Frame;
+
     /// Reopens the encoder, so the next frame is a keyframe. Callers should
     /// change the rate in noticeable steps only.
     fn set_bitrate(&mut self, bitrate: u32) {
@@ -48,10 +58,11 @@ impl codec::Encoder for Encoder {
         }
     }
 
-    fn encode(&mut self, frame: Frame, time: u64, keyframe: bool) -> Result<(), String> {
-        // SAFETY: the client hands over frames as the interface requires.
-        let pixels = unsafe { frame.pixels() }.ok_or("not in memory")?;
-        let yuv = to_i420(&frame, pixels, self.config.width as usize, self.config.height as usize);
+    fn encode(&mut self, frame: &Frame, time: u64, keyframe: bool) -> Result<(), String> {
+        if (frame.data.len() as u64) < u64::from(frame.stride) * u64::from(frame.height) {
+            return Err("a frame is cut off".into());
+        }
+        let yuv = to_i420(frame, self.config.width as usize, self.config.height as usize);
         if keyframe {
             self.inner.force_intra_frame();
         }
@@ -60,14 +71,14 @@ impl codec::Encoder for Encoder {
         // Rate control may skip a frame entirely.
         if !data.is_empty() {
             let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
-            self.packets.send(time, keyframe, &data);
+            (self.packets)(time, keyframe, &data);
         }
         Ok(())
     }
 }
 
 /// Bilinear scaling and BT.601 limited-range conversion in one pass.
-fn to_i420(f: &Frame, data: &[u8], width: usize, height: usize) -> YUVBuffer {
+fn to_i420(f: &Frame, width: usize, height: usize) -> YUVBuffer {
     let (sw, sh, stride) = (f.width as usize, f.height as usize, f.stride as usize);
     // 16.16 fixed-point source position of each destination pixel centre.
     let map = |d: usize, dst: usize, src: usize| -> (usize, usize, u32) {
@@ -82,7 +93,7 @@ fn to_i420(f: &Frame, data: &[u8], width: usize, height: usize) -> YUVBuffer {
     let mut row = vec![[0i32; 3]; width];
     for y in 0..height {
         let (y0, y1, fy) = map(y, height, sh);
-        let (r0, r1) = (&data[y0 * stride..], &data[y1 * stride..]);
+        let (r0, r1) = (&f.data[y0 * stride..], &f.data[y1 * stride..]);
         for (px, &(x0, x1, fx)) in row.iter_mut().zip(&columns) {
             for (c, v) in px.iter_mut().enumerate() {
                 let lerp = |r: &[u8]| u32::from(r[x0 * 4 + c]) * (256 - fx) + u32::from(r[x1 * 4 + c]) * fx;
@@ -104,12 +115,19 @@ fn to_i420(f: &Frame, data: &[u8], width: usize, height: usize) -> YUVBuffer {
     YUVBuffer::from_vec(out, width, height)
 }
 
-struct Decoder {
+/// Leaves drawing to the client.
+pub struct Viewer {
     inner: openh264::decoder::Decoder,
     pictures: Pictures,
 }
 
-impl codec::Decoder for Decoder {
+impl Viewer {
+    pub fn new(pictures: Pictures) -> Result<Self, String> {
+        Ok(Self { inner: openh264::decoder::Decoder::new().map_err(text)?, pictures })
+    }
+}
+
+impl video::Viewer for Viewer {
     fn decode(&mut self, data: &[u8], _time: u64) -> Result<(), String> {
         let Some(yuv) = self.inner.decode(data).map_err(text)? else { return Ok(()) };
         let (width, height) = yuv.dimensions();
@@ -118,7 +136,7 @@ impl codec::Decoder for Decoder {
         for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
-        self.pictures.send(Frame::bgra(width as u32, height as u32, width as u32 * 4, pixels));
+        self.pictures.send(width as u32, height as u32, width as u32 * 4, &pixels);
         Ok(())
     }
 }

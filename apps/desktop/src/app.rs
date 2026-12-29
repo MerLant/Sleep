@@ -16,12 +16,11 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use sleep_media_audio::{Extension, Param, Track};
-use sleep_media_video::capture::{Source, Target};
-use sleep_media_video::{Codec, Frame, View};
+use sleep_media_video::{Picture, Source, Viewer, Watcher};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::backend::{Backend, Command, Credentials, Update};
+use crate::backend::{Backend, Command, Credentials, Screen, Update};
 use crate::model::Model;
 use crate::plugins;
 use crate::settings::Settings;
@@ -93,8 +92,10 @@ pub struct AppView {
     watching: Option<UserId>,
     /// Size of the picture that is shown.
     picture: Option<(u32, u32)>,
-    /// Where the codec draws the watched screen, if it does so itself.
+    /// Where the plugin draws the watched screen, if it does so itself.
     native: Option<NativeView>,
+    /// Where it leaves pictures otherwise.
+    screen: Screen,
     /// The texture of the picture, if we draw it.
     image: Option<Arc<gpui::RenderImage>>,
     devices: (Vec<String>, Vec<String>),
@@ -225,6 +226,7 @@ impl AppView {
             watching: None,
             picture: None,
             native: None,
+            screen: Screen::default(),
             image: None,
             devices: (vec![], vec![]),
             files: vec![],
@@ -321,7 +323,7 @@ impl AppView {
             }
             Update::Picture => {
                 if self.watching.is_some()
-                    && let Some(picture) = self.backend.screen.take()
+                    && let Some(picture) = self.screen.take()
                 {
                     self.show(picture, cx);
                 }
@@ -381,14 +383,14 @@ impl AppView {
     }
 
     /// Uploads the picture as a texture, and frees the previous one.
-    fn show(&mut self, picture: Frame, cx: &mut Context<Self>) {
-        let pixels = picture.packed();
-        let buffer = pixels.and_then(|p| image::RgbaImage::from_raw(picture.width(), picture.height(), p));
+    fn show(&mut self, picture: Picture, cx: &mut Context<Self>) {
+        let Picture { width, height, data } = picture;
+        let buffer = image::RgbaImage::from_raw(width, height, data);
         let image = buffer.map(|b| Arc::new(gpui::RenderImage::new(vec![image::Frame::new(b)])));
         if let Some(old) = std::mem::replace(&mut self.image, image) {
             cx.drop_image(old, None);
         }
-        self.picture = Some(picture.size());
+        self.picture = Some((width, height));
     }
 
     // ---- messages ----
@@ -556,54 +558,65 @@ impl AppView {
         } else {
             self.sources = None;
             self.center = Center::SharePicker;
-            if self.missing_for_sharing().is_empty() {
+            if self.can_share() {
                 self.backend.send(Command::ListSources);
             }
         }
     }
 
-    /// What plugins are needed for before the screen can be shown.
-    fn missing_for_sharing(&self) -> Vec<&'static str> {
-        let allowed = &self.settings.plugins;
-        let capture = (!sleep_media_video::capture::available(allowed)).then_some(plugins::CAPTURE);
-        capture.into_iter().chain(Codec::for_encoding(allowed).is_none().then_some(plugins::CODEC)).collect()
+    fn can_share(&self) -> bool {
+        sleep_media_video::can_share(&self.settings.plugins)
     }
 
-    fn start_share(&mut self, target: Target) {
+    fn start_share(&mut self, source: Source) {
         self.center = Center::Chat;
-        self.backend.send(Command::Share(Some(target)));
+        self.backend.send(Command::Share(Some(source)));
     }
 
     fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(codec) = Codec::for_decoding(&self.settings.plugins) else {
-            let install = plugins::install_hint(&[plugins::CODEC]);
-            return self.notify(format!("Чтобы смотреть экран, нужен плагин с видеокодеком. {install}"), cx);
+        let Some(watcher) = Watcher::find(&self.settings.plugins) else {
+            return self.notify(format!("Чтобы смотреть экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx);
         };
         self.stop_watching(cx);
         self.center = Center::Chat;
-        self.watching = Some(user);
-        let view = self.open_view(codec, window, cx);
-        self.backend.send(Command::Watch(Some((user, view))));
+        plugins::Marker::Loading.set(&[watcher.plugin().to_owned()]);
+        let viewer = self.open_viewer(watcher, user, window, cx);
+        plugins::Marker::Loading.set(&[]);
+        match viewer {
+            Ok(viewer) => {
+                self.watching = Some(user);
+                self.backend.send(Command::Watch(Some((user, viewer))));
+            }
+            Err(e) => self.notify(format!("Просмотр не запущен: {e}"), cx),
+        }
     }
 
-    /// Puts the codec's view into the window. Without one, because the codec or
+    /// Puts the plugin's view into the window. Without one, because the plugin or
     /// the system has no such thing, we draw the pictures.
-    fn open_view(&mut self, codec: Codec, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<View>> {
-        plugins::Marker::Loading.set(&[codec.plugin().to_owned()]);
-        let view = codec.open_view();
-        plugins::Marker::Loading.set(&[]);
-        let view = view.inspect_err(|e| tracing::warn!("no view: {e}")).ok()??;
+    fn open_viewer(
+        &mut self,
+        watcher: Watcher,
+        user: UserId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Viewer, String> {
+        // A new one, so that nothing is left in it from the previous viewer.
+        self.screen = Screen::default();
+        let open = |native| watcher.open(native, self.backend.on_shown(user, self.screen.clone()));
+        let viewer = open(true)?;
+        let Some(view) = viewer.view() else { return Ok(viewer) };
         // SAFETY: we are on the main thread, and the plugin promises a new view
         // of the system's kind.
-        match unsafe { NativeView::new(view.platform_view()?, window, cx) } {
+        match unsafe { NativeView::new(view, window, cx) } {
             Ok(native) => {
                 native.set_background(gpui::black(), cx);
                 self.native = Some(native);
-                Some(Arc::new(view))
+                Ok(viewer)
             }
             Err(e) => {
-                tracing::info!("the codec cannot draw in this window: {e:#}");
-                None
+                tracing::info!("the plugin cannot draw in this window: {e:#}");
+                drop(viewer);
+                open(false)
             }
         }
     }

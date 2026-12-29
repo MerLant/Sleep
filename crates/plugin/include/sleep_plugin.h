@@ -2,8 +2,8 @@
  *
  * A plugin is a folder with a library named plugin.dylib, plugin.so or
  * plugin.dll in it, next to whatever files it needs. The library exports one or
- * several of the functions at the end of this file: for sound, for capturing the
- * screen, and for encoding and decoding video. It is loaded into the client's
+ * several of the functions at the end of this file: for sound, and for showing
+ * the user's screen and watching those of others. It is loaded into the client's
  * process, with all of the client's rights, and never unloaded. What these
  * functions return must stay valid forever. Text is UTF-8.
  *
@@ -55,15 +55,6 @@
 
 // Fall silent; also sent when the user mutes.
 #define SLEEP_EVENT_STOP 1
-
-// The data of the frame are `height` rows of `stride` bytes: 8-bit B, G, R, A.
-#define SLEEP_FRAME_BGRA 0
-
-// macOS: the data of the frame is a CVPixelBufferRef; `stride` is unused. Whoever
-// retains it may read it even after the frame is released. Nothing is copied or
-// converted if it is NV12 (420v) with the BT.601 matrix, and already fits the
-// limits of the request.
-#define SLEEP_FRAME_PIXEL_BUFFER 1
 
 // 10 ms of a track, the microphone or a received voice. Channels are kept
 // apart, not interleaved; beyond `channels` they mean nothing.
@@ -152,78 +143,18 @@ typedef struct sleep_library {
   const struct sleep_plugin *plugins;
 } sleep_library;
 
-// A picture, and the duty to release it.
-typedef struct sleep_frame {
-  // BGRA or a pixel buffer.
-  uint32_t kind;
-  uint32_t width;
-  uint32_t height;
-  uint32_t stride;
-  // Must not change until it is released.
-  const void *data;
-  void *owner;
-  // Called with `owner` once, from any thread, by whoever is done with `data`.
-  // The client may keep a frame for as long as the screen is still.
-  void (*release)(void *owner);
-} sleep_frame;
-
-typedef struct sleep_screen_request {
-  // The picture should fit into these, keep its proportions, and have even
-  // sides.
+typedef struct sleep_share_request {
+  // The stream should fit into these, keep the proportions of what it shows,
+  // and have even sides.
   uint32_t max_width;
   uint32_t max_height;
   uint32_t fps;
-  // The kinds of frames the client takes, best first. Use the first one you
-  // can deliver, for the whole capture; if there is none, fail. Frames of any
-  // other kind are dropped.
-  uint32_t format_count;
-  const uint32_t *formats;
-} sleep_screen_request;
-
-typedef struct sleep_screen_events {
-  // Pass it back.
-  void *context;
-  // Hands a frame over, from any thread. Returns quickly. Do not repeat a
-  // picture that has not changed.
-  void (*frame)(void *context, const struct sleep_frame *frame);
-  // Capture ended by itself, say because the window was closed.
-  void (*ended)(void *context, const char *reason);
-} sleep_screen_events;
-
-// Adds something that can be shown to a list. `id` is what `start` gets.
-typedef void (*sleep_screen_add)(void *context, const char *id, const char *title);
-
-// What `sleep_plugin_screen()` returns. The plugin only delivers pictures; the
-// client has them encoded, and sends them.
-typedef struct sleep_screen {
-  uint32_t abi_version;
-  // Calls `add` for everything that can be shown, screens first. Returns 0, or
-  // anything else with a message in `error`. Runs on any thread, may be slow
-  // and may ask the user for permission.
-  int32_t (*list)(sleep_screen_add add, void *context, char *error, uint32_t error_size);
-  // Starts a capture, or returns null with a message in `error`. `request` and
-  // `events` are valid during the call: copy them. Several captures may exist
-  // at once.
-  void *(*start)(const char *id,
-                 const struct sleep_screen_request *request,
-                 const struct sleep_screen_events *events,
-                 char *error,
-                 uint32_t error_size);
-  // Must not return while an event is being sent, nor send any afterwards.
-  void (*stop)(void *capture);
-} sleep_screen;
-
-typedef struct sleep_encoder_config {
-  // Of the stream. Frames of another size are to be scaled.
-  uint32_t width;
-  uint32_t height;
-  uint32_t fps;
-  // Bits per second.
+  // Bits per second the network takes at first; see `set_bitrate`.
   uint32_t bitrate;
-} sleep_encoder_config;
+} sleep_share_request;
 
 typedef struct sleep_packet {
-  // As passed to `encode`.
+  // On a 90 kHz clock.
   uint64_t time;
   // 0 or 1.
   uint32_t keyframe;
@@ -232,83 +163,100 @@ typedef struct sleep_packet {
   const uint8_t *data;
 } sleep_packet;
 
-// Takes a packet, from any thread, in the order of the frames.
-typedef void (*sleep_on_packet)(void *context, const struct sleep_packet *packet);
-
-// Both functions may be called from any thread, until `close_decoder` returns.
-typedef struct sleep_decoder_events {
+// The functions may be called from any thread, until `stop` returns.
+typedef struct sleep_share_events {
   // Pass it back.
   void *context;
-  // Hands over a picture that was not drawn in a view, in BGRA.
-  void (*picture)(void *context, const struct sleep_frame *picture);
+  // The stream has this size, and would use this many bits per second at most.
+  // Called before the first packet, and whenever the size changes.
+  void (*format)(void *context, uint32_t width, uint32_t height, uint32_t bitrate);
+  // Sends one access unit. Call it in the order of the stream.
+  void (*packet)(void *context, const struct sleep_packet *packet);
+  // It is over, say because the window was closed or cannot be encoded. The
+  // client still calls `stop`.
+  void (*ended)(void *context, const char *reason);
+} sleep_share_events;
+
+// `height` rows of `stride` bytes: 8-bit B, G, R, A.
+typedef struct sleep_picture {
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride;
+  // Valid during the call.
+  const uint8_t *data;
+} sleep_picture;
+
+// The functions may be called from any thread, until `close` returns.
+typedef struct sleep_watch_events {
+  // Pass it back.
+  void *context;
+  // A picture for the client to draw, if the plugin has no view.
+  void (*picture)(void *context, const struct sleep_picture *picture);
   // The view shows pictures of this size: for the first one, and whenever the
   // size changes.
   void (*drawn)(void *context, uint32_t width, uint32_t height);
-} sleep_decoder_events;
+} sleep_watch_events;
 
-// What `sleep_plugin_codec()` returns: an encoder, a decoder or both.
+// Adds something that can be shown to a list. `id` is what `share` gets.
+typedef void (*sleep_add_source)(void *context, const char *id, const char *title);
+
+// What `sleep_plugin_video()` returns. A plugin can show the user's screen, or
+// let the user watch those of others, or both: it has all functions of a part, or
+// none.
 //
-// Of the plugins the user allows, the client takes the encoder and the decoder
-// that were switched on last. The other side of a call may use another plugin,
-// so the stream is always H.264, Annex B, up to the constrained high profile:
-// no B-frames, one reference picture, parameter sets in front of every
-// keyframe, one access unit at a time, and the BT.601 matrix.
+// The other side of a call may use another plugin, so the stream is always H.264,
+// Annex B, up to the constrained high profile: no B-frames, one reference
+// picture, parameter sets in front of every keyframe, one access unit at a time,
+// and the BT.601 matrix.
 //
-// The functions of one encoder or decoder are never called at the same time,
-// but maybe on different threads.
-typedef struct sleep_codec {
+// The functions of one share or viewer are never called at the same time, but
+// maybe on different threads.
+typedef struct sleep_video {
   uint32_t abi_version;
-  // The kinds of frames `encode` takes, best first. They are passed on to the
-  // plugin that captures the screen. Unused without an encoder.
-  uint32_t format_count;
-  const uint32_t *formats;
-  // Opens an encoder, or returns null with a message in `error`. `packet` may
-  // be called until `close_encoder` returns. A plugin has all four functions
-  // of the encoder, or this one is null.
-  void *(*open_encoder)(const struct sleep_encoder_config *config,
-                        sleep_on_packet packet,
-                        void *context,
-                        char *error,
-                        uint32_t error_size);
-  // Takes the frame over: it has to be released even if this fails. `time` is
-  // on a 90 kHz clock. The first frame is always a keyframe, others if
-  // `keyframe` is not 0. Returns 0, or anything else with a message in
-  // `error`.
-  int32_t (*encode)(void *encoder,
-                    const struct sleep_frame *frame,
-                    uint64_t time,
-                    uint32_t keyframe,
-                    char *error,
-                    uint32_t error_size);
-  void (*set_bitrate)(void *encoder, uint32_t bitrate);
-  void (*close_encoder)(void *encoder);
-  // Opens a decoder, or returns null with a message in `error`. With a `view`
-  // from `open_view` it draws the pictures there, and reports their size.
-  // Without one, `view` is null, it hands them over. Every decoder has to be
-  // able to do that: not all systems can show a view. `events` is valid
-  // during the call: copy it. A plugin has all three functions of the
-  // decoder, or this one is null.
-  void *(*open_decoder)(void *view, const struct sleep_decoder_events *events, char *error, uint32_t error_size);
-  // Decodes one access unit; `data` is valid during the call. `time` is that
-  // of the picture, on a 90 kHz clock, and may start anew. Returns 0, or
-  // anything else with a message in `error`; the client then goes on with a
-  // keyframe.
-  int32_t (*decode)(void *decoder, const uint8_t *data, uint32_t size, uint64_t time, char *error, uint32_t error_size);
-  void (*close_decoder)(void *decoder);
-  // Opens a view, or returns null with a message in `error`. For a plugin that
-  // shows pictures itself, without a detour through memory; null for others.
-  // Called on the main thread.
+  // Sharing. Calls `add` for everything that can be shown, screens first.
+  // Returns 0, or anything else with a message in `error`. Runs on any thread,
+  // may be slow and may ask the user for permission.
+  int32_t (*list)(sleep_add_source add, void *context, char *error, uint32_t error_size);
+  // Captures and encodes until it is stopped, or returns null with a message in
+  // `error`. Starts with a keyframe. `request` and `events` are valid during
+  // the call: copy them. Several may exist at once.
   //
-  // `platform_view` receives what the system's windows are made of: an NSView
-  // on macOS, in no other view yet. The client puts it into its window, and
-  // from then on decides about its place and size; the plugin fits the picture
-  // into it, keeps its proportions, and leaves the rest black. If the window
-  // cannot take it, the client closes the view and does without.
-  void *(*open_view)(void **platform_view, char *error, uint32_t error_size);
-  // Called once no decoder uses the view any more, from any thread. The window
-  // may still hold on to the platform's view for a moment.
-  void (*close_view)(void *view);
-} sleep_codec;
+  // While the picture stands still, send nothing, or a few packets that make it
+  // sharper.
+  void *(*share)(const char *id,
+                 const struct sleep_share_request *request,
+                 const struct sleep_share_events *events,
+                 char *error,
+                 uint32_t error_size);
+  // The network takes this many bits per second now. Called often; use less if
+  // the picture does not need as much.
+  void (*set_bitrate)(void *share, uint32_t bitrate);
+  // Somebody has begun to watch, or lost a packet. Send a keyframe soon, even if
+  // the picture stands still.
+  void (*request_keyframe)(void *share);
+  // Must not return while an event is being sent, nor send any afterwards.
+  void (*stop)(void *share);
+  // Watching. Gets ready to show one stream, or returns null with a message in
+  // `error`. Called on the main thread. `events` is valid during the call: copy
+  // it.
+  //
+  // If `view` is not null, a plugin that can draw by itself, without a detour
+  // through memory, puts there what the system's windows are made of: an NSView
+  // on macOS, there is nothing for other systems yet. The client puts it into
+  // its window, and from then on decides about its place and size; the plugin
+  // fits the picture into it, keeps its proportions, and leaves the rest black.
+  //
+  // Otherwise the plugin hands over pictures. Every one has to be able to do
+  // that: if the window cannot take the view, the client closes the viewer, and
+  // opens another with null for `view`.
+  void *(*watch)(const struct sleep_watch_events *events, void **view, char *error, uint32_t error_size);
+  // Shows one access unit; `data` is valid during the call. `time` is on a
+  // 90 kHz clock, and may start anew. Returns 0, or anything else with a message
+  // in `error`; the client then goes on with a keyframe.
+  int32_t (*decode)(void *viewer, const uint8_t *data, uint32_t size, uint64_t time, char *error, uint32_t error_size);
+  // The window may still hold on to the view for a moment.
+  void (*close)(void *viewer);
+} sleep_video;
 
 #endif  /* SLEEP_PLUGIN_H */
 
@@ -323,8 +271,7 @@ extern "C" {
 #endif
 
 SLEEP_EXPORT const sleep_library *sleep_plugin_library(void);
-SLEEP_EXPORT const sleep_screen *sleep_plugin_screen(void);
-SLEEP_EXPORT const sleep_codec *sleep_plugin_codec(void);
+SLEEP_EXPORT const sleep_video *sleep_plugin_video(void);
 
 #ifdef __cplusplus
 }
