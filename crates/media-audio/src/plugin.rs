@@ -1,8 +1,6 @@
 //! Runs the nodes of plugins. Trust ends here: what a plugin does is checked,
 //! though nothing can stop native code that wants to do harm.
 
-use std::path::Path;
-
 use sleep_plugin::loader::{self, InUse};
 use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Plugin};
 
@@ -24,12 +22,6 @@ pub fn check(described: &Plugin) -> Result<(), String> {
         return Err(format!("у плагина неверный id «{id}»"));
     }
     Ok(())
-}
-
-pub fn check_file(plugin: &loader::Plugin, described: &Plugin, path: &Path) -> Result<(), String> {
-    let Some(files) = &described.files else { return Ok(()) };
-    let _in_use = InUse::new(&plugin.folder);
-    plugin.run(|| (files.check)(path))
 }
 
 /// A node that lives in a plugin.
@@ -112,6 +104,7 @@ impl Drop for Owned {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Mutex, mpsc};
     use std::thread::ThreadId;
     use std::time::Duration;
@@ -149,7 +142,6 @@ mod tests {
         place: Place::BeforeGate,
         max_channels: 1,
         on_by_default: Some(Track::Voices),
-        files: None,
         params: &[Param {
             id: "how",
             name: "",
@@ -195,7 +187,6 @@ mod tests {
         place: Place::Anywhere,
         max_channels: 1,
         on_by_default: None,
-        files: None,
         params: &[],
         create: |_| Ok(Box::new(Slow(DESTROYED.lock().unwrap().clone().unwrap()))),
     }];
@@ -212,23 +203,13 @@ mod tests {
 
     #[test]
     fn an_id_is_taken_once() {
-        static NODES: &[Plugin] = &[Plugin { id: "taken", files: None, ..SLOW[0] }];
+        static NODES: &[Plugin] = &[Plugin { id: "taken", ..SLOW[0] }];
         let first = plugin("/first", NODES);
         assert_eq!(add_nodes(first), Ok(()));
         assert_eq!(add_nodes(first), Ok(()));
         assert!(add_nodes(plugin("/second", NODES)).unwrap_err().contains("занят"));
-        static WRONG: &[Plugin] = &[Plugin { id: "../up", files: None, ..SLOW[0] }];
+        static WRONG: &[Plugin] = &[Plugin { id: "../up", ..SLOW[0] }];
         assert!(add_nodes(plugin("/wrong", WRONG)).unwrap_err().contains("неверный id"));
         assert!(Extension::find("../up").is_none());
-    }
-
-    #[test]
-    fn a_plugin_can_ask_for_files() {
-        crate::testing::install();
-        let beeper = Extension::find(crate::testing::BEEPER).unwrap();
-        assert_eq!(beeper.file_types, ["beep", "boop"]);
-        assert_eq!(beeper.on_by_default, Some(Track::Microphone));
-        assert_eq!(beeper.check_file(Path::new("/good")), Ok(()));
-        assert_eq!(beeper.check_file(Path::new("/bad")), Err("плохой файл".into()));
     }
 }

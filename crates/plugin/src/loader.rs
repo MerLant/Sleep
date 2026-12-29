@@ -151,7 +151,7 @@ impl Plugin {
     pub fn new(directory: &Path, exports: Exports) -> Result<&'static Self, String> {
         let video = exports.video.is_some_and(|v| v.sharing.is_some() || v.watch.is_some());
         // Sound alone is of no use: it goes with a screen.
-        if exports.nodes.is_empty() && !video {
+        if exports.nodes.is_empty() && exports.ui.is_none() && !video {
             return Err("в плагине ничего нет".into());
         }
         Ok(Box::leak(Box::new(Self { folder: folder_of(directory)?, directory: directory.to_owned(), exports })))

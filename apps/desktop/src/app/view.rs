@@ -13,11 +13,13 @@ use gpui_component::slider::Slider;
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
-use sleep_media_audio::{Control, Extension, Track};
-use sleep_media_video::{Input as PanelInput, Item, Section, Sharer};
+use sleep_media_audio::{Extension, Track};
+use sleep_media_video::Sharer;
+use sleep_plugin::ui::{self, Region};
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
+use super::plugin_ui::Owner;
 use super::{AppView, Center, Picker, Stage, TYPING_SHOWN};
 use crate::backend::Command;
 use crate::settings::{Heard, Volumes};
@@ -41,6 +43,7 @@ const READABLE: f32 = 860.0;
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.name_topic(window, cx);
+        self.prepare_plugins(window, cx);
         let content = match self.stage {
             Stage::Starting => empty("Sleep", "Подключение…").into_any_element(),
             Stage::SignedOut => self.sign_in_view(cx).into_any_element(),
@@ -56,6 +59,7 @@ impl Render for AppView {
             .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.6))
             .on_drop(cx.listener(Self::drop_files))
             .child(content)
+            .when(self.stage == Stage::Main, |d| d.children(self.above_window(cx)))
             .children(self.plugin_dialog(cx))
             // The main view has a place of its own for it.
             .children(self.notice.clone().filter(|_| self.stage != Stage::Main).map(|text| {
@@ -214,7 +218,7 @@ impl AppView {
             (Center::Settings, _) => Some(self.settings_view(cx).into_any_element()),
             (Center::SharePicker, _) => Some(self.picker_view(cx).into_any_element()),
             (Center::People, _) => Some(self.members_view(cx).into_any_element()),
-            (Center::Files(id), _) => Extension::find(id).map(|e| self.files_view(e, cx).into_any_element()),
+            (Center::Page(plugin), _) => Some(self.page_view(plugin, cx)),
             (Center::Content, Some(user)) => Some(self.screen_view(user, cx).into_any_element()),
             (Center::Content, None) => None,
         };
@@ -287,7 +291,9 @@ impl AppView {
                 })
             })
         };
+        let [before, after] = self.around(&Region::TopBar, cx);
         div()
+            .relative()
             .flex_none()
             // The system draws the window's buttons here on macOS.
             .pl(px(if cfg!(target_os = "macos") { 88.0 } else { 16.0 }))
@@ -296,7 +302,8 @@ impl AppView {
             .border_b_1()
             .border_color(color::line())
             .flex()
-            .items_start()
+            .items_center()
+            .children(before)
             .child(
                 handle("server")
                     .flex_none()
@@ -420,6 +427,7 @@ impl AppView {
                         cx.notify();
                     }))),
             )
+            .children(after)
     }
 
     fn adding_row(&self, cx: &mut Cx) -> impl IntoElement {
@@ -496,6 +504,7 @@ impl AppView {
             .image
             .clone()
             .map(|i| gpui::img(i).object_fit(gpui::ObjectFit::Contain).size_full().into_any_element());
+        let [before, after] = self.around(&Region::Screen, cx);
         div()
             .size_full()
             .flex()
@@ -514,12 +523,14 @@ impl AppView {
             )
             .child(
                 div()
+                    .relative()
                     .h(px(40.0))
                     .flex_none()
                     .px_4()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .children(before)
                     .child(icon("monitor-up").size_4().flex_none().text_color(color::moon()))
                     .child(div().flex_1().min_w_0().child(full_name("screen-name", title)))
                     .child(icon("volume-2").size_3p5().flex_none().text_color(color::faint()))
@@ -533,7 +544,8 @@ impl AppView {
                                 this.stop_watching(cx);
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .children(after),
             )
     }
 
@@ -562,12 +574,12 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_5()
-                    .children(self.members(true))
-                    .children(self.members(false)),
+                    .children(self.members(true, cx))
+                    .children(self.members(false, cx)),
             )
     }
 
-    fn members(&self, online: bool) -> Option<Div> {
+    fn members(&self, online: bool, cx: &mut Cx) -> Option<Div> {
         let person = |u: &User| {
             let role = match u.role {
                 Role::Owner => Some("владелец"),
@@ -578,16 +590,20 @@ impl AppView {
             let name = if me { format!("{} (вы)", u.display_name) } else { u.display_name.clone() };
             let room =
                 self.model.voice.get(&u.id).and_then(|v| self.model.channel(v.channel_id)).map(|c| c.name.clone());
+            let [before, after] = self.around(&Region::Person(u.id.0), cx);
             div()
+                .relative()
                 .max_w_full()
                 .flex()
                 .items_center()
                 .gap_3()
                 .when(!online, |d| d.opacity(0.45))
+                .children(before)
                 .child(avatar(&u.display_name, u.id.0, 28.0, false))
                 .child(div().min_w_0().child(full_name(("member", u.id.0 as usize), name)))
                 .children(room.map(|r| div().min_w_0().truncate().text_xs().text_color(color::moon()).child(r)))
                 .children(role.map(|r| div().flex_none().text_xs().text_color(color::faint()).child(r)))
+                .children(after)
         };
         let members = self.model.members().into_iter();
         let people: Vec<_> = members.filter(|u| self.model.online.contains(&u.id) == online).map(person).collect();
@@ -606,7 +622,9 @@ impl AppView {
             .voice
             .as_ref()
             .and_then(|v| self.model.channel(v.channel).map(|c| self.room(c, !v.connected, wide, cx)));
+        let [before, after] = self.around(&Region::Strip, cx);
         div()
+            .relative()
             .flex_none()
             .h(px(STRIP_HEIGHT))
             .px_3()
@@ -616,6 +634,7 @@ impl AppView {
             .flex()
             .items_center()
             .gap_3()
+            .children(before)
             .child(div().flex_none().flex().gap_1().child(self.sound_switches(cx)).child(self.room_switches(cx)))
             .when(room.is_some(), |d| d.child(div().flex_none().w(px(1.0)).h_5().bg(color::line())))
             .child(div().flex_1().min_w_0().children(room))
@@ -627,6 +646,7 @@ impl AppView {
                         .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::LeaveVoice))),
                 )
             })
+            .children(after)
     }
 
     fn channels(&self, split: bool, cx: &mut Cx) -> impl IntoElement {
@@ -662,12 +682,15 @@ impl AppView {
         let group = || div().min_h_0().min_w_0().flex().flex_col().gap_1();
         let show_topics = !split || rooms.is_empty() || self.collapsed != Some(ChannelKind::Text);
         let show_rooms = !split || self.collapsed != Some(ChannelKind::Voice);
+        let [before, after] = self.around(&Region::Channels, cx);
         div().size_full().flex().justify_center().when(split, |d| d.bg(color::panel())).child(
             div()
+                .relative()
                 .size_full()
                 .max_w(px(READABLE))
                 .flex()
                 .map(|d| if split { d.flex_col().p_2().gap_1() } else { d.p_4().gap_4() })
+                .children(before)
                 .child(
                     group()
                         .when(show_topics, |d| d.flex_1())
@@ -684,20 +707,19 @@ impl AppView {
                             .child(heading(ChannelKind::Voice, "Голосовые комнаты", rooms.len(), cx))
                             .when(show_rooms, |d| d.child(self.voice_list(rooms, cx))),
                     )
-                }),
+                })
+                .children(after),
         )
     }
 
-    fn voice_list(&self, rooms: Vec<Channel>, cx: &mut Cx) -> impl IntoElement + use<> {
+    fn voice_list(&self, rooms: Vec<Channel>, cx: &mut Cx) -> AnyElement {
         const ROOM: f32 = 32.0;
         const MEMBER: f32 = 25.0;
         let height = ROOM * rooms.len() as f32 + MEMBER * self.model.voice.len() as f32;
-        div()
-            .min_h_0()
-            .h(px(height))
-            .flex()
-            .flex_col()
-            .children(rooms.into_iter().map(|c| {
+        // Nobody knows how high things of plugins are; only the scrollbar wants to.
+        let known = rooms.iter().all(|r| !self.has_parts(&Region::Room(r.id.0)));
+        let list = div().id("rooms").min_h_0().when(known, |d| d.h(px(height))).flex().flex_col().children(
+            rooms.into_iter().map(|c| {
                 let id = c.id;
                 let mine = self.voice.as_ref().is_some_and(|v| v.channel == id);
                 let people = self.model.participants(id);
@@ -723,11 +745,15 @@ impl AppView {
                         this.join_voice(id);
                         cx.notify();
                     }));
-                div().flex_none().flex().flex_col().child(header).children(people.into_iter().map(|p| {
+                let [before, after] = self.around(&Region::Room(id.0), cx);
+                let room = div().relative().flex_none().flex().flex_col().children(before).child(header);
+                let people = people.into_iter().map(|p| {
                     let user = p.user_id;
                     let name = self.model.name(user).to_owned();
                     let speaking = self.model.speaking.contains(&user);
+                    let [before, after] = self.around(&Region::Person(user.0), cx);
                     let row = div()
+                        .relative()
                         .id(("room-person", user.0 as usize))
                         .h(px(MEMBER))
                         .flex_none()
@@ -739,6 +765,7 @@ impl AppView {
                         .rounded_md()
                         .text_xs()
                         .text_color(if speaking { color::voice() } else { color::text() })
+                        .children(before)
                         .child(avatar(&name, user.0, 20.0, speaking))
                         .child(div().flex_1().min_w_0().truncate().child(if Some(user) == self.model.me {
                             format!("{name} (вы)")
@@ -758,11 +785,15 @@ impl AppView {
                                     .size_3p5()
                                     .text_color(color::danger()),
                             )
-                        });
-                    self.participant_actions(row, p, mine, cx)
-                }))
-            }))
-            .overflow_y_scrollbar()
+                        })
+                        .children(after);
+                    self.participant_actions(row, p, mine, cx).into_any_element()
+                });
+                let people: Vec<_> = people.collect();
+                room.children(people).children(after)
+            }),
+        );
+        if known { list.overflow_y_scrollbar().into_any_element() } else { list.overflow_y_scroll().into_any_element() }
     }
 
     fn rooms(&self) -> Vec<Channel> {
@@ -856,7 +887,9 @@ impl AppView {
                     .justify_center()
                     .child(icon(symbol).size_3().text_color(color::danger()))
             }));
+        let [before, after] = self.around(&Region::Person(user.0), cx);
         let row = div()
+            .relative()
             .id(("person", user.0 as usize))
             .flex_none()
             .flex()
@@ -865,10 +898,12 @@ impl AppView {
             .px_1()
             .gap_2()
             .rounded_md()
+            .children(before)
             .child(face)
             .when(show_names, |d| {
                 d.child(div().max_w(px(66.0)).truncate().text_xs().child(if me { "Вы".to_owned() } else { name }))
-            });
+            })
+            .children(after);
         self.participant_actions(row, p, true, cx)
     }
 
@@ -911,7 +946,7 @@ impl AppView {
         let mine = Some(p.user_id) == self.model.me;
         [
             (Heard::Voice, "volume-2", "Голос", !mine),
-            (Heard::Sounds, "music", "Саундпад", !mine || !self.settings.with_files().is_empty()),
+            (Heard::Sounds, "music", "Саундпад", !mine || self.settings.plays_sounds()),
             (Heard::Screen, "monitor-up", "Стрим", !mine && p.sharing),
         ]
         .into_iter()
@@ -927,7 +962,9 @@ impl AppView {
         let me = Some(user) == self.model.me;
         let watching = self.watching == Some(user);
         let name = self.model.name(user).to_owned();
+        let [before, after] = self.around(&Region::PersonMenu(user.0), cx);
         let mut menu = div()
+            .relative()
             .w(px(MENU_WIDTH))
             .occlude()
             .track_focus(&self.menu_focus)
@@ -971,6 +1008,7 @@ impl AppView {
                         },
                     ))),
             );
+        menu = menu.children(before);
         // A flexible trailing child keeps the icon and label left-aligned in full-width buttons.
         let action = |id: &'static str| Button::new(id).small().child(div().flex_1());
         if me {
@@ -1049,7 +1087,7 @@ impl AppView {
                 menu = menu.child(self.fader_row(user, heard, symbol, label, cx));
             }
         }
-        Some(menu)
+        Some(menu.children(after))
     }
 
     /// Always at the same place, so that the microphone is found without looking.
@@ -1090,21 +1128,8 @@ impl AppView {
             this.toggle_share();
             cx.notify();
         }));
-        let files: Vec<_> = self
-            .settings
-            .with_files()
-            .into_iter()
-            .map(|extension| {
-                icon_button(extension.id, "music", extension.name)
-                    .outline()
-                    .selected(self.center == Center::Files(extension.id))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_files(extension);
-                        cx.notify();
-                    }))
-            })
-            .collect();
-        row.child(share).children(files)
+        let [before, after] = self.around(&Region::Switches, cx);
+        row.relative().children(before).child(share).children(after)
     }
 
     /// Deletes a room or a topic with the second click.
@@ -1127,7 +1152,7 @@ impl AppView {
         })
     }
 
-    fn header(&self, title: impl Into<SharedString>, close: Option<AnyElement>) -> impl IntoElement {
+    pub fn header(&self, title: impl Into<SharedString>, close: Option<AnyElement>) -> impl IntoElement {
         div()
             .h(px(44.0))
             .flex_none()
@@ -1139,7 +1164,7 @@ impl AppView {
             .children(close)
     }
 
-    fn close_button(&self, cx: &mut Cx) -> AnyElement {
+    pub fn close_button(&self, cx: &mut Cx) -> AnyElement {
         let label = match (self.center, self.watching) {
             (Center::SharePicker, _) => "Отмена",
             (_, Some(_)) => "← К трансляции",
@@ -1164,7 +1189,9 @@ impl AppView {
             let draft = self.drafts.contains_key(&id);
             let unread = self.model.unread.contains(&id);
             let name = c.name.clone();
+            let [before, after] = self.around(&Region::Topic(id.0), cx);
             div()
+                .relative()
                 .id(("topic", id.0 as usize))
                 .group(channel_group(id))
                 .flex_none()
@@ -1179,13 +1206,16 @@ impl AppView {
                 .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
                 .rounded_md()
                 .px_2()
+                .children(before)
                 .child(icon("hash").size_4().flex_none())
                 .child(div().min_w_0().flex_1().truncate().child(c.name.clone()))
                 .when(unread, |d| d.child(div().size(px(7.0)).flex_none().rounded_full().bg(color::moon())))
                 .when(draft, |d| d.child(div().text_xs().text_color(color::moon()).child("Черновик")))
                 .children(self.bin(c, cx))
+                .children(after)
                 .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
         });
+        let topics: Vec<_> = topics.collect();
         div().min_w_0().flex().flex_1().min_h_0().flex_col().children(topics).overflow_y_scrollbar()
     }
 
@@ -1219,18 +1249,24 @@ impl AppView {
             [one] => format!("{one} печатает…"),
             many => format!("{} печатают…", many.join(", ")),
         };
+        let [before, after] = self.around(&Region::Chat, cx);
+        let [before_field, after_field] = self.around(&Region::Field, cx);
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
+            .children(before)
             .child(div().flex_1().min_h_0().pb_2().child(messages))
             .child(
                 column()
+                    .relative()
                     .px_4()
                     .pt_2()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .children(before_field)
                     .child(div().flex_1().child(Input::new(&self.fields.message)))
                     .child(
                         Button::new("send")
@@ -1239,9 +1275,11 @@ impl AppView {
                             .tooltip("Отправить")
                             .accessibility_label("Отправить")
                             .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx))),
-                    ),
+                    )
+                    .children(after_field),
             )
             .child(column().h_6().px_4().text_xs().text_color(color::muted()).child(typing))
+            .children(after)
     }
 
     fn message_row(&mut self, index: usize, cx: &mut Cx) -> AnyElement {
@@ -1256,9 +1294,11 @@ impl AppView {
         let name = self.model.name(author).to_owned();
         let group = SharedString::from(format!("message-{id}"));
         let tint = person(author.0);
+        let [before, after] = self.around(&Region::Message(id.0), cx);
         let body = div()
             .flex_1()
             .min_w_0()
+            .children(before)
             .when(!grouped, |d| {
                 d.child(
                     div()
@@ -1272,8 +1312,10 @@ impl AppView {
                 )
             })
             .child(div().pt(px(2.0)).child(m.content.clone()))
-            .when(m.edited_at.is_some(), |d| d.child(div().text_xs().text_color(color::faint()).child("изменено")));
+            .when(m.edited_at.is_some(), |d| d.child(div().text_xs().text_color(color::faint()).child("изменено")))
+            .children(after);
         let row = column()
+            .relative()
             .id(("message", id.0 as usize))
             .group(group.clone())
             .px_4()
@@ -1306,16 +1348,18 @@ impl AppView {
         let body = match &self.picker {
             None => empty("Для демонстрации нужен видеоплагин", crate::plugins::INSTALL_VIDEO).into_any_element(),
             Some(Picker { failed: Some(e), .. }) => empty("Плагин не может показать экран", e).into_any_element(),
-            Some(Picker { sections: None, .. }) => empty("", "Ищу экраны и окна…").into_any_element(),
-            Some(Picker { sections: Some(sections), .. }) => div()
+            Some(Picker { views: None, .. }) => empty("", "Ищу экраны и окна…").into_any_element(),
+            Some(Picker { views: Some(views), .. }) => div()
                 .id("panel")
                 .size_full()
-                .overflow_y_scrollbar()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap_4()
                 .p_4()
-                .children(sections.iter().enumerate().map(|(i, s)| self.panel_section(i, s, cx)))
+                .children(
+                    views.iter().enumerate().map(|(i, v)| self.draw(Owner::Panel, &format!("panel-{i}"), v, true, cx)),
+                )
                 .into_any_element(),
         };
         div()
@@ -1357,73 +1401,11 @@ impl AppView {
             .then(|| div().flex_none().px_4().flex().flex_wrap().gap_2().children(sharers.into_iter().map(button)))
     }
 
-    fn panel_section(&self, index: usize, section: &Section, cx: &mut Cx) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .flex_none()
-            .child(sleep_ui::section(section.title.clone()))
-            .children(section.items.iter().enumerate().map(|(i, item)| self.panel_item((index, i), item, cx)))
-    }
-
-    fn panel_item(&self, (section, index): (usize, usize), item: &Item, cx: &mut Cx) -> AnyElement {
-        let place = SharedString::from(format!("panel-{section}-{index}"));
-        let name = |id: &str| SharedString::from(format!("{place}-{id}"));
-        match item {
-            Item::Text(text) => div().text_xs().text_color(color::muted()).child(text.clone()).into_any_element(),
-            Item::Options(choices) => {
-                let choices = choices.iter().map(|c| {
-                    choice(name(&c.id), c.label.clone(), c.chosen).on_click(cx.listener(panel_click(c.id.clone())))
-                });
-                let row = div().id(place.clone()).max_h(px(150.0)).overflow_y_scroll();
-                row.flex().flex_wrap().gap_2().children(choices).into_any_element()
-            }
-            Item::List(choices) => {
-                let rows = choices.iter().map(|c| {
-                    div()
-                        .id(name(&c.id))
-                        .flex_none()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(c.chosen, |d| d.bg(color::raised()).text_color(color::moon()))
-                        .hover(|s| s.bg(color::raised()))
-                        .truncate()
-                        .child(c.label.clone())
-                        .on_click(cx.listener(panel_click(c.id.clone())))
-                });
-                // The rest of the panel should be in sight, too.
-                div().id(place.clone()).max_h(px(180.0)).overflow_y_scroll().children(rows).into_any_element()
-            }
-            Item::Param { id, name, value, control } => {
-                let id = id.clone();
-                let set = move |this: &mut Self, value| {
-                    if let Some(picker) = &this.picker {
-                        picker.panel.input(id.clone(), PanelInput::Value(value));
-                    }
-                };
-                param_row(place, name.clone(), *value, *control, set, cx).into_any_element()
-            }
-            Item::Button { id, label, enabled } => div()
-                .flex()
-                .flex_none()
-                .child(
-                    Button::new(place)
-                        .small()
-                        .outline()
-                        .label(label.clone())
-                        .disabled(!enabled)
-                        .on_click(cx.listener(panel_click(id.clone()))),
-                )
-                .into_any_element(),
-        }
-    }
-
     fn settings_view(&self, cx: &mut Cx) -> impl IntoElement {
+        let [before, after] = self.around(&Region::Settings, cx);
         div().size_full().flex().flex_col().child(self.header("Настройки", Some(self.close_button(cx)))).child(
             div()
+                .relative()
                 .id("settings-body")
                 .flex_1()
                 .min_h_0()
@@ -1432,11 +1414,13 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .gap_6()
+                .children(before)
                 .child(self.device_group("Микрофон", true, cx))
                 .child(self.device_group("Динамики", false, cx))
                 .child(self.pipeline_group(Track::Microphone, cx))
                 .child(self.pipeline_group(Track::Voices, cx))
                 .child(self.plugins_group(cx))
+                .children(after)
                 .child(
                     div().flex().child(
                         Button::new("sign-out")
@@ -1467,9 +1451,11 @@ impl AppView {
             .enumerate()
             .map(|(row, &(i, extension))| {
                 let on = slots[i].on;
+                let [before, after] =
+                    if on { self.around(&Region::Node(track, extension.id.into()), cx) } else { [vec![], vec![]] };
                 let arrow = |id, name, tooltip, row: Option<usize>| {
                     let to = row.and_then(|r| shown.get(r)).map(|(i, _)| *i);
-                    icon_button((id, control_id(track, i, 0)), name, tooltip).small().disabled(to.is_none()).on_click(
+                    icon_button((id, control_id(track, i)), name, tooltip).small().disabled(to.is_none()).on_click(
                         cx.listener(move |this, _, _, cx| {
                             if let Some(to) = to {
                                 this.move_extension(track, i, to);
@@ -1483,6 +1469,7 @@ impl AppView {
                     div().text_xs().text_color(color::moon()).child(text)
                 });
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1495,12 +1482,12 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(Switch::new(("extension", control_id(track, i, 0))).checked(on).on_click(
-                                cx.listener(move |this, on: &bool, _, cx| {
+                            .child(Switch::new(("extension", control_id(track, i))).checked(on).on_click(cx.listener(
+                                move |this, on: &bool, _, cx| {
                                     this.switch_extension(track, i, *on);
                                     cx.notify();
-                                }),
-                            ))
+                                },
+                            )))
                             .child(
                                 div()
                                     .flex_1()
@@ -1512,7 +1499,9 @@ impl AppView {
                             .child(arrow("extension-up", "arrow-up", "Раньше", row.checked_sub(1)))
                             .child(arrow("extension-down", "arrow-down", "Позже", Some(row + 1))),
                     )
+                    .children(before)
                     .children((on && !extension.params.is_empty()).then(|| self.params(track, i, extension, cx)))
+                    .children(after)
             })
             .collect();
         div()
@@ -1548,7 +1537,7 @@ impl AppView {
                 let button = if allowed {
                     Button::new(("plugin", i)).small().outline().label("Выключить").on_click(cx.listener(
                         move |this, _, _, cx| {
-                            this.forbid_plugin(&target);
+                            this.forbid_plugin(&target, cx);
                             cx.notify();
                         },
                     ))
@@ -1622,109 +1611,10 @@ impl AppView {
     }
 
     /// Controls for the parameters an extension declares.
-    fn params(&self, track: Track, index: usize, extension: &'static Extension, cx: &mut Cx) -> Div {
-        let values = &self.settings.slots(track)[index].values;
-        let rows: Vec<_> = extension
-            .params
-            .iter()
-            .enumerate()
-            .map(|(n, param)| {
-                let id = format!("param-{}", control_id(track, index, n)).into();
-                let value = param.repair(values.get(param.id).copied());
-                let set = move |this: &mut Self, value| this.set_value(track, index, param, value);
-                param_row(id, param.name, value, param.control, set, cx)
-            })
-            .collect();
-        div().flex().flex_col().gap_2().children(rows)
-    }
-
-    fn files_view(&self, extension: &'static Extension, cx: &mut Cx) -> impl IntoElement {
-        let quiet = self.muted || self.deafened;
-        let hint = if self.voice.as_ref().is_none_or(|v| !v.connected) {
-            Some("Зайдите в голосовой канал, чтобы включать звуки")
-        } else if !self.settings.is_on(extension.id) {
-            Some("Узел выключен в настройках")
-        } else if quiet {
-            Some("Микрофон выключен: звуки тоже не слышны")
-        } else {
-            None
-        };
-        let files: Vec<_> = self
-            .files
-            .iter()
-            .enumerate()
-            .map(|(i, file)| {
-                let (play, remove) = (file.clone(), file.clone());
-                let label = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned();
-                let sure = self.removing.as_ref() == Some(file);
-                let bin = icon_button(("file-remove", i), "trash", if sure { "Точно удалить?" } else { "Удалить" });
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(Button::new(("file", i)).outline().label(label).disabled(hint.is_some()).on_click(
-                        cx.listener(move |this, _, _, _| this.backend.send(Command::OpenFile(extension, play.clone()))),
-                    ))
-                    .child(if sure { bin.danger() } else { bin }.small().on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.remove_file(extension, remove.clone());
-                            cx.notify();
-                        },
-                    )))
-            })
-            .collect();
-        let body = if files.is_empty() {
-            empty("Файлов пока нет", format!("Подходят {}", extension.file_types.join(", "))).into_any_element()
-        } else {
-            div()
-                .id("files")
-                .size_full()
-                .overflow_y_scroll()
-                .p_5()
-                .flex()
-                .flex_wrap()
-                .content_start()
-                .gap_3()
-                .children(files)
-                .into_any_element()
-        };
-        let params = self.settings.extensions.iter().position(|s| s.id == extension.id);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(self.header(extension.name, Some(self.close_button(cx))))
-            .children(hint.map(|h| div().px_5().pt_3().text_xs().text_color(color::moon()).child(h)))
-            .child(div().flex_1().min_h_0().child(body))
-            .child(
-                div()
-                    .flex_none()
-                    .p_4()
-                    .border_t_1()
-                    .border_color(color::line())
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .children(params.map(|i| self.params(Track::Microphone, i, extension, cx)))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("file-add")
-                                    .icon(icon("plus"))
-                                    .label("Добавить файлы")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.add_files(extension, cx))),
-                            )
-                            .child(
-                                Button::new("sound-stop")
-                                    .icon(icon("square"))
-                                    .label("Остановить всё")
-                                    .disabled(hint.is_some())
-                                    .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::StopSounds))),
-                            ),
-                    ),
-            )
+    fn params(&self, track: Track, index: usize, extension: &'static Extension, cx: &mut Cx) -> AnyElement {
+        let values = extension.values(&self.settings.slots(track)[index].values);
+        let view = ui::column(extension.params.iter().zip(values).map(|(p, value)| ui::param(p, value)));
+        self.draw(Owner::Node(track, index), &format!("params-{}", control_id(track, index)), &view, true, cx)
     }
 
     fn device_group(&self, title: &'static str, input: bool, cx: &mut Cx) -> impl IntoElement {
@@ -1826,60 +1716,9 @@ fn full_name(id: impl Into<gpui::ElementId>, name: String) -> impl IntoElement {
     div().id(id).truncate().tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx)).child(name)
 }
 
-/// Tells the plugin what was clicked in its panel.
-fn panel_click(id: String) -> impl Fn(&mut AppView, &gpui::ClickEvent, &mut Window, &mut Cx) + 'static {
-    move |this, _, _, _| {
-        if let Some(picker) = &this.picker {
-            picker.panel.input(id.clone(), PanelInput::Click);
-        }
-    }
-}
-
-/// A switch or a number, with its name.
-fn param_row(
-    id: SharedString,
-    name: impl Into<SharedString>,
-    value: f32,
-    control: Control,
-    set: impl Fn(&mut AppView, f32) + Clone + 'static,
-    cx: &mut Cx,
-) -> Div {
-    let control = match control {
-        Control::Switch => Switch::new(id)
-            .small()
-            .checked(value != 0.0)
-            .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                set(this, f32::from(*on));
-                cx.notify();
-            }))
-            .into_any_element(),
-        Control::Range { min, max, step, unit } => {
-            let button = |name, label, to: f32, usable| {
-                let set = set.clone();
-                let id = SharedString::from(format!("{id}-{name}"));
-                Button::new(id).xsmall().outline().label(label).disabled(!usable).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        set(this, to.clamp(min, max));
-                        cx.notify();
-                    },
-                ))
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(button("less", "−", value - step, value > min))
-                .child(div().w(px(56.0)).text_center().child(format!("{value:.0} {unit}")))
-                .child(button("more", "+", value + step, value < max))
-                .into_any_element()
-        }
-    };
-    div().flex_none().flex().items_center().justify_between().text_xs().child(name.into()).child(control)
-}
-
-/// Tells the same control of different tracks, nodes and parameters apart.
-fn control_id(track: Track, node: usize, param: usize) -> usize {
-    (track as usize * 1000 + node) * 100 + param
+/// Tells the same control of different tracks and nodes apart.
+fn control_id(track: Track, node: usize) -> usize {
+    track as usize * 1000 + node
 }
 
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {

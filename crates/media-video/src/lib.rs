@@ -16,7 +16,7 @@ use std::ptr::NonNull;
 pub use panel::{Panel, PanelEvent, Sharer, Stream};
 use sleep_plugin::events;
 use sleep_plugin::loader::{InUse, Plugin, loaded};
-pub use sleep_plugin::panel::{Choice, Input, Item, Section, Values};
+pub use sleep_plugin::panel::Values;
 use sleep_plugin::video::{self, Pictures, Sink, Watch};
 pub use sleep_plugin::video::{Picture, ShareEvent, Shown};
 pub use sound::{App, Listen, Listener, Listening, SoundEvent};
@@ -174,6 +174,7 @@ mod tests {
     use sleep_plugin::loader;
     use sleep_plugin::panel::{self, Panel as _};
     use sleep_plugin::sharing::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
+    use sleep_plugin::ui::{Input, View, text};
     use sleep_plugin::video::{Request, Sharing, Video};
 
     use super::*;
@@ -195,8 +196,8 @@ mod tests {
     /// Shows the source that was clicked last, and remembers it.
     struct TestPanel(Values);
     impl panel::Panel for TestPanel {
-        fn view(&self) -> Vec<Section> {
-            vec![Section { title: self.0.get("source").cloned().unwrap_or_default(), items: vec![] }]
+        fn view(&self) -> Vec<View> {
+            vec![text(self.0.get("source").cloned().unwrap_or_default())]
         }
         fn input(&mut self, id: &str, input: Input) {
             assert!(input == Input::Click, "expected in this test");
@@ -297,8 +298,8 @@ mod tests {
             let (tx, events) = mpsc::channel();
             let panel = Sharer::of(plugin).unwrap().open(values, move |e| drop(tx.send(e)));
             let next = move || match events.recv_timeout(WAIT) {
-                Ok(PanelEvent::Shown { sections, stream, values }) => {
-                    Ok((sections[0].title.clone(), stream.map(|s| s.request.source), values))
+                Ok(PanelEvent::Shown { views, stream, values }) => {
+                    Ok((views[0].label().unwrap().to_owned(), stream.map(|s| s.request.source), values))
                 }
                 Ok(PanelEvent::Failed(e)) => Err(e),
                 Err(e) => panic!("no answer: {e}"),

@@ -60,6 +60,11 @@ pub fn directory() -> Result<PathBuf> {
     Ok(dirs::config_dir().context("no config directory")?.join("sleep").join("plugins"))
 }
 
+/// Where a plugin keeps files of its own. Reinstalling it leaves them alone.
+pub fn data(folder: &str) -> Result<PathBuf> {
+    Ok(dirs::config_dir().context("no config directory")?.join("sleep").join("files").join(folder))
+}
+
 /// A folder that contains a plugin.
 #[derive(Debug, PartialEq)]
 pub struct Installed {

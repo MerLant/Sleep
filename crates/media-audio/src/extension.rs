@@ -2,7 +2,6 @@
 //! loaded plugins.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::RwLock;
 
 use sleep_plugin::{Control, Node, Param, Place, Plugin, Track, loader};
@@ -26,8 +25,6 @@ pub struct Extension {
     pub place: Place,
     pub max_channels: u32,
     pub params: &'static [Param],
-    /// Extensions of the files the user can add; empty if it takes none.
-    pub file_types: &'static [&'static str],
     pub on_by_default: Option<Track>,
     /// Folder name of the plugin it came from.
     pub plugin: Option<&'static str>,
@@ -53,7 +50,6 @@ static BUILT_IN: [Extension; 3] = [
         place: Place::BeforeGate,
         max_channels: 1,
         params: &[],
-        file_types: &[],
         on_by_default: Some(Track::Microphone),
         plugin: None,
         make: Make::BuiltIn(|| Box::new(RnNoise::new())),
@@ -65,7 +61,6 @@ static BUILT_IN: [Extension; 3] = [
         place: Place::Anywhere,
         max_channels: 2,
         params: &[],
-        file_types: &[],
         on_by_default: Some(Track::Microphone),
         plugin: None,
         make: Make::BuiltIn(|| Box::new(Gate::default())),
@@ -82,7 +77,6 @@ static BUILT_IN: [Extension; 3] = [
             initial: 50.0,
             control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
         }],
-        file_types: &[],
         on_by_default: Some(Track::Voices),
         plugin: None,
         make: Make::BuiltIn(|| Box::new(Clarity::new())),
@@ -117,7 +111,6 @@ pub fn add_nodes(plugin: &'static loader::Plugin) -> Result<(), String> {
             place: described.place,
             max_channels: described.max_channels,
             params: described.params,
-            file_types: described.files.as_ref().map_or(&[], |f| f.types),
             on_by_default: described.on_by_default,
             plugin: Some(&plugin.folder),
             make: Make::Plugin(plugin, described),
@@ -139,16 +132,8 @@ impl Extension {
     }
 
     /// Every parameter's value in declared order.
-    pub(crate) fn values(&self, values: &Values) -> Vec<f32> {
+    pub fn values(&self, values: &Values) -> Vec<f32> {
         self.params.iter().map(|p| p.repair(values.get(p.id).copied())).collect()
-    }
-
-    /// Asks the plugin whether a file is of use to it. May be slow.
-    pub fn check_file(&self, path: &Path) -> Result<(), String> {
-        match &self.make {
-            Make::BuiltIn(_) => Ok(()),
-            Make::Plugin(plugin, described) => plugin::check_file(plugin, described, path),
-        }
     }
 
     pub(crate) fn is_built_in(&self) -> bool {

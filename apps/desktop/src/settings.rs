@@ -192,10 +192,10 @@ impl Settings {
         self.slots(track).iter().filter(runs).map(|s| Active { id: s.id.clone(), values: s.values.clone() }).collect()
     }
 
-    /// The extensions that run and take files from the user.
-    pub fn with_files(&self) -> Vec<&'static Extension> {
+    /// Whether an extension runs that plays something beside our voice.
+    pub fn plays_sounds(&self) -> bool {
         let on = self.extensions.iter().filter(|s| s.on);
-        on.filter_map(|s| self.usable(Track::Microphone, s)).filter(|e| !e.file_types.is_empty()).collect()
+        on.filter_map(|s| self.usable(Track::Microphone, s)).any(|e| e.place == Place::Beside)
     }
 
     /// On the wrong side of the gate, which should hear what the others hear.
@@ -207,10 +207,6 @@ impl Settings {
             Place::BeforeGate => index > gate,
             Place::Beside | Place::Anywhere => false,
         }
-    }
-
-    pub fn is_on(&self, id: &str) -> bool {
-        self.extensions.iter().any(|s| s.id == id && s.on)
     }
 
     fn read() -> Self {
@@ -282,7 +278,7 @@ mod tests {
         let s = parse("[[extensions]]\nid = \"loudness\"\non = true\n[[extensions]]\nid = \"gate\"\non = true");
         assert_eq!(ids(&s), ["loudness", "rn_noise", "clarity", "gate"]);
         // Its plugin is not loaded: the slot is kept, but does not run.
-        assert!(s.is_on("loudness"));
+        assert!(s.extensions[0].on);
         let active = s.active_extensions(Track::Microphone);
         assert_eq!(active.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["rn_noise", "gate"]);
     }

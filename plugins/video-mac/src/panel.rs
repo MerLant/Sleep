@@ -1,10 +1,13 @@
 //! What the user can set: the usual, and what only this plugin has.
 
-use sleep_plugin::Control;
-use sleep_plugin::panel::{self, Basics, Input, Item, Offer, RATES, SIZES, Section, Values};
+use sleep_plugin::panel::{self, Basics, Offer, RATES, SIZES, Values};
+use sleep_plugin::ui::{Input, View, param, section};
 use sleep_plugin::video::Request;
+use sleep_plugin::{Control, Param};
 
 const CURSOR: &str = "cursor";
+const SHOW_CURSOR: Param =
+    Param { id: CURSOR, name: "Показывать курсор", initial: 1.0, control: Control::Switch };
 
 /// It is, unless the user does not want that.
 pub fn shows_cursor(values: &Values) -> bool {
@@ -28,22 +31,16 @@ impl Panel {
 }
 
 impl panel::Panel for Panel {
-    fn view(&self) -> Vec<Section> {
+    fn view(&self) -> Vec<View> {
         let mut view = self.basics.view();
-        let cursor = Item::Param {
-            id: CURSOR.into(),
-            name: "Показывать курсор".into(),
-            value: f32::from(self.cursor),
-            control: Control::Switch,
-        };
-        view.push(Section { title: "Дополнительно".into(), items: vec![cursor] });
+        view.push(section("Дополнительно", [param(&SHOW_CURSOR, f32::from(self.cursor))]));
         view
     }
 
     fn input(&mut self, id: &str, input: Input) {
-        match (id, input) {
-            (CURSOR, Input::Value(value)) => self.cursor = value != 0.0,
-            _ => self.basics.input(id, input),
+        match input {
+            Input::Value(value) if id == CURSOR => self.cursor = value != 0.0,
+            input => self.basics.input(id, input),
         }
     }
 

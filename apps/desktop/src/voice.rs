@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use sleep_media_audio::{AudioEngine, AudioEvent, Player, ScreenEncoder};
+use sleep_media_audio::{AudioEngine, AudioEvent, Nodes, ScreenEncoder};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
 use sleep_media_video::{Listen, Listener, Listening, Share, ShareEvent, SoundEvent, Stream, Viewer};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, Turn, UserId};
@@ -170,8 +170,8 @@ impl Voice {
         }
     }
 
-    pub fn player(&self) -> Option<Player> {
-        self.audio.as_ref().map(AudioEngine::player)
+    pub fn nodes(&self) -> Option<Nodes> {
+        self.audio.as_ref().map(AudioEngine::nodes)
     }
 
     pub fn configure_audio(&self, settings: sleep_media_audio::Settings) {

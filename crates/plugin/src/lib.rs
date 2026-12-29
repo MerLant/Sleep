@@ -4,7 +4,8 @@
 //! The client's own nodes implement [`Node`]; so do those of plugins, which are
 //! libraries that say what they have with [`export!`]. Plugins that show screens
 //! are described in [`video`], what the user can set for that in [`panel`], and the
-//! sound of programs that goes with it in [`sound`].
+//! sound of programs that goes with it in [`sound`]. What plugins draw in the window
+//! is described in [`ui`].
 
 pub mod annexb;
 pub mod clock;
@@ -16,9 +17,11 @@ pub mod loader;
 pub mod panel;
 pub mod sharing;
 pub mod sound;
+pub mod ui;
 pub mod video;
 
-use std::path::{Path, PathBuf};
+use std::any::Any;
+use std::path::Path;
 
 /// File name of the library in a plugin's folder.
 pub const PLUGIN_FILE: &str = if cfg!(target_os = "macos") {
@@ -85,9 +88,8 @@ impl Block {
 }
 
 pub enum Event {
-    /// The user clicked one of the files kept for this node. Reading it takes
-    /// longer than the audio thread may wait: do that on another thread.
-    File(PathBuf),
+    /// From the plugin's [`Ui`](ui::Ui), by [`Client::message`](ui::Client::message).
+    Message(Box<dyn Any + Send>),
     /// Fall silent; also sent when the user mutes.
     Stop,
 }
@@ -105,7 +107,7 @@ pub trait Node: Send {
 }
 
 /// The kinds of sound that have a chain of nodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Track {
     /// The user's microphone, on its way to the others.
     Microphone,
@@ -157,15 +159,6 @@ impl Param {
     }
 }
 
-/// Files the user can add. The client keeps copies and shows a button for
-/// each; a click sends [`Event::File`].
-pub struct Files {
-    /// File name extensions, such as "wav".
-    pub types: &'static [&'static str],
-    /// Says why a file is of no use. Runs on any thread, may be slow.
-    pub check: fn(&Path) -> Result<(), String>,
-}
-
 /// A kind of node that a plugin offers; see [`export!`].
 pub struct Plugin {
     /// Unique among all plugins; never changes. Lower-case Latin letters,
@@ -179,7 +172,6 @@ pub struct Plugin {
     /// Where the node runs as soon as the user allows the plugin.
     pub on_by_default: Option<Track>,
     pub params: &'static [Param],
-    pub files: Option<Files>,
     /// Gets the plugin's folder. Runs on a thread of its own, may be slow.
     pub create: fn(&Path) -> Result<Box<dyn Node>, String>,
 }

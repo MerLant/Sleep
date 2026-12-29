@@ -25,6 +25,8 @@ pub struct Model {
     pub histories: HashMap<ChannelId, History>,
     pub speaking: HashSet<UserId>,
     pub unread: HashSet<ChannelId>,
+    /// Another one whenever messages may have changed.
+    pub revision: u64,
 }
 
 impl Model {
@@ -61,6 +63,7 @@ impl Model {
     /// Every event may arrive twice (snapshot plus queued changes), so all
     /// updates are idempotent.
     pub fn apply(&mut self, event: ServerEvent) {
+        self.revision += 1;
         match event {
             ServerEvent::Ready { me, users, channels, online, voice, .. } => {
                 self.me = Some(me);
@@ -138,6 +141,7 @@ impl Model {
 
     /// Merges a page of older (or the newest) messages.
     pub fn add_history(&mut self, channel: ChannelId, page: Vec<Message>) {
+        self.revision += 1;
         let h = self.histories.entry(channel).or_default();
         h.loading = false;
         h.loaded = true;

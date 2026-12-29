@@ -1,65 +1,24 @@
 //! What the user sets before their screen is shown. The plugin says what there is
-//! to see, and what is chosen; the client draws it, with a button to start.
+//! to see, as [elements](crate::ui), and what is chosen; the client draws it, with a
+//! button to start.
 //!
 //! [`Basics`] is what most plugins need: the source, the sound, the size and the
 //! frame rate. A plugin with more to offer keeps one and adds sections of its own.
 
 use std::collections::BTreeMap;
 
-use crate::Control;
 use crate::sound::{App, Listen, Sound};
+use crate::ui::{Color, Input, View, button, choice, column, note, section, text, wrap};
 use crate::video::{Request, Source};
 
 /// What a plugin wants to remember, by names of its own.
 pub type Values = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Section {
-    pub title: String,
-    pub items: Vec<Item>,
-}
-
-/// The `id` of whatever can be clicked comes back with the [`Input`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum Item {
-    Text(String),
-    /// Side by side. Which of them exclude each other is up to the plugin.
-    Options(Vec<Choice>),
-    /// One below the other: for many, or for long names.
-    List(Vec<Choice>),
-    /// A switch or a number.
-    Param {
-        id: String,
-        name: String,
-        value: f32,
-        control: Control,
-    },
-    Button {
-        id: String,
-        label: String,
-        enabled: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Choice {
-    pub id: String,
-    pub label: String,
-    pub chosen: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Input {
-    /// A choice or a button was clicked.
-    Click,
-    /// A param was changed.
-    Value(f32),
-}
-
 /// Lives while the user looks at it, on a thread of its own: everything here may be
 /// slow. All of it is asked anew after every input.
 pub trait Panel: Send {
-    fn view(&self) -> Vec<Section>;
+    /// One below the other. What [grows](View::grow) takes the room that is left.
+    fn view(&self) -> Vec<View>;
     fn input(&mut self, id: &str, input: Input);
     /// What would be shown now. `None` while something is missing.
     fn request(&self) -> Option<Request>;
@@ -151,55 +110,52 @@ impl Basics {
         self.listen = (!ids.is_empty()).then_some(Listen::Apps(ids));
     }
 
-    fn sound(&self) -> Section {
+    fn sound(&self) -> View {
         let mut items = vec![];
         if self.offer.sound.is_some() {
             let everything = self.listen == Some(Listen::Everything);
-            items.push(Item::Options(vec![
+            items.push(wrap([
                 choice("sound:none", "Без звука", self.listen.is_none()),
                 choice("sound:all", "Весь компьютер, кроме Sleep", everything),
             ]));
             if !self.apps.is_empty() {
                 let on = |id| matches!(&self.listen, Some(Listen::Apps(ids)) if ids.contains(id));
                 let apps = self.apps.iter().map(|a| choice(format!("app:{}", a.id), &a.name, on(&a.id)));
-                items.push(Item::Text("Или одна или несколько программ:".into()));
-                items.push(Item::Options(apps.collect()));
+                items.push(note("Или одна или несколько программ:"));
+                items.push(wrap(apps).max_height(150.0).scroll());
             }
-            items.extend(self.failed[1].iter().map(|e| Item::Text(format!("Программы не найдены: {e}"))));
+            items.extend(self.failed[1].iter().map(|e| note(format!("Программы не найдены: {e}"))));
         } else {
-            items.push(Item::Text("Этот плагин не умеет передавать звук".into()));
+            items.push(note("Этот плагин не умеет передавать звук"));
         }
-        Section { title: "Звук".into(), items }
+        section("Звук", items)
+    }
+
+    fn source(&self, source: &Source) -> View {
+        let row = text(&source.title).cut().paddings(12.0, 4.0).radius(6.0).id(format!("source:{}", source.id));
+        if self.source.as_ref() == Some(&source.id) { row.background(Color::Raised).color(Color::Moon) } else { row }
     }
 }
 
-fn choice(id: impl Into<String>, label: &str, chosen: bool) -> Choice {
-    Choice { id: id.into(), label: label.into(), chosen }
-}
-
 impl Panel for Basics {
-    fn view(&self) -> Vec<Section> {
-        let is_chosen = |s: &Source| self.source.as_ref() == Some(&s.id);
-        let sources = self.sources.iter().map(|s| choice(format!("source:{}", s.id), &s.title, is_chosen(s)));
-        let mut what = vec![match &self.failed[0] {
-            Some(e) => Item::Text(format!("Нет доступа к захвату экрана: {e}")),
-            None if self.sources.is_empty() => Item::Text("Показать нечего".into()),
-            None => Item::List(sources.collect()),
-        }];
-        what.push(Item::Button { id: "look".into(), label: "Обновить список".into(), enabled: true });
+    fn view(&self) -> Vec<View> {
+        let look = wrap([button("look", "Обновить список").small()]);
+        let what = "Экран или окно";
+        let what = match &self.failed[0] {
+            Some(e) => section(what, [note(format!("Нет доступа к захвату экрана: {e}")), look]),
+            None if self.sources.is_empty() => section(what, [note("Показать нечего"), look]),
+            None => {
+                let sources = column(self.sources.iter().map(|s| self.source(s))).gap(0.0);
+                section(what, [sources.grow().scroll(), look]).grow().min_height(170.0)
+            }
+        };
         let sizes = self.offer.sizes.iter().enumerate();
         let rates = self.offer.rates.iter().enumerate();
-        let quality = vec![
-            Item::Options(sizes.map(|(i, (name, _))| choice(format!("size:{i}"), name, i == self.size)).collect()),
-            Item::Options(
-                rates.map(|(i, r)| choice(format!("rate:{i}"), &format!("{r} к/с"), i == self.rate)).collect(),
-            ),
+        let quality = [
+            wrap(sizes.map(|(i, (name, _))| choice(format!("size:{i}"), *name, i == self.size))),
+            wrap(rates.map(|(i, r)| choice(format!("rate:{i}"), format!("{r} к/с"), i == self.rate))),
         ];
-        vec![
-            Section { title: "Экран или окно".into(), items: what },
-            self.sound(),
-            Section { title: "Качество".into(), items: quality },
-        ]
+        vec![what, self.sound(), section("Качество", quality)]
     }
 
     fn input(&mut self, id: &str, _: Input) {

@@ -5,7 +5,8 @@ use std::sync::mpsc::{Sender, channel};
 
 use sleep_plugin::events::Listener as Events;
 use sleep_plugin::loader::{InUse, Plugin, loaded};
-use sleep_plugin::panel::{Input, Section, Values};
+use sleep_plugin::panel::Values;
+use sleep_plugin::ui::{Input, View};
 use sleep_plugin::video::{Request, Sharing};
 
 use crate::{Listen, Listener};
@@ -43,7 +44,7 @@ impl Stream {
 
 pub enum PanelEvent {
     /// How it looks now, what would be shown, and what is to be remembered.
-    Shown { sections: Vec<Section>, stream: Option<Stream>, values: Values },
+    Shown { views: Vec<View>, stream: Option<Stream>, values: Values },
     /// It is of no use any more.
     Failed(String),
 }
@@ -79,7 +80,7 @@ impl Sharer {
             loop {
                 let shown = plugin.run(|| {
                     let stream = panel.request().and_then(|request| Stream::new(plugin, request));
-                    Ok(PanelEvent::Shown { sections: panel.view(), stream, values: panel.values() })
+                    Ok(PanelEvent::Shown { views: panel.view(), stream, values: panel.values() })
                 });
                 let failed = shown.is_err();
                 events.send(shown.unwrap_or_else(PanelEvent::Failed));

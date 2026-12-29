@@ -1,7 +1,7 @@
 //! The user's chain of nodes for one track: the microphone or a received voice.
 
+use std::any::Any;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, TryRecvError};
 
 use sleep_plugin::{Block, Event, Node};
@@ -125,9 +125,10 @@ impl Pipeline {
         }
     }
 
-    pub fn open_file(&mut self, id: &str, path: PathBuf) {
+    /// Lost if the node is off or still loading.
+    pub fn message(&mut self, id: &str, message: Box<dyn Any + Send>) {
         if let Some(slot) = self.slots.iter_mut().find(|s| s.extension.id == id) {
-            slot.event(Event::File(path));
+            slot.event(Event::Message(message));
         }
     }
 
@@ -208,7 +209,7 @@ mod tests {
         crate::testing::install();
         for (order, sent) in [([GATE, BEEPER], true), ([BEEPER, GATE], false)] {
             let mut p = Pipeline::new(&active(&order)).ready();
-            p.open_file(BEEPER, "/0-1".into());
+            p.message(BEEPER, Box::new("0-1"));
             assert_eq!(p.process(&[0.0; CHUNK], |e| panic!("{e}")).has(Block::ACTIVE), sent);
         }
         // Without a gate the microphone is always open.
@@ -227,7 +228,7 @@ mod tests {
     #[test]
     fn changes_do_not_interrupt_a_clip() {
         let mut p = Pipeline::new(&[beeper(40.0, 1.0)]).ready();
-        p.open_file(BEEPER, "/0-2".into());
+        p.message(BEEPER, Box::new("0-2"));
         let mut order = active(&[RNNOISE]);
         order.push(beeper(10.0, 1.0));
         p.configure(&order);
@@ -238,7 +239,7 @@ mod tests {
     fn the_user_hears_every_sample_once() {
         for monitor in [0.0, 1.0] {
             let mut p = Pipeline::new(&[beeper(50.0, monitor)]).ready();
-            p.open_file(BEEPER, "/0-20".into());
+            p.message(BEEPER, Box::new("0-20"));
             let (mut queue, mut heard) = (Monitor::default(), 0.0);
             for _ in 0..40 {
                 queue.push(&p.process(&[0.0; CHUNK], |e| panic!("{e}")));
@@ -287,7 +288,7 @@ mod tests {
     #[test]
     fn tracks_do_not_share_nodes() {
         let mut tracks = [(); 2].map(|()| Pipeline::new(&[beeper(50.0, 0.0)]).ready());
-        tracks[0].open_file(BEEPER, "/0-1".into());
+        tracks[0].message(BEEPER, Box::new("0-1"));
         let heard = tracks.map(|mut p| p.process(&[0.0; CHUNK], |e| panic!("{e}")).samples[0][0]);
         assert_eq!(heard, [0.5, 0.0]);
     }

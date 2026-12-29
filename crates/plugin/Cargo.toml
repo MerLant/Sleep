@@ -17,6 +17,11 @@ libloading = { workspace = true, optional = true }
 name = "gain"
 crate-type = ["cdylib"]
 
+# Draws in every region of the window.
+[[example]]
+name = "paint"
+crate-type = ["cdylib"]
+
 [[test]]
 name = "library"
 required-features = ["loader"]

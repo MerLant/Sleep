@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sleep_plugin::events::Listener;
+use sleep_plugin::ui::{App, Client, Input, Place, Setup};
 use sleep_plugin::{Block, CHUNK, PLUGIN_FILE, loader};
 
 /// Cargo builds the examples together with the tests.
@@ -12,11 +14,36 @@ fn example(name: &str) -> PathBuf {
     places.find(|path| path.is_file()).expect("cargo builds it")
 }
 
+/// Puts it into a folder of its own, as if the user had installed it.
+fn install(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sleep-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(example(name), dir.join(PLUGIN_FILE)).unwrap();
+    dir
+}
+
+#[test]
+fn a_plugin_that_only_draws_is_loaded() {
+    let dir = install("paint");
+    let plugin = loader::load(&dir).unwrap();
+    let listener = Listener::new(|_| {});
+    let setup = Setup { directory: dir.clone(), data: dir.clone(), client: Client::new(listener.events()) };
+    let mut ui = plugin.run(|| (plugin.exports.ui.unwrap())(setup)).unwrap();
+    let page = |parts: Vec<sleep_plugin::ui::Part>| {
+        parts.into_iter().find(|p| matches!(p.place, Place::Page { .. })).unwrap().view
+    };
+    let before = page(plugin.run(|| Ok(ui.view(&App::default()))).unwrap());
+    plugin.tell(|| ui.input("size", Input::Value(20.0), &App::default()));
+    // What was made by the library outlives the call, and is freed here.
+    assert!(before != page(plugin.run(|| Ok(ui.view(&App::default()))).unwrap()));
+    drop(before);
+    plugin.tell(|| drop(ui));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_library_is_loaded_and_its_panics_stay_inside() {
-    let dir = std::env::temp_dir().join(format!("sleep-plugin-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(example("gain"), dir.join(PLUGIN_FILE)).unwrap();
+    let dir = install("gain");
     let plugin = loader::load(&dir).unwrap();
     assert!(std::ptr::eq(plugin, loader::load(&dir).unwrap()));
     assert!(loader::is_in_memory(&plugin.folder));

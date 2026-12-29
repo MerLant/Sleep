@@ -10,7 +10,6 @@ sleep_plugin::export! {
         place: Place::Anywhere,
         max_channels: 2,
         on_by_default: None,
-        files: None,
         params: &[Param {
             id: "gain",
             name: "Усиление",

@@ -31,7 +31,6 @@ sleep_plugin::export! {
             place: Place::BeforeGate,
             max_channels: 1,
             on_by_default: None,
-            files: None,
             params: &[],
             create: |directory| Ok(Box::new(Denoiser::new(directory)?)),
         },
@@ -42,7 +41,6 @@ sleep_plugin::export! {
             place: Place::Anywhere,
             max_channels: 1,
             on_by_default: None,
-            files: None,
             params: &[Param {
                 id: "target",
                 name: "Целевая громкость",

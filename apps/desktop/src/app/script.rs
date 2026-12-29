@@ -1,12 +1,17 @@
 //! Debug builds only: `SLEEP_SCRIPT="join,watch,settings"` performs UI actions
-//! one after another, two seconds apart, through the handlers buttons use.
+//! one after another, through the handlers buttons use. They are two seconds apart, or
+//! `SLEEP_SCRIPT_PAUSE` milliseconds.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui::{Context, ExternalPaths, FileDropEvent, PlatformInput, Window};
-use sleep_media_audio::{Extension, Track};
-use sleep_media_video::{Input, Item, Sharer};
+use gpui::{
+    Context, ExternalPaths, FileDropEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    Window,
+};
+use sleep_media_audio::Track;
+use sleep_media_video::Sharer;
+use sleep_plugin::ui::{Input, View};
 use sleep_protocol::ChannelKind;
 
 use super::{AppView, Center};
@@ -15,9 +20,10 @@ use crate::settings::Heard;
 
 pub fn start(window: &Window, cx: &mut Context<AppView>) {
     let Ok(script) = std::env::var("SLEEP_SCRIPT") else { return };
+    let pause = std::env::var("SLEEP_SCRIPT_PAUSE").ok().and_then(|p| p.parse().ok()).unwrap_or(2000);
     cx.spawn_in(window, async move |this, cx| {
         for step in script.split(',') {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            cx.background_executor().timer(Duration::from_millis(pause)).await;
             tracing::info!("script: {step}");
             let _ = this.update_in(cx, |this, window, cx| {
                 this.step(step, window, cx);
@@ -47,32 +53,36 @@ impl AppView {
             ("unwatch", _) => self.stop_watching(cx),
             ("picker", _) => self.toggle_share(),
             ("share", _) => self.start_share(),
-            // `sharer:video-mac` opens the panel of this plugin. There, `click:Без звука`
-            // clicks the first thing whose name begins so, and `set:cursor=0` sets a value.
+            // `sharer:video-mac` opens the panel of this plugin.
             ("sharer", folder) => {
                 if let Some(sharer) = Sharer::all(&self.settings.plugins).into_iter().find(|s| s.plugin() == folder) {
                     self.open_picker(sharer);
                 }
             }
+            // Things of plugins: `click:Без звука` clicks the first one whose name begins
+            // so, and `set:cursor=0` or `type:name=text` changes the one with this id.
             ("click", name) => {
-                let Some(picker) = &self.picker else { return };
-                let items = picker.sections.iter().flatten().flat_map(|s| &s.items);
-                let ids = items.flat_map(|item| match item {
-                    Item::Options(choices) | Item::List(choices) => {
-                        choices.iter().map(|c| (c.id.clone(), c.label.as_str())).collect()
-                    }
-                    Item::Button { id, label, .. } => vec![(id.clone(), label.as_str())],
-                    Item::Text(_) | Item::Param { .. } => vec![],
+                let found = self.plugin_views().into_iter().find_map(|(owner, view)| {
+                    let id = view.find(|text| text.starts_with(name))?;
+                    Some((owner, id.to_owned()))
                 });
-                if let Some((id, _)) = { ids }.find(|(_, label)| label.starts_with(name)) {
-                    picker.panel.input(id, Input::Click);
+                if let Some((owner, id)) = found {
+                    self.view_input(owner, &id, Input::Click);
                 }
             }
-            ("set", to) => {
-                if let (Some(picker), Some((id, value))) = (&self.picker, to.split_once('='))
-                    && let Ok(value) = value.parse()
-                {
-                    picker.panel.input(id, Input::Value(value));
+            ("set" | "type", to) => {
+                let Some((id, value)) = to.split_once('=') else { return };
+                let input = match value.parse() {
+                    Ok(value) if step.starts_with("set") => Input::Value(value),
+                    _ => Input::Text(value.to_owned()),
+                };
+                let has = |view: &View| {
+                    let mut has = false;
+                    view.walk(&mut |v| has |= v.id.as_deref() == Some(id));
+                    has
+                };
+                if let Some((owner, _)) = self.plugin_views().into_iter().find(|(_, view)| has(view)) {
+                    self.view_input(owner, id, input);
                 }
             }
             // Of the watched screen.
@@ -113,7 +123,30 @@ impl AppView {
             }
             // Twice in a row, like the button: the first click shows the warning.
             ("plugin", name) => self.allow_plugin(name.to_owned(), cx),
-            ("plugin-off", name) => self.forbid_plugin(name),
+            ("plugin-off", name) => self.forbid_plugin(name, cx),
+            // `mouse:100x300-400x500` presses the button at the first point and lets it go at
+            // the last one; with one point it is a click.
+            ("mouse", points) => {
+                let point = |p: &str| {
+                    let (x, y) = p.split_once('x')?;
+                    Some(gpui::point(gpui::px(x.parse().ok()?), gpui::px(y.parse().ok()?)))
+                };
+                let points: Vec<_> = points.split('-').filter_map(point).collect();
+                window.defer(cx, move |window, cx| {
+                    let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return };
+                    let button = MouseButton::Left;
+                    let moved = |position| MouseMoveEvent { position, pressed_button: None, ..Default::default() };
+                    let held = |position| MouseMoveEvent { pressed_button: Some(button), ..moved(position) };
+                    let down = MouseDownEvent { button, position: first, click_count: 1, ..Default::default() };
+                    let up = MouseUpEvent { button, position: last, click_count: 1, ..Default::default() };
+                    window.dispatch_event(PlatformInput::MouseMove(moved(first)), cx);
+                    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                    for position in points {
+                        window.dispatch_event(PlatformInput::MouseMove(held(position)), cx);
+                    }
+                    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+                });
+            }
             // Drops a file onto the window; `accept` agrees to install it.
             ("drop", path) => {
                 let position = window.viewport_size().center();
@@ -128,19 +161,6 @@ impl AppView {
             ("accept", _) => self.accept_plugin(cx),
             ("restart", _) => cx.restart(),
             ("quit", _) => cx.quit(),
-            // `files:soundpad` opens its files, `file:soundpad/a.mp3` clicks one.
-            ("files", id) => {
-                if let Some(extension) = Extension::find(id) {
-                    self.toggle_files(extension);
-                }
-            }
-            ("file", path) => {
-                if let Some((extension, name)) =
-                    path.split_once('/').and_then(|(id, name)| Some((Extension::find(id)?, name)))
-                {
-                    self.backend.send(Command::OpenFile(extension, name.to_owned()));
-                }
-            }
             ("content", _) => self.center = Center::Content,
             ("mute", _) => self.toggle_muted(),
             ("invite", _) => self.backend.send(Command::CreateInvite),

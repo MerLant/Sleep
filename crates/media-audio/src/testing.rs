@@ -4,15 +4,15 @@ use std::path::Path;
 use std::sync::Once;
 
 use sleep_plugin::export::Exports;
-use sleep_plugin::{Block, Control, Event, Files, Node, Param, Place, Plugin, Track, loader};
+use sleep_plugin::{Block, Control, Event, Node, Param, Place, Plugin, Track, loader};
 
 use crate::CHUNK;
 use crate::extension::{Active, add_nodes};
 
 pub const BEEPER: &str = "beeper";
 
-/// A "file" is a name like `/440-50`: 50 blocks of a 440 Hz tone. 0 Hz gives a
-/// constant signal. It replaces the voice; `/440-50-beside` leaves the voice alone.
+/// A message is a text like `440-50`: 50 blocks of a 440 Hz tone. 0 Hz gives a
+/// constant signal. It replaces the voice; `440-50-beside` leaves the voice alone.
 #[derive(Default)]
 struct Beeper {
     hz: f32,
@@ -30,8 +30,8 @@ impl Node for Beeper {
 
     fn event(&mut self, event: Event) {
         self.left = 0;
-        if let Event::File(path) = event {
-            let name = path.file_name().unwrap().to_str().unwrap();
+        if let Event::Message(message) = event {
+            let name = *message.downcast::<&str>().unwrap();
             self.beside = name.ends_with("-beside");
             let (hz, blocks) = name.trim_end_matches("-beside").split_once('-').unwrap();
             (self.hz, self.left, self.phase) = (hz.parse().unwrap(), blocks.parse().unwrap(), 0);
@@ -80,10 +80,6 @@ static PLUGINS: &[Plugin] = &[Plugin {
         },
         Param { id: "monitor", name: "", initial: 1.0, control: Control::Switch },
     ],
-    files: Some(Files {
-        types: &["beep", "boop"],
-        check: |path| if path == Path::new("/good") { Ok(()) } else { Err("плохой файл".into()) },
-    }),
     create: |_| Ok(Box::<Beeper>::default()),
 }];
 

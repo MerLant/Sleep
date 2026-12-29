@@ -1,6 +1,6 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -98,8 +98,7 @@ enum Control {
     Remove(i64),
     Screen { time: u64, data: Arc<[u8]> },
     ScreenStop,
-    OpenFile { id: String, path: PathBuf },
-    StopSounds,
+    Message { id: String, message: Box<dyn Any + Send> },
     Stop,
 }
 
@@ -145,8 +144,8 @@ impl AudioEngine {
         let _ = self.control.send(Control::ScreenStop);
     }
 
-    pub fn player(&self) -> Player {
-        Player(self.control.clone())
+    pub fn nodes(&self) -> Nodes {
+        Nodes(self.control.clone())
     }
 
     pub fn remove(&self, source: i64) {
@@ -154,19 +153,15 @@ impl AudioEngine {
     }
 }
 
-/// Starts sounds in the engine it came from; cheap to clone.
+/// Reaches the nodes of the engine it came from; cheap to clone.
 #[derive(Clone)]
-pub struct Player(mpsc::Sender<Control>);
+pub struct Nodes(mpsc::Sender<Control>);
 
-impl Player {
-    /// Hands a file to an extension. Ignored while the extension is off or
-    /// the user is muted.
-    pub fn open_file(&self, id: &str, path: PathBuf) {
-        let _ = self.0.send(Control::OpenFile { id: id.into(), path });
-    }
-
-    pub fn stop(&self) {
-        let _ = self.0.send(Control::StopSounds);
+impl Nodes {
+    /// Hands something to an extension of the microphone. Ignored while the
+    /// extension is off or the user is muted.
+    pub fn message(&self, id: String, message: Box<dyn Any + Send>) {
+        let _ = self.0.send(Control::Message { id, message });
     }
 }
 
@@ -533,12 +528,11 @@ impl Worker {
                 }
             }
             Control::ScreenStop => self.screen = None,
-            Control::OpenFile { id, path } => {
+            Control::Message { id, message } => {
                 if !self.settings.muted {
-                    self.uplink.pipeline.open_file(&id, path);
+                    self.uplink.pipeline.message(&id, message);
                 }
             }
-            Control::StopSounds => self.uplink.stop(),
             Control::Stop => {}
         }
         false
@@ -723,7 +717,7 @@ mod tests {
         for v in &mut voices {
             v.pipeline = std::mem::replace(&mut v.pipeline, Pipeline::new(&[])).ready();
         }
-        voices[0].pipeline.open_file(BEEPER, "/0-1000".into());
+        voices[0].pipeline.message(BEEPER, Box::new("0-1000"));
         let [first, second] = voices.each_mut().map(|v| hear(v, &packets, 200));
         assert!(second.iter().all(|s| s.abs() < 1e-3));
         // Sounds while the voice is there, and for the tail after it.
@@ -799,10 +793,10 @@ mod tests {
         Settings { extensions: vec![gate, beeper(level, 1.0)], muted, ..Settings::default() }
     }
 
-    fn beeping(level: f32, file: &str) -> Uplink {
+    fn beeping(level: f32, file: &'static str) -> Uplink {
         let mut uplink = Uplink::new(&with_beeper(level, false)).unwrap();
         uplink.pipeline = uplink.pipeline.ready();
-        uplink.pipeline.open_file(BEEPER, file.into());
+        uplink.pipeline.message(BEEPER, Box::new(file));
         uplink
     }
 
@@ -810,7 +804,7 @@ mod tests {
     /// clip and only the clip.
     #[test]
     fn a_sound_is_sent_without_speech_and_without_microphone_noise() {
-        let mut uplink = beeping(0.0, "/0-100-beside");
+        let mut uplink = beeping(0.0, "0-100-beside");
         let (mut packets, mut speaking) = (vec![], vec![]);
         let mut seed = 1u32;
         for _ in 0..200 {
@@ -837,7 +831,7 @@ mod tests {
 
     #[test]
     fn a_sound_arrives_at_its_own_pitch_and_level() {
-        let mut uplink = beeping(30.0, "/440-100-beside");
+        let mut uplink = beeping(30.0, "440-100-beside");
         let mut decoder = Decoder::new(SAMPLE_RATE, Channels::Mono).unwrap();
         let mut heard = vec![];
         for _ in 0..100 {
@@ -859,7 +853,7 @@ mod tests {
 
     #[test]
     fn muting_silences_sounds() {
-        let mut uplink = beeping(30.0, "/440-100-beside");
+        let mut uplink = beeping(30.0, "440-100-beside");
         uplink.configure(&with_beeper(30.0, true));
         let mut sent = 0;
         for _ in 0..20 {

@@ -1,12 +1,14 @@
 //! The window: state, input handling and event processing. Layout is in
 //! [`view`].
 
+mod plugin_ui;
 #[cfg(debug_assertions)]
 mod script;
 mod view;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,11 +18,13 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
-use sleep_media_audio::{Extension, Param, Track};
-use sleep_media_video::{Panel, PanelEvent, Picture, Section, Sharer, Stream, Viewer, Watcher};
+use sleep_media_audio::{Extension, Track};
+use sleep_media_video::{Panel, PanelEvent, Picture, Sharer, Stream, Viewer, Watcher};
+use sleep_plugin::ui::View;
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use self::plugin_ui::PluginUi;
 use crate::backend::{Backend, Command, Credentials, Screen, Update};
 use crate::model::Model;
 use crate::plugins;
@@ -43,8 +47,8 @@ enum Center {
     People,
     Settings,
     SharePicker,
-    /// The files of the extension with this id.
-    Files(&'static str),
+    /// A page of the plugin with this folder.
+    Page(&'static str),
 }
 
 struct Fields {
@@ -66,7 +70,7 @@ struct VoiceUi {
 struct Picker {
     panel: Panel,
     /// `None` until the plugin is ready.
-    sections: Option<Vec<Section>>,
+    views: Option<Vec<Rc<View>>>,
     /// What would be shown now.
     stream: Option<Stream>,
     failed: Option<String>,
@@ -129,9 +133,7 @@ pub struct AppView {
     /// The texture of the picture, if we draw it.
     image: Option<Arc<gpui::RenderImage>>,
     devices: (Vec<String>, Vec<String>),
-    files: Vec<String>,
-    /// First click on a sound's bin; the second one deletes.
-    removing: Option<String>,
+    plugin_ui: PluginUi,
     /// Folders with a plugin, allowed to run or not.
     plugins: Vec<plugins::Installed>,
     /// The plugin whose warning is shown; the next click allows it.
@@ -268,8 +270,7 @@ impl AppView {
             screen: Screen::default(),
             image: None,
             devices: (vec![], vec![]),
-            files: vec![],
-            removing: None,
+            plugin_ui: PluginUi::default(),
             plugins: vec![],
             trusting: None,
             offers: VecDeque::new(),
@@ -283,6 +284,7 @@ impl AppView {
         if !notices.is_empty() {
             view.notify(notices.join("\n"), cx);
         }
+        view.sync_plugins(cx);
         view
     }
 
@@ -348,12 +350,8 @@ impl AppView {
                 }
             }
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
-            Update::Files(extension, files) => {
-                if self.center == Center::Files(extension.id) {
-                    self.files = files;
-                }
-            }
             Update::Panel(plugin, event) => self.panel_event(plugin, event),
+            Update::PluginUi(plugin, event) => self.plugin_event(plugin, event, cx),
             Update::Sharing(sharing) => {
                 if let Some(v) = &mut self.voice {
                     v.sharing = sharing;
@@ -654,21 +652,22 @@ impl AppView {
     fn open_picker(&mut self, sharer: Sharer) {
         let values = self.settings.sharing.get(sharer.plugin()).cloned().unwrap_or_default();
         let panel = sharer.open(values, self.backend.on_panel(sharer.plugin()));
-        self.picker = Some(Picker { panel, sections: None, stream: None, failed: None });
+        self.picker = Some(Picker { panel, views: None, stream: None, failed: None });
     }
 
     fn panel_event(&mut self, plugin: &str, event: PanelEvent) {
         let Some(picker) = self.picker.as_mut().filter(|p| p.panel.plugin() == plugin) else { return };
         match event {
-            PanelEvent::Shown { sections, stream, values } => {
-                (picker.sections, picker.stream) = (Some(sections), stream);
+            PanelEvent::Shown { views, stream, values } => {
+                (picker.views, picker.stream) = (Some(views.into_iter().map(Rc::new).collect()), stream);
                 if self.settings.sharing.get(plugin) != Some(&values) {
                     self.settings.sharing.insert(plugin.to_owned(), values);
                     self.save_settings();
                 }
             }
-            PanelEvent::Failed(e) => (picker.sections, picker.stream, picker.failed) = (None, None, Some(e)),
+            PanelEvent::Failed(e) => (picker.views, picker.stream, picker.failed) = (None, None, Some(e)),
         }
+        self.plugin_ui.changed();
     }
 
     fn start_share(&mut self) {
@@ -774,8 +773,11 @@ impl AppView {
         self.save_settings();
     }
 
-    fn set_value(&mut self, track: Track, index: usize, param: &Param, value: f32) {
-        let values = &mut self.settings.slots_mut(track)[index].values;
+    fn set_value(&mut self, track: Track, index: usize, param: &str, value: f32) {
+        let Some(slot) = self.settings.slots_mut(track).get_mut(index) else { return };
+        let params = Extension::find(&slot.id).map_or(&[][..], |e| e.params);
+        let Some(param) = params.iter().find(|p| p.id == param) else { return };
+        let values = &mut slot.values;
         values.insert(param.id.into(), param.repair(Some(value)));
         self.save_settings();
     }
@@ -799,6 +801,7 @@ impl AppView {
                 self.settings.plugins.push(name);
                 self.settings.complete_extensions();
                 self.save_settings();
+                self.sync_plugins(cx);
             }
             Err(e) => self.notify(format!("Плагин «{name}» не загрузился: {e}"), cx),
         }
@@ -880,10 +883,11 @@ impl AppView {
         .detach();
     }
 
-    /// Its nodes stop at once; the library stays in memory until exit.
-    fn forbid_plugin(&mut self, name: &str) {
+    /// Its nodes and its UI stop at once; the library stays in memory until exit.
+    fn forbid_plugin(&mut self, name: &str, cx: &mut Context<Self>) {
         self.settings.plugins.retain(|p| p != name);
         self.save_settings();
+        self.sync_plugins(cx);
     }
 
     fn open_plugins_folder(&mut self, cx: &mut Context<Self>) {
@@ -894,44 +898,6 @@ impl AppView {
         match opened {
             Ok(dir) => cx.open_with_system(&dir),
             Err(e) => self.notify(format!("Папка плагинов: {e}"), cx),
-        }
-    }
-
-    // ---- files of extensions ----
-
-    fn toggle_files(&mut self, extension: &'static Extension) {
-        self.removing = None;
-        if self.center == Center::Files(extension.id) {
-            self.center = Center::Content;
-        } else {
-            self.center = Center::Files(extension.id);
-            self.files.clear();
-            self.backend.send(Command::ListFiles(extension));
-        }
-    }
-
-    fn add_files(&mut self, extension: &'static Extension, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Добавить".into()),
-        });
-        let backend = self.backend.clone();
-        cx.spawn(async move |_, _| {
-            if let Ok(Ok(Some(files))) = chosen.await {
-                backend.send(Command::AddFiles(extension, files));
-            }
-        })
-        .detach();
-    }
-
-    fn remove_file(&mut self, extension: &'static Extension, name: String) {
-        if self.removing.as_ref() == Some(&name) {
-            self.removing = None;
-            self.backend.send(Command::RemoveFile(extension, name));
-        } else {
-            self.removing = Some(name);
         }
     }
 

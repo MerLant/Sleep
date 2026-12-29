@@ -24,7 +24,7 @@ mod screen;
 mod testing;
 
 pub use device::{input_devices, output_devices};
-pub use engine::{AudioEngine, AudioEvent, Gains, Player, Settings};
+pub use engine::{AudioEngine, AudioEvent, Gains, Nodes, Settings};
 pub use extension::{Active, CLARITY, Extension, GATE, RNNOISE, Values, add_nodes, extensions};
 pub use screen::ScreenEncoder;
 pub use sleep_plugin::{Control, Param, Place, Track};

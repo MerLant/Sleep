@@ -1,8 +1,8 @@
 //! Everything that is not UI, on its own tokio runtime. The UI sends
 //! [`Command`]s and receives [`Update`]s; neither side ever waits.
 
+use std::any::Any;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::{Extension, Track};
+use sleep_media_audio::Track;
 use sleep_media_core::{PeerEvent, local_ip_towards};
 use sleep_media_video::{PanelEvent, Picture, Shown, Stream, Viewer};
 use sleep_protocol::*;
@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::files;
+use crate::plugin_ui::UiEvent;
 use crate::settings::{self, Heard, Settings};
 use crate::voice::Voice;
 
@@ -68,12 +68,11 @@ pub enum Command {
     /// The viewer is part of the window, if that can show it.
     Watch(Option<(UserId, Viewer)>),
     Configure(Settings),
-    ListFiles(&'static Extension),
-    AddFiles(&'static Extension, Vec<PathBuf>),
-    RemoveFile(&'static Extension, String),
-    /// Hands a file to its extension.
-    OpenFile(&'static Extension, String),
-    StopSounds,
+    /// From a plugin to its node for the microphone.
+    Message {
+        node: String,
+        message: Box<dyn Any + Send>,
+    },
 }
 
 pub enum Update {
@@ -97,12 +96,12 @@ pub enum Update {
     },
     /// From where the user chooses what to show, in the plugin with this folder.
     Panel(&'static str, PanelEvent),
+    /// What the plugin with this folder draws in the window, or wants.
+    PluginUi(&'static str, UiEvent),
     Devices {
         inputs: Vec<String>,
         outputs: Vec<String>,
     },
-    /// Names of the files kept for an extension.
-    Files(&'static Extension, Vec<String>),
     Sharing(bool),
     ShareEnded(String),
     /// Somebody's screen can no longer be shown.
@@ -152,6 +151,12 @@ impl Backend {
     pub fn on_panel(&self, plugin: &'static str) -> impl FnMut(PanelEvent) + Send + 'static {
         let updates = self.updates.clone();
         move |event| drop(updates.send(Update::Panel(plugin, event)))
+    }
+
+    /// Passes on what the plugin draws, or wants.
+    pub fn on_plugin_ui(&self, plugin: &'static str) -> impl FnMut(UiEvent) + Send + 'static {
+        let updates = self.updates.clone();
+        move |event| drop(updates.send(Update::PluginUi(plugin, event)))
     }
 
     /// Passes on what a viewer of this user's screen reports. Pictures are left in
@@ -468,40 +473,9 @@ impl Actor {
                 }
                 self.apply_audio();
             }
-            Command::ListFiles(extension) => self.files(extension, |_| Ok(())),
-            Command::AddFiles(extension, new) => self.files(extension, move |dir| {
-                // One bad file must not hold up the others.
-                let mut failed = vec![];
-                for file in new {
-                    if let Err(e) = files::add(dir, extension.file_types, &file, |f| extension.check_file(f)) {
-                        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        failed.push(format!("{name}: {e}"));
-                    }
-                }
-                if failed.is_empty() { Ok(()) } else { Err(anyhow!(failed.join("; "))) }
-            }),
-            Command::RemoveFile(extension, name) => {
-                self.files(extension, move |dir| files::remove(dir, extension.file_types, &name));
-            }
-            Command::OpenFile(extension, name) => {
-                let Some(player) = self.voice.as_ref().and_then(Voice::player) else { return };
-                let path = match files::directory(extension) {
-                    Ok(dir) => dir.join(&name),
-                    Err(e) => return self.notice(e.to_string()),
-                };
-                player.open_file(extension.id, path.clone());
-                // A node cannot report a bad file, and one put into the folder
-                // by hand has never been checked.
-                let updates = self.updates.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = extension.check_file(&path) {
-                        let _ = updates.send(Update::Notice(format!("{name}: {e}")));
-                    }
-                });
-            }
-            Command::StopSounds => {
-                if let Some(player) = self.voice.as_ref().and_then(Voice::player) {
-                    player.stop();
+            Command::Message { node, message } => {
+                if let Some(nodes) = self.voice.as_ref().and_then(Voice::nodes) {
+                    nodes.message(node, message);
                 }
             }
         }
@@ -728,21 +702,6 @@ impl Actor {
                 });
             }
         }
-    }
-
-    /// Works on an extension's files off the main loop, then shows them.
-    fn files(&self, extension: &'static Extension, change: impl FnOnce(&Path) -> Result<()> + Send + 'static) {
-        let updates = self.updates.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = files::directory(extension).and_then(|dir| {
-                let changed = change(&dir);
-                let _ = updates.send(Update::Files(extension, files::list(&dir, extension.file_types)));
-                changed
-            });
-            if let Err(e) = result {
-                let _ = updates.send(Update::Notice(e.to_string()));
-            }
-        });
     }
 
     fn audio_settings(&self) -> sleep_media_audio::Settings {

@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use sleep_media_video::{Input, Item, PanelEvent, Share, ShareEvent, Sharer, Stream, Values};
+use sleep_media_video::{PanelEvent, Share, ShareEvent, Sharer, Stream, Values};
 use sleep_plugin::loader;
+use sleep_plugin::ui::{Input, column};
 
 /// Time all threads of this process have spent on a CPU.
 #[cfg(unix)]
@@ -26,20 +27,25 @@ fn cpu() -> Duration {
     Duration::ZERO
 }
 
-/// Clicks the first entry of the lists in the plugin's panel that fits.
+/// Clicks the first source in the plugin's panel that fits.
 fn choose(sharer: Sharer, wanted: &str) -> Result<Stream, String> {
     let (tx, events) = mpsc::channel();
     let panel = sharer.open(Values::new(), move |e| drop(tx.send(e)));
     let next = || match events.recv().map_err(|e| e.to_string())? {
-        PanelEvent::Shown { sections, stream, .. } => Ok((sections, stream)),
+        PanelEvent::Shown { views, stream, .. } => Ok((column(views), stream)),
         PanelEvent::Failed(e) => Err(e),
     };
-    let sections = next()?.0;
-    println!("{sections:#?}");
-    let lists =
-        sections.iter().flat_map(|s| &s.items).filter_map(|i| if let Item::List(l) = i { Some(l) } else { None });
-    let choice = lists.flatten().find(|c| c.label.contains(wanted)).ok_or("no such source")?;
-    panel.input(choice.id.clone(), Input::Click);
+    let view = next()?.0;
+    // Whatever can be clicked, with its id.
+    let mut sources = vec![];
+    view.walk(&mut |v| {
+        if let (Some(id), Some(label)) = (&v.id, v.label()) {
+            println!("{id}: {label}");
+            sources.extend(id.starts_with("source:").then_some((id, label)));
+        }
+    });
+    let (id, _) = sources.iter().find(|(_, label)| label.contains(wanted)).ok_or("no such source")?;
+    panel.input(id.as_str(), Input::Click);
     next()?.1.ok_or_else(|| "something else has to be chosen".into())
 }
 
