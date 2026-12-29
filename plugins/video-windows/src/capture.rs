@@ -51,7 +51,7 @@ struct Monitor {
 }
 
 /// A text that ends with a zero, or at the end.
-fn string(wide: &[u16]) -> String {
+pub fn string(wide: &[u16]) -> String {
     let end = wide.iter().position(|c| *c == 0).unwrap_or(wide.len());
     String::from_utf16_lossy(&wide[..end])
 }
@@ -88,7 +88,7 @@ fn monitor(handle: HMONITOR) -> Option<Monitor> {
     })
 }
 
-fn windows() -> Vec<(HWND, String)> {
+fn handles() -> Vec<HWND> {
     unsafe extern "system" fn add(window: HWND, list: LPARAM) -> BOOL {
         // SAFETY: `list` is the vector below.
         unsafe { (*(list.0 as *mut Vec<HWND>)).push(window) };
@@ -97,17 +97,43 @@ fn windows() -> Vec<(HWND, String)> {
     let mut handles: Vec<HWND> = vec![];
     // SAFETY: `add` is used during the call only.
     let _ = unsafe { EnumWindows(Some(add), LPARAM(&raw mut handles as isize)) };
-    let mut list: Vec<_> = handles.into_iter().filter_map(|w| Some((w, title(w)?))).collect();
+    handles
+}
+
+fn windows() -> Vec<(HWND, String)> {
+    // SAFETY: a plain call.
+    let shown = handles().into_iter().filter(|w| unsafe { !IsIconic(*w).as_bool() });
+    let mut list: Vec<_> = shown.filter_map(|w| Some((w, title(w)?))).collect();
     list.sort_by(|a, b| a.1.cmp(&b.1));
     list
 }
 
-/// `None` for what a user would not call a window, or cannot see.
+/// Processes that a user would call programs, as they have windows. These may be
+/// minimised.
+pub fn processes_with_windows() -> Vec<u32> {
+    handles().into_iter().filter(|w| title(*w).is_some()).map(process).collect()
+}
+
+/// The one with the taskbar and the desktop.
+pub fn shell_process() -> u32 {
+    // SAFETY: a plain call.
+    process(unsafe { GetShellWindow() })
+}
+
+/// Zero if the window is gone.
+fn process(window: HWND) -> u32 {
+    let mut process = 0;
+    // SAFETY: a plain call.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    process
+}
+
+/// `None` for what a user would not call a window.
 fn title(window: HWND) -> Option<String> {
     let mut title = [0; 512];
     // SAFETY: plain calls; the window may be gone, then they fail.
     unsafe {
-        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() || window == GetShellWindow() {
+        if !IsWindowVisible(window).as_bool() || window == GetShellWindow() {
             return None;
         }
         if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
@@ -133,11 +159,10 @@ fn title(window: HWND) -> Option<String> {
 
 /// Name of the program a window belongs to: `chrome` for `chrome.exe`.
 fn program(window: HWND) -> Option<String> {
-    let (mut process, mut path, mut length) = (0, [0; 1024], 1024);
+    let (mut path, mut length) = ([0; 1024], 1024);
     // SAFETY: `path` has room for `length` characters.
     unsafe {
-        GetWindowThreadProcessId(window, Some(&mut process));
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process(window)).ok()?;
         let named = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
         let _ = CloseHandle(handle);
         named.ok()?;

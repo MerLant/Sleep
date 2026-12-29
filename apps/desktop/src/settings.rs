@@ -55,6 +55,8 @@ pub struct Settings {
     pub output_device: Option<String>,
     pub stream_quality: Quality,
     pub stream_fps: u32,
+    /// Of the screens we watch, in percent.
+    pub stream_volume: u32,
     /// Folders of the plugins the user allows to run.
     pub plugins: Vec<String>,
     /// From the microphone to the encoder, in this order.
@@ -72,6 +74,7 @@ impl Default for Settings {
             output_device: None,
             stream_quality: Quality::Hd,
             stream_fps: 60,
+            stream_volume: 100,
             plugins: vec![],
             extensions: vec![],
             voices: vec![],

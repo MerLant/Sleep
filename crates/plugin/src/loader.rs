@@ -149,7 +149,8 @@ unsafe fn check(header: *const Header) -> Result<Exports, String> {
 impl Plugin {
     /// Leaks, as plugins are never unloaded.
     pub fn new(directory: &Path, exports: Exports) -> Result<&'static Self, String> {
-        if exports.nodes.is_empty() && !exports.video.is_some_and(|v| v.sharing.is_some() || v.watch.is_some()) {
+        let video = exports.video.is_some_and(|v| v.sharing.is_some() || v.watch.is_some());
+        if exports.nodes.is_empty() && !video && exports.sound.is_none() {
             return Err("в плагине ничего нет".into());
         }
         Ok(Box::leak(Box::new(Self { folder: folder_of(directory)?, directory: directory.to_owned(), exports })))

@@ -4,15 +4,19 @@
 //! All of it is done by plugins; without them there is no video. One captures and
 //! encodes a [`Source`], another may decode what arrives. That one draws the
 //! pictures itself, in a view that is part of the client's window, or hands them
-//! over in memory where that is not possible.
+//! over in memory where that is not possible. The [sound](Listener) that goes with a
+//! screen is chosen and captured apart from it.
+
+mod sound;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use sleep_plugin::events::Listener;
+use sleep_plugin::events;
 use sleep_plugin::loader::{InUse, Plugin, loaded};
 use sleep_plugin::video::{self, Pictures, Sharing, Sink, Watch};
 pub use sleep_plugin::video::{Picture, ShareEvent, Shown};
+pub use sound::{App, Listen, Listener, Listening, SoundEvent};
 
 // ---- sharing ----
 
@@ -78,7 +82,7 @@ struct Running<T: ?Sized, E> {
     plugin: &'static Plugin,
     /// Both are `None` only while it is dropped.
     inner: Option<Box<T>>,
-    listener: Option<Listener<E>>,
+    listener: Option<events::Listener<E>>,
     /// Goes after `drop` has dropped the others.
     _in_use: InUse,
 }
@@ -87,11 +91,11 @@ impl<T: ?Sized, E> Running<T, E> {
     fn start(
         plugin: &'static Plugin,
         on_event: impl FnMut(E) + Send + 'static,
-        start: impl FnOnce(&Listener<E>) -> Result<Box<T>, String>,
+        start: impl FnOnce(&events::Listener<E>) -> Result<Box<T>, String>,
     ) -> Result<Self, String> {
         // In this order: the last one is dropped first if it does not start.
         let in_use = InUse::new(&plugin.folder);
-        let listener = Listener::new(on_event);
+        let listener = events::Listener::new(on_event);
         let inner = plugin.run(|| start(&listener))?;
         Ok(Self { plugin, inner: Some(inner), listener: Some(listener), _in_use: in_use })
     }
@@ -177,7 +181,7 @@ impl Watcher {
     /// [view](Viewer::view) of its own; otherwise it sends pictures. `on_shown`
     /// runs on any thread.
     pub fn open(self, native: bool, on_shown: impl FnMut(Shown) + Send + 'static) -> Result<Viewer, String> {
-        let watch = |listener: &Listener<Shown>| (self.watch)(native, Pictures::new(listener.events()));
+        let watch = |listener: &events::Listener<Shown>| (self.watch)(native, Pictures::new(listener.events()));
         let mut viewer = Running::start(self.plugin, on_shown, watch)?;
         let view = if native { viewer.call(|v| Ok(v.view()))? } else { std::ptr::null_mut() };
         Ok(Viewer { viewer, view })

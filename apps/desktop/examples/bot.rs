@@ -1,8 +1,9 @@
 //! A test participant: joins the first voice channel, hums, and shares a
-//! moving test picture. Lets one person try voice and screen sharing.
+//! moving test picture with sound. Lets one person try voice and screen sharing.
 //!
 //! `cargo run -p sleep-desktop --example bot -- <host:port> <token> <video plugin folder> [seconds]`
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use openh264_plugin::{Encoder, Frame};
+use sleep_media_audio::ScreenEncoder;
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
 use sleep_media_video::{Shown, Watcher};
 use sleep_plugin::sharing::{Encoder as _, EncoderConfig};
@@ -54,6 +56,8 @@ async fn main() -> Result<()> {
     std::thread::spawn(move || share(&video, &wanted).inspect_err(|e| println!("video: {e}")));
     let voice = tx.clone();
     std::thread::spawn(move || hum(&voice).inspect_err(|e| println!("voice: {e}")));
+    let sound = tx.clone();
+    std::thread::spawn(move || play(&sound).inspect_err(|e| println!("sound: {e}")));
 
     // Watches whoever shares and reports what arrives.
     let mut pictures = 0u64;
@@ -67,7 +71,9 @@ async fn main() -> Result<()> {
     let mut viewer = watcher.open(false, on_shown).map_err(|e| anyhow!(e))?;
 
     let (mut me, mut session) = (UserId(0), 0);
-    let mut heard = 0u64;
+    let (mut heard, mut tracks) = (0u64, HashMap::new());
+    let mut opus = opus::Decoder::new(48_000, opus::Channels::Stereo)?;
+    let mut sound = vec![];
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
         tokio::select! {
@@ -92,13 +98,25 @@ async fn main() -> Result<()> {
                     ServerEvent::VoiceUpdated { state } if state.sharing && state.user_id != me => {
                         send(&mut socket, ClientCommand::VoiceWatch { user_id: Some(state.user_id) }).await?;
                     }
-                    ServerEvent::VoiceOffer { offer, .. } => tx.send(PeerCommand::Offer(offer))?,
+                    ServerEvent::VoiceOffer { offer, tracks: now, .. } => {
+                        tracks = now.into_iter().map(|t| (t.mid, t.kind)).collect();
+                        tx.send(PeerCommand::Offer(offer))?;
+                    }
                     _ => {}
                 }
             }
             event = events.recv() => match event.context("peer is gone")? {
                 PeerEvent::Answer(answer) => send(&mut socket, ClientCommand::VoiceAnswer { session, answer }).await?,
                 PeerEvent::KeyframeRequested => { println!("keyframe requested"); keyframe.store(true, Ordering::Relaxed); }
+                PeerEvent::Media { mid, frame, .. } if tracks.get(&mid) == Some(&TrackKind::ScreenSound) => {
+                    let mut pcm = [0.0f32; 2 * 5760];
+                    let frames = opus.decode_float(&frame.data, &mut pcm, false)?;
+                    sound.extend_from_slice(&pcm[..2 * frames]);
+                    if sound.len() >= 2 * 48_000 {
+                        println!("screen sound: left {}, right {}", describe(&sound, 0), describe(&sound, 1));
+                        sound.clear();
+                    }
+                }
                 PeerEvent::Media { video: false, .. } => {
                     heard += 1;
                     if heard % 50 == 1 { println!("voice packets received: {heard}"); }
@@ -149,6 +167,38 @@ fn hum(peer: &UnboundedSender<PeerCommand>) -> Result<()> {
         sleep_until(start + Duration::from_millis(20 * (n + 1)));
     }
     Ok(())
+}
+
+/// The sound of the test picture: a quiet tone that wanders from left to right.
+fn play(peer: &UnboundedSender<PeerCommand>) -> Result<()> {
+    let mut encoder = ScreenEncoder::new()?;
+    let start = Instant::now();
+    for n in 0u64.. {
+        let samples: Vec<f32> = (n * 960..(n + 1) * 960)
+            .flat_map(|i| {
+                let turn = |hz: f64| (i as f64 * hz * std::f64::consts::TAU / 48_000.0).sin() as f32;
+                let (tone, right) = (turn(440.0) * 0.02, f32::midpoint(1.0, turn(0.25)));
+                [tone * (1.0 - right), tone * right]
+            })
+            .collect();
+        let mut sent = Ok(());
+        encoder.push(&samples, Instant::now(), |time, data| {
+            sent = peer.send(PeerCommand::ScreenSound(EncodedFrame { time, data }));
+        });
+        if sent.is_err() {
+            return Ok(());
+        }
+        sleep_until(start + Duration::from_millis(20 * (n + 1)));
+    }
+    Ok(())
+}
+
+/// Level and pitch of one side of a second of sound.
+fn describe(sound: &[f32], side: usize) -> String {
+    let samples: Vec<f32> = sound.iter().skip(side).step_by(2).copied().collect();
+    let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+    let waves = samples.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    format!("{:.0} dB {} Hz", 10.0 * power.max(1e-12).log10(), waves * 48_000 / samples.len())
 }
 
 fn sleep_until(at: Instant) {

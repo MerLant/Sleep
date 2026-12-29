@@ -2,6 +2,9 @@
 //! Opus → jitter buffer → nodes → mix → speakers. The nodes are the user's
 //! choice, see [`extensions`]; every received voice has its own.
 //!
+//! The sound of a shared screen goes its own way, in stereo and without nodes: it
+//! is encoded by [`ScreenEncoder`], and joins the voices in the mix.
+//!
 //! Device callbacks only move samples through lock-free rings. All processing
 //! happens on one worker thread, which owns every codec and buffer.
 
@@ -13,15 +16,17 @@ mod jitter;
 mod nodes;
 mod pipeline;
 mod plugin;
+mod screen;
 #[cfg(test)]
 mod testing;
 
 pub use device::{input_devices, output_devices};
 pub use engine::{AudioEngine, AudioEvent, Player, Settings};
 pub use extension::{Active, CLARITY, Extension, GATE, RNNOISE, Values, add_nodes, extensions};
+pub use screen::ScreenEncoder;
 pub use sleep_plugin::{Control, Param, Place, Track};
 
-/// Everything between the device layer and the codec is 48 kHz mono.
+/// Everything between the device layer and the codec is at 48 kHz.
 pub const SAMPLE_RATE: u32 = sleep_plugin::SAMPLE_RATE;
 /// 10 ms: the unit of RNNoise, the echo canceller and the mixer.
 pub(crate) const CHUNK: usize = sleep_plugin::CHUNK;

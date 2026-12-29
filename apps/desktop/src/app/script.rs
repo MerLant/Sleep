@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gpui::{Context, ExternalPaths, FileDropEvent, PlatformInput, Window};
 use sleep_media_audio::{Extension, Track};
+use sleep_media_video::Listen;
 use sleep_protocol::ChannelKind;
 
 use super::{AppView, Center};
@@ -45,10 +46,15 @@ impl AppView {
             ("unwatch", _) => self.stop_watching(cx),
             ("picker", _) => self.toggle_share(),
             ("share", _) => {
-                if let Some(source) = self.sources.as_ref().and_then(|s| s.first()).cloned() {
-                    self.start_share(source);
-                }
+                self.chosen = self.chosen.or(Some(0));
+                self.start_share();
             }
+            // `source:1` chooses the second one, `sound:all` everything that is heard,
+            // `sound:Firefox` switches one program.
+            ("source", i) => self.chosen = i.parse().ok(),
+            ("sound", "all") => self.listen = Some(Listen::Everything),
+            ("sound", id) => self.toggle_app(id),
+            ("volume", percent) => self.set_stream_volume(percent.parse().unwrap_or(100)),
             ("settings", _) => self.open_settings(),
             // `extension:1` switches the second row, `extension-up:1` moves it up.
             ("extension", i) => {

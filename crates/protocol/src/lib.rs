@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change; the server sends it in [`ServerEvent::Ready`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 pub const MESSAGE_PAGE: u32 = 50;
@@ -158,6 +158,8 @@ pub struct VoiceState {
 pub enum TrackKind {
     Voice,
     Screen,
+    /// What the programs of someone who shows their screen play, in stereo.
+    ScreenSound,
 }
 
 /// Tells the receiver whose media arrives on which SDP `mid`.
@@ -201,7 +203,7 @@ pub enum ClientCommand {
         deafened: bool,
         sharing: bool,
     },
-    /// Choose whose screen share to receive. Nobody's by default: a stream
+    /// Choose whose screen share to receive, picture and sound. Nobody's by default: a stream
     /// costs the viewer's downlink only once it is opened.
     VoiceWatch {
         user_id: Option<UserId>,

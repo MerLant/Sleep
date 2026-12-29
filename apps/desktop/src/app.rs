@@ -16,7 +16,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use sleep_media_audio::{Extension, Param, Track};
-use sleep_media_video::{Picture, Source, Viewer, Watcher};
+use sleep_media_video::{App, Listen, Listener, Picture, Source, Viewer, Watcher};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -89,6 +89,12 @@ pub struct AppView {
     muted: bool,
     deafened: bool,
     sources: Option<Vec<Source>>,
+    /// Programs whose sound can be shared.
+    apps: Vec<App>,
+    /// The chosen one of `sources`.
+    chosen: Option<usize>,
+    /// The sound to go with it, whatever is chosen.
+    listen: Option<Listen>,
     watching: Option<UserId>,
     /// Size of the picture that is shown.
     picture: Option<(u32, u32)>,
@@ -223,6 +229,9 @@ impl AppView {
             muted: false,
             deafened: false,
             sources: None,
+            apps: vec![],
+            chosen: None,
+            listen: None,
             watching: None,
             picture: None,
             native: None,
@@ -307,7 +316,16 @@ impl AppView {
                     self.files = files;
                 }
             }
-            Update::Sources(sources) => self.sources = Some(sources),
+            Update::Sources(sources, apps) => {
+                (self.sources, self.apps, self.chosen) = (Some(sources), apps, None);
+                // The last choice holds, as far as the programs still run.
+                if let Some(Listen::Apps(chosen)) = &mut self.listen {
+                    chosen.retain(|id| self.apps.iter().any(|a| a.id == *id));
+                    if chosen.is_empty() {
+                        self.listen = None;
+                    }
+                }
+            }
             Update::Sharing(sharing) => {
                 if let Some(v) = &mut self.voice {
                     v.sharing = sharing;
@@ -568,9 +586,32 @@ impl AppView {
         sleep_media_video::can_share(&self.settings.plugins)
     }
 
-    fn start_share(&mut self, source: Source) {
+    fn can_share_sound(&self) -> bool {
+        Listener::find(&self.settings.plugins).is_some()
+    }
+
+    /// Adds a program to those that will be heard, or takes it away.
+    fn toggle_app(&mut self, id: &str) {
+        let mut apps = match self.listen.take() {
+            Some(Listen::Apps(apps)) => apps,
+            _ => vec![],
+        };
+        match apps.iter().position(|a| a == id) {
+            Some(i) => drop(apps.remove(i)),
+            None => apps.push(id.to_owned()),
+        }
+        self.listen = (!apps.is_empty()).then_some(Listen::Apps(apps));
+    }
+
+    fn start_share(&mut self) {
+        let Some(source) = self.chosen.and_then(|i| self.sources.as_ref()?.get(i)).cloned() else { return };
         self.center = Center::Chat;
-        self.backend.send(Command::Share(Some(source)));
+        self.backend.send(Command::Share(Some((source, self.listen.clone()))));
+    }
+
+    fn set_stream_volume(&mut self, percent: u32) {
+        self.settings.stream_volume = percent;
+        self.save_settings();
     }
 
     fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {

@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
-use sleep_plugin::{Block, soft_clip};
+use sleep_plugin::{Block, MAX_CHANNELS, soft_clip};
 use tracing::{debug, error, warn};
 
 use crate::device::{Input, Output, open_input, open_output};
@@ -32,6 +32,8 @@ pub struct Settings {
     pub extensions: Vec<Active>,
     /// The nodes every received voice goes through.
     pub voices: Vec<Active>,
+    /// Loudness of the watched screen; 1 leaves it as it is.
+    pub screen_gain: f32,
     pub muted: bool,
     pub deafened: bool,
 }
@@ -41,7 +43,7 @@ impl Default for Settings {
         let chain =
             |ids: &[&str]| ids.iter().map(|id| Active { id: (*id).into(), values: Default::default() }).collect();
         let (extensions, voices) = (chain(&[RNNOISE, GATE]), chain(&[CLARITY]));
-        Self { input: None, output: None, extensions, voices, muted: false, deafened: false }
+        Self { input: None, output: None, extensions, voices, screen_gain: 1.0, muted: false, deafened: false }
     }
 }
 
@@ -62,6 +64,8 @@ enum Control {
     Packet { source: i64, time: u64, data: Arc<[u8]> },
     Gain { source: i64, gain: f32 },
     Remove(i64),
+    Screen { time: u64, data: Arc<[u8]> },
+    ScreenStop,
     OpenFile { id: String, path: PathBuf },
     StopSounds,
     Stop,
@@ -92,6 +96,16 @@ impl AudioEngine {
     /// Queues a received Opus packet of a remote speaker.
     pub fn play(&self, source: i64, time: u64, data: Arc<[u8]>) {
         let _ = self.control.send(Control::Packet { source, time, data });
+    }
+
+    /// Queues a received Opus packet of the watched screen.
+    pub fn play_screen(&self, time: u64, data: Arc<[u8]>) {
+        let _ = self.control.send(Control::Screen { time, data });
+    }
+
+    /// Falls silent. The next packet belongs to another screen.
+    pub fn stop_screen(&self) {
+        let _ = self.control.send(Control::ScreenStop);
     }
 
     pub fn set_gain(&self, source: i64, gain: f32) {
@@ -215,11 +229,59 @@ impl Uplink {
     }
 }
 
-/// One remote speaker.
-struct Voice {
+/// Received packets of one track with `N` channels in, sound out.
+struct Playback<const N: usize> {
     jitter: JitterBuffer,
     decoder: Decoder,
-    pcm: Vec<f32>,
+    /// Decoded, but not played yet, channel by channel.
+    pcm: [Vec<f32>; N],
+    /// There is more than silence.
+    active: bool,
+}
+
+impl<const N: usize> Playback<N> {
+    fn new() -> Result<Self, AudioError> {
+        let channels = if N == 1 { Channels::Mono } else { Channels::Stereo };
+        Ok(Self {
+            jitter: JitterBuffer::default(),
+            decoder: Decoder::new(SAMPLE_RATE, channels)?,
+            pcm: [const { vec![] }; N],
+            active: false,
+        })
+    }
+
+    /// The next 10 ms.
+    fn next(&mut self) -> [[f32; CHUNK]; N] {
+        if self.pcm[0].len() < CHUNK {
+            let mut buf = [0.0f32; MAX_DECODED * MAX_CHANNELS];
+            let playout = self.jitter.pop();
+            self.active = playout != Playout::Silence;
+            let decoded = match playout {
+                Playout::Packet(data) => self.decoder.decode_float(&data, &mut buf[..MAX_DECODED * N], false),
+                Playout::Lost(Some(next)) => self.decoder.decode_float(&next, &mut buf[..FRAME * N], true),
+                // Empty input asks the decoder for packet loss concealment.
+                Playout::Lost(None) => self.decoder.decode_float(&[], &mut buf[..FRAME * N], false),
+                Playout::Silence => Ok(FRAME),
+            };
+            let frames = decoded.unwrap_or_else(|e| {
+                debug!("opus decode: {e}");
+                FRAME
+            });
+            for (n, pcm) in self.pcm.iter_mut().enumerate() {
+                pcm.extend(buf[..frames * N].iter().skip(n).step_by(N));
+            }
+        }
+        self.pcm.each_mut().map(|pcm| {
+            let mut chunk = [0.0; CHUNK];
+            chunk.iter_mut().zip(pcm.drain(..CHUNK)).for_each(|(c, s)| *c = s);
+            chunk
+        })
+    }
+}
+
+/// One remote speaker.
+struct Voice {
+    playback: Playback<1>,
     pipeline: Pipeline,
     /// Blocks since the last sound.
     idle: u32,
@@ -233,9 +295,7 @@ impl Voice {
 
     fn new(nodes: &[Active]) -> Result<Self, AudioError> {
         Ok(Self {
-            jitter: JitterBuffer::default(),
-            decoder: Decoder::new(SAMPLE_RATE, Channels::Mono)?,
-            pcm: vec![],
+            playback: Playback::new()?,
             pipeline: Pipeline::new(nodes),
             idle: Self::TAIL,
             gain: 1.0,
@@ -245,30 +305,9 @@ impl Voice {
 
     /// Adds the next 10 ms to `mix`; returns true if `speaking` changed.
     fn mix_into(&mut self, mix: &mut [f32; CHUNK], failed: impl FnMut(String)) -> bool {
-        let mut changed = false;
-        if self.pcm.len() < CHUNK {
-            let mut buf = [0.0f32; MAX_DECODED];
-            let playout = self.jitter.pop();
-            let speaking = playout != Playout::Silence;
-            changed = speaking != self.speaking;
-            self.speaking = speaking;
-            let decoded = match playout {
-                Playout::Packet(data) => self.decoder.decode_float(&data, &mut buf, false),
-                Playout::Lost(Some(next)) => self.decoder.decode_float(&next, &mut buf[..FRAME], true),
-                // Empty input asks the decoder for packet loss concealment.
-                Playout::Lost(None) => self.decoder.decode_float(&[], &mut buf[..FRAME], false),
-                Playout::Silence => Ok(FRAME),
-            };
-            match decoded {
-                Ok(n) => self.pcm.extend_from_slice(&buf[..n]),
-                Err(e) => {
-                    debug!("opus decode: {e}");
-                    self.pcm.resize(self.pcm.len() + FRAME, 0.0);
-                }
-            }
-        }
-        let mut chunk = [0.0; CHUNK];
-        chunk.iter_mut().zip(self.pcm.drain(..CHUNK)).for_each(|(c, s)| *c = s);
+        let [chunk] = self.playback.next();
+        let changed = self.playback.active != self.speaking;
+        self.speaking = self.playback.active;
         self.idle = if self.speaking { 0 } else { self.idle.saturating_add(1) };
         if self.idle <= Self::TAIL {
             let block = self.pipeline.process(&chunk, failed);
@@ -285,7 +324,8 @@ struct Devices {
     /// Opening a microphone blocks while the system asks for permission, so
     /// it happens on a thread of its own and arrives here.
     opening: Option<mpsc::Receiver<OpenedInput>>,
-    output: Option<(Output, Resampler)>,
+    /// With a resampler for each side.
+    output: Option<(Output, [Resampler; 2])>,
     failed: Arc<AtomicBool>,
 }
 
@@ -295,9 +335,11 @@ struct Worker {
     uplink: Uplink,
     voices: HashMap<i64, Voice>,
     gains: HashMap<i64, f32>,
+    /// The sound of the watched screen.
+    screen: Option<Playback<2>>,
     echo: EchoCanceller,
     captured: Vec<f32>,
-    rendered: Vec<f32>,
+    rendered: [Vec<f32>; 2],
 }
 
 impl Worker {
@@ -308,9 +350,10 @@ impl Worker {
             uplink,
             voices: HashMap::new(),
             gains: HashMap::new(),
+            screen: None,
             echo: EchoCanceller::new(),
             captured: vec![],
-            rendered: vec![],
+            rendered: [vec![], vec![]],
         }
     }
 
@@ -318,7 +361,7 @@ impl Worker {
         let failed = Arc::new(AtomicBool::new(false));
         // Speakers first: a pending microphone prompt can hold up later calls.
         let output = open_output(self.settings.output.as_deref(), failed.clone())
-            .and_then(|o| Ok((Resampler::new(SAMPLE_RATE, o.rate)?, o)))
+            .and_then(|o| Ok(([Resampler::new(SAMPLE_RATE, o.rate)?, Resampler::new(SAMPLE_RATE, o.rate)?], o)))
             .map(|(r, o)| (o, r))
             .inspect_err(|e| self.report(e))
             .ok();
@@ -378,8 +421,8 @@ impl Worker {
             if let Some((input, resampler)) = &mut devices.input {
                 self.capture(input, resampler);
             }
-            if let Some((output, resampler)) = &mut devices.output {
-                self.render(output, resampler, devices.input.is_none());
+            if let Some((output, resamplers)) = &mut devices.output {
+                self.render(output, resamplers, devices.input.is_none());
             }
         }
     }
@@ -396,10 +439,10 @@ impl Worker {
             }
             Control::Packet { source, time, data } => {
                 if let Some(v) = self.voices.get_mut(&source) {
-                    v.jitter.push(time, data);
+                    v.playback.jitter.push(time, data);
                 } else if let Ok(mut v) = Voice::new(&self.settings.voices) {
                     v.gain = self.gains.get(&source).copied().unwrap_or(1.0);
-                    v.jitter.push(time, data);
+                    v.playback.jitter.push(time, data);
                     self.voices.insert(source, v);
                 }
             }
@@ -412,6 +455,15 @@ impl Worker {
             Control::Remove(source) => {
                 self.voices.remove(&source);
             }
+            Control::Screen { time, data } => {
+                if self.screen.is_none() {
+                    self.screen = Playback::new().inspect_err(|e| warn!("{e}")).ok();
+                }
+                if let Some(screen) = &mut self.screen {
+                    screen.jitter.push(time, data);
+                }
+            }
+            Control::ScreenStop => self.screen = None,
             Control::OpenFile { id, path } => {
                 if !self.settings.muted {
                     self.uplink.pipeline.open_file(&id, path);
@@ -444,7 +496,7 @@ impl Worker {
 
     /// `silent`: there is no microphone, so the speakers' clock drives the
     /// uplink, and sounds of plugins can still be heard by others.
-    fn render(&mut self, output: &mut Output, resampler: &mut Resampler, silent: bool) {
+    fn render(&mut self, output: &mut Output, resamplers: &mut [Resampler; 2], silent: bool) {
         // Keep two device blocks (at least 20 ms) queued: one being played and
         // one to survive a late wakeup of this thread.
         let block = output.block.load(Ordering::Relaxed);
@@ -461,18 +513,23 @@ impl Worker {
                 self.uplink.push(&[0.0; CHUNK], &mut self.emit);
             }
             self.uplink.monitor.mix(&mut mix);
-            if self.settings.deafened {
-                mix.fill(0.0);
+            // Taken in any case, so that nothing piles up.
+            let screen = self.screen.as_mut().map_or([[0.0; CHUNK]; 2], Playback::next);
+            let gain = self.settings.screen_gain;
+            let sides = screen.map(|side| -> [f32; CHUNK] {
+                std::array::from_fn(|i| if self.settings.deafened { 0.0 } else { soft_clip(mix[i] + side[i] * gain) })
+            });
+            self.echo.played(&std::array::from_fn::<_, CHUNK, _>(|i| f32::midpoint(sides[0][i], sides[1][i])));
+            for ((side, resampler), rendered) in sides.iter().zip(&mut *resamplers).zip(&mut self.rendered) {
+                rendered.clear();
+                if let Err(e) = resampler.process(side, rendered) {
+                    warn!("{e}");
+                    return;
+                }
             }
-            mix.iter_mut().for_each(|s| *s = soft_clip(*s));
-            self.echo.played(&mix);
-            self.rendered.clear();
-            if let Err(e) = resampler.process(&mix, &mut self.rendered) {
-                warn!("{e}");
-                return;
-            }
-            for s in &self.rendered {
-                let _ = output.ring.push(*s);
+            let [left, right] = &self.rendered;
+            for (l, r) in left.iter().zip(right) {
+                let _ = output.ring.push([*l, *r]);
             }
         }
     }
@@ -481,6 +538,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ScreenEncoder;
     use crate::testing::{BEEPER, beeper};
 
     /// Encoder → lossy "network" → jitter buffer → decoder, without devices.
@@ -506,7 +564,7 @@ mod tests {
         let mut energy = vec![];
         for (i, (time, data)) in packets.into_iter().enumerate() {
             if i % 10 != 5 {
-                voice.jitter.push(time, data);
+                voice.playback.jitter.push(time, data);
             }
             for _ in 0..2 {
                 let mut mix = [0.0; CHUNK];
@@ -521,12 +579,42 @@ mod tests {
         assert!(mean > 0.15, "too quiet: {mean}");
     }
 
+    /// Left and right carry different tones: they must neither mix nor swap.
+    #[test]
+    fn the_sound_of_a_screen_stays_stereo() {
+        let mut encoder = ScreenEncoder::new().unwrap();
+        let mut playback = Playback::<2>::new().unwrap();
+        let start = Instant::now();
+        let mut heard = [vec![], vec![]];
+        for i in 0..100usize {
+            let tone = |n: usize, hz: f32| ((i * 512 + n) as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 0.3;
+            // Not in whole packets, as systems deliver it.
+            let samples: Vec<f32> = (0..512).flat_map(|n| [tone(n, 300.0), tone(n, 2000.0)]).collect();
+            let now = start + Duration::from_micros(i as u64 * 512_000 / 48);
+            encoder.push(&samples, now, |time, data| {
+                playback.jitter.push(time, data);
+                for _ in 0..2 {
+                    let sides = playback.next();
+                    heard.iter_mut().zip(sides).for_each(|(h, s)| h.extend(s));
+                }
+            });
+        }
+        assert!(playback.active);
+        for (side, expected) in heard.iter().zip([300.0, 2000.0]) {
+            let body = &side[side.len() / 4..];
+            let rms = (body.iter().map(|s| s * s).sum::<f32>() / body.len() as f32).sqrt();
+            let hz =
+                body.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32 * 48_000.0 / body.len() as f32;
+            assert!((rms - 0.212).abs() < 0.02 && (hz - expected).abs() < 20.0, "{rms} at {hz} Hz");
+        }
+    }
+
     /// Runs `blocks` through a voice; one packet lasts two of them.
     fn hear(voice: &mut Voice, packets: &[(u64, Arc<[u8]>)], blocks: usize) -> Vec<f32> {
         let mut heard = vec![];
         for i in 0..blocks {
             if let Some((time, data)) = packets.get(i / 2).filter(|_| i % 2 == 0) {
-                voice.jitter.push(*time, data.clone());
+                voice.playback.jitter.push(*time, data.clone());
             }
             let mut mix = [0.0; CHUNK];
             voice.mix_into(&mut mix, |e| panic!("{e}"));

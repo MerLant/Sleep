@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use sleep_media_audio::{AudioEngine, AudioEvent, Player};
+use sleep_media_audio::{AudioEngine, AudioEvent, Player, ScreenEncoder};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_media_video::{Request, Share, ShareEvent, Source, Viewer};
+use sleep_media_video::{Listen, Listener, Listening, Request, Share, ShareEvent, SoundEvent, Source, Viewer};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, Turn, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::{info, warn};
@@ -39,7 +39,10 @@ pub struct Voice {
 /// `wishes` is dropped: a system may take long to start or stop a capture.
 struct Sharing {
     number: u64,
-    plugin: &'static str,
+    /// Those for the picture and for the sound.
+    plugins: Vec<&'static str>,
+    /// Bits per second of the sound.
+    sound: u32,
     wishes: Sender<Wish>,
     started: bool,
     /// Cleared when it is stopped. What the plugin still sends is dropped then.
@@ -141,6 +144,13 @@ impl Voice {
                     audio.play(track.user_id.0, frame.time, frame.data);
                 }
             }
+            TrackKind::ScreenSound => {
+                if let (Some(audio), Some(watching)) = (&self.audio, &self.watching)
+                    && watching.user == track.user_id
+                {
+                    audio.play_screen(frame.time, frame.data);
+                }
+            }
             TrackKind::Screen => {
                 if let Some(watching) = &self.watching
                     && watching.user == track.user_id
@@ -183,14 +193,19 @@ impl Voice {
 
     pub fn stop_watching(&mut self) {
         self.watching = None;
+        if let Some(audio) = &self.audio {
+            audio.stop_screen();
+        }
     }
 
     /// Returns at once; `on_started` is called when the plugin has started, or has
-    /// failed to. `number` tells this share from others.
+    /// failed to. `number` tells this share from others. The sound comes later; if
+    /// it fails, the user is told, and the picture goes on.
     pub fn share(
         &mut self,
         number: u64,
         source: &Source,
+        sound: Option<(Listener, Listen)>,
         limits: (u32, u32),
         fps: u32,
         on_started: impl FnOnce(Result<(), String>) + Send + 'static,
@@ -200,7 +215,19 @@ impl Voice {
         let request = Request { limits, fps, bitrate: FIRST_VIDEO_BITRATE };
         let live = Arc::new(Mutex::new(true));
         let (wishes, inbox) = channel();
-        let sharing = Sharing { number, plugin: source.plugin(), wishes, started: false, live: live.clone() };
+        let sound_bitrate = if sound.is_some() { ScreenEncoder::BITRATE } else { 0 };
+        let sharing = Sharing {
+            number,
+            plugins: [Some(source.plugin()), sound.as_ref().map(|(l, _)| l.plugin())].into_iter().flatten().collect(),
+            sound: sound_bitrate,
+            wishes,
+            started: false,
+            live: live.clone(),
+        };
+        let start_sound = {
+            let (peer, updates, live) = (peer.clone(), updates.clone(), live.clone());
+            move || sound.and_then(|(listener, listen)| listen_to(listener, listen, peer, updates, live))
+        };
         let on_event = move |event| {
             // Held while sending, so that nothing comes after `stop_share`.
             let live = live.lock();
@@ -210,7 +237,7 @@ impl Voice {
             match event {
                 ShareEvent::Format { width, height, bitrate } => {
                     info!("sharing {width}x{height}@{fps}, up to {} kbit/s", bitrate / 1000);
-                    let _ = peer.send(PeerCommand::DesiredVideoBitrate(bitrate.into()));
+                    let _ = peer.send(PeerCommand::DesiredScreenBitrate((bitrate + sound_bitrate).into()));
                 }
                 ShareEvent::Packet { time, data, .. } => {
                     let _ = peer.send(PeerCommand::Video(EncodedFrame { time, data }));
@@ -228,6 +255,7 @@ impl Voice {
                 Err(e) => return on_started(Err(e)),
             };
             on_started(Ok(()));
+            let _sound = start_sound();
             for wish in inbox {
                 match wish {
                     Wish::Bitrate(bitrate) => share.set_bitrate(bitrate),
@@ -242,7 +270,7 @@ impl Voice {
     pub fn stop_share(&mut self) {
         if let Some(share) = self.share.take() {
             *share.live.lock() = false;
-            let _ = self.peer.send(PeerCommand::DesiredVideoBitrate(0));
+            let _ = self.peer.send(PeerCommand::DesiredScreenBitrate(0));
         }
     }
 
@@ -261,9 +289,9 @@ impl Voice {
         self.share.as_ref().is_some_and(|s| s.started)
     }
 
-    /// The plugin that shows our screen, or is about to.
-    pub fn share_plugin(&self) -> Option<&'static str> {
-        self.share.as_ref().map(|s| s.plugin)
+    /// The plugins that show our screen, or are about to.
+    pub fn share_plugins(&self) -> &[&'static str] {
+        self.share.as_ref().map_or(&[], |s| &s.plugins)
     }
 
     /// The plugin that shows somebody's screen.
@@ -280,7 +308,7 @@ impl Voice {
     pub fn bandwidth(&mut self, bps: u64) {
         if let Some(s) = &self.share {
             // Leave room for voice, retransmissions and packet headers.
-            let usable = (bps * 85 / 100).saturating_sub(64_000).min(u64::from(u32::MAX));
+            let usable = (bps * 85 / 100).saturating_sub(64_000 + u64::from(s.sound)).min(u64::from(u32::MAX));
             let _ = s.wishes.send(Wish::Bitrate(usable as u32));
         }
     }
@@ -294,6 +322,40 @@ impl Drop for Voice {
             std::thread::spawn(move || drop(audio));
         }
     }
+}
+
+/// Sends what these programs play. The user is told if that does not work.
+fn listen_to(
+    listener: Listener,
+    listen: Listen,
+    peer: UnboundedSender<PeerCommand>,
+    updates: UnboundedSender<Update>,
+    live: Arc<Mutex<bool>>,
+) -> Option<Listening> {
+    let failed = {
+        let (updates, live) = (updates, live.clone());
+        move |e: String| {
+            warn!("sound of the screen: {e}");
+            if *live.lock() {
+                let _ = updates.send(Update::Notice(format!("Звук демонстрации не передаётся: {e}")));
+            }
+        }
+    };
+    let mut encoder = ScreenEncoder::new().map_err(|e| failed(e.to_string())).ok()?;
+    let ended = failed.clone();
+    let on_event = move |event| match event {
+        SoundEvent::Samples(samples) => {
+            // Held while sending, so that nothing comes after `stop_share`.
+            let live = live.lock();
+            if *live {
+                encoder.push(&samples, Instant::now(), |time, data| {
+                    let _ = peer.send(PeerCommand::ScreenSound(EncodedFrame { time, data }));
+                });
+            }
+        }
+        SoundEvent::Ended(reason) => ended(reason),
+    };
+    listener.start(listen, on_event).map_err(failed).ok()
 }
 
 fn decode(units: &Receiver<Unit>, mut viewer: Viewer, request_keyframe: impl Fn()) {
@@ -322,6 +384,7 @@ mod tests {
 
     use sleep_plugin::export::Exports;
     use sleep_plugin::loader::{self, Plugin};
+    use sleep_plugin::sound::{self, Sound};
     use sleep_plugin::video::{self, Sharing, Sink, Video};
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -358,20 +421,37 @@ mod tests {
         Ok(Box::new(Running))
     }
 
-    fn packets(sent: &mut UnboundedReceiver<PeerCommand>) -> usize {
-        std::iter::from_fn(|| sent.try_recv().ok()).filter(|c| matches!(c, PeerCommand::Video(_))).count()
+    /// Plays a tenth of a second at once, or has no permission.
+    const LOUD: Sound = Sound {
+        apps: || Ok(vec![]),
+        start: |listen, sink: sound::Sink| {
+            if listen == Listen::Everything {
+                return Err("нет доступа".into());
+            }
+            sink.samples(vec![0.1; 2 * 4800]);
+            Ok(Box::new(sink))
+        },
+    };
+
+    /// Pictures and packets of sound.
+    fn packets(sent: &mut UnboundedReceiver<PeerCommand>) -> (usize, usize) {
+        let sent: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        let count = |kind: fn(&PeerCommand) -> bool| sent.iter().filter(|c| kind(c)).count();
+        (count(|c| matches!(c, PeerCommand::Video(_))), count(|c| matches!(c, PeerCommand::ScreenSound(_))))
     }
 
     #[test]
     fn a_slow_start_holds_nothing_up_and_can_be_stopped() {
-        let exports = Exports { video: Some(SLOW), ..Exports::NONE };
+        let exports = Exports { video: Some(SLOW), sound: Some(LOUD), ..Exports::NONE };
         loader::add(Plugin::new(Path::new("slow"), exports).unwrap());
-        let source = sleep_media_video::sources(&["slow".to_owned()]).0.remove(0);
+        let slow = ["slow".to_owned()];
+        let source = sleep_media_video::sources(&slow).0.remove(0);
+        let listener = Listener::find(&slow).unwrap();
         let ((go, waits), (gone, stopped)) = (channel(), channel());
         (*GO.lock(), *STOPPED.lock()) = (Some(waits), Some(gone));
 
         let (peer, mut sent) = unbounded_channel();
-        let (updates, _updates) = unbounded_channel();
+        let (updates, mut told) = unbounded_channel();
         let mut voice = Voice {
             channel: ChannelId(1),
             session: None,
@@ -383,26 +463,41 @@ mod tests {
             updates,
         };
         let (tx, started) = channel();
-        let share = |voice: &mut Voice, number| {
+        let share = |voice: &mut Voice, number, listen| {
             let tx = tx.clone();
-            voice.share(number, &source, (640, 360), 30, move |r| drop(tx.send(r))).unwrap();
+            voice.share(number, &source, Some((listener, listen)), (640, 360), 30, move |r| drop(tx.send(r))).unwrap();
         };
 
         // Stopped before the plugin was ready: nothing is sent, and it stops, too.
-        share(&mut voice, 1);
-        assert_eq!((voice.share_number(), voice.sharing(), voice.share_plugin()), (Some(1), false, Some("slow")));
+        share(&mut voice, 1, Listen::Apps(vec!["1".into()]));
+        assert_eq!((voice.share_number(), voice.sharing()), (Some(1), false));
+        assert_eq!(voice.share_plugins(), ["slow"; 2]);
         voice.stop_share();
         go.send(()).unwrap();
         assert_eq!(started.recv_timeout(WAIT).unwrap(), Ok(()));
         stopped.recv_timeout(WAIT).unwrap();
-        assert_eq!((packets(&mut sent), voice.share_number()), (0, None));
+        assert_eq!((packets(&mut sent), voice.share_number()), ((0, 0), None));
+        assert!(voice.share_plugins().is_empty());
 
-        share(&mut voice, 2);
+        share(&mut voice, 2, Listen::Apps(vec!["1".into()]));
         go.send(()).unwrap();
         assert_eq!(started.recv_timeout(WAIT).unwrap(), Ok(()));
         voice.share_started();
         assert!(voice.sharing() && stopped.try_recv().is_err());
-        assert_eq!(packets(&mut sent), 1);
+        // The sound starts after the picture; its thread is done with that once it stops.
+        voice.share.as_mut().unwrap().wishes = channel().0;
+        stopped.recv_timeout(WAIT).unwrap();
+        assert_eq!(packets(&mut sent), (1, 5));
+        voice.stop_share();
+
+        // Without sound the picture goes on.
+        share(&mut voice, 3, Listen::Everything);
+        go.send(()).unwrap();
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), Ok(()));
+        let notice = told.blocking_recv();
+        assert!(matches!(notice, Some(Update::Notice(e)) if e.contains("нет доступа")));
+        assert!(voice.share_number() == Some(3) && stopped.try_recv().is_err());
+        assert_eq!(packets(&mut sent), (1, 0));
         voice.stop_share();
         stopped.recv_timeout(WAIT).unwrap();
     }

@@ -177,12 +177,59 @@ async fn screen_is_opt_in_and_starts_with_a_keyframe() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sound_of_a_screen_reaches_only_who_watches_it() {
+    let mut rig = Rig::new();
+    let a = rig.join(1, 10).await;
+    let b = rig.join(2, 10).await;
+    rig.settle().await;
+    let send = |rig: &Rig, range: std::ops::Range<u64>| {
+        for i in range {
+            let data = vec![0xfc, i as u8, 7, 7, 7].into();
+            rig.clients[a].tx.send(PeerCommand::ScreenSound(EncodedFrame { time: i * 960, data })).unwrap();
+            // The voice goes on beside it.
+            rig.clients[a].tx.send(voice(i)).unwrap();
+        }
+    };
+    // Which kinds of tracks have brought something.
+    let heard = |rig: &mut Rig| {
+        rig.relay();
+        let Client { seen, tracks, .. } = &mut rig.clients[b];
+        let mut kinds = vec![];
+        for event in seen.drain(..) {
+            let PeerEvent::Media { mid, frame, .. } = event else { continue };
+            let kind = tracks.iter().find(|t| t.mid == mid).expect("mid is mapped").kind;
+            assert_eq!(frame.data[2..], if kind == TrackKind::Voice { [1, 2, 3] } else { [7; 3] });
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        kinds.sort_by_key(|k| *k as u8);
+        kinds
+    };
+    send(&rig, 0..10);
+    rig.settle().await;
+    assert_eq!(heard(&mut rig), [TrackKind::Voice]);
+
+    rig.sfu.watch(2, Some(UserId(1)));
+    rig.settle().await;
+    send(&rig, 10..20);
+    rig.settle().await;
+    assert_eq!(heard(&mut rig), [TrackKind::Voice, TrackKind::ScreenSound]);
+
+    rig.sfu.watch(2, None);
+    rig.settle().await;
+    send(&rig, 20..30);
+    rig.settle().await;
+    assert_eq!(heard(&mut rig), [TrackKind::Voice]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leaving_removes_tracks_and_rejoining_restores_them() {
     let mut rig = Rig::new();
     let a = rig.join(1, 10).await;
     let b = rig.join(2, 10).await;
     rig.settle().await;
-    assert_eq!(rig.clients[b].tracks.len(), 2);
+    assert_eq!(rig.clients[b].tracks.len(), 3);
 
     rig.sfu.leave(1);
     rig.settle().await;
@@ -193,7 +240,7 @@ async fn leaving_removes_tracks_and_rejoining_restores_them() {
     rig.settle().await;
     let b = 0;
     assert!(rig.clients[b].tracks.iter().all(|t| t.user_id == UserId(4)));
-    assert_eq!(rig.clients[b].tracks.len(), 2);
+    assert_eq!(rig.clients[b].tracks.len(), 3);
     let tx = rig.clients[a].tx.clone();
     tokio::spawn(async move {
         for i in 0..200 {

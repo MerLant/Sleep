@@ -1,14 +1,17 @@
 //! Shows screens on the media engine of a Mac: ScreenCaptureKit, VideoToolbox and
 //! a view of its own. Captured frames and decoded pictures stay in GPU memory, all
-//! the way to the screen. On other systems the plugin is empty.
+//! the way to the screen. Captures the sound of programs, too. On other systems the
+//! plugin is empty.
 #![cfg(target_os = "macos")]
 
 mod capture;
 mod codec;
+mod sound;
 #[cfg(test)]
 mod tests;
 mod view;
 
+use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
 
 sleep_plugin::export! {
@@ -16,4 +19,5 @@ sleep_plugin::export! {
         sharing: Some(Sharing { sources: capture::sources, start: capture::start }),
         watch: Some(|native, pictures| Ok(Box::new(codec::Viewer::new(native, pictures)?))),
     }),
+    sound: Some(Sound { apps: sound::apps, start: sound::start }),
 }

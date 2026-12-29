@@ -3,7 +3,8 @@
 //!
 //! The client's own nodes implement [`Node`]; so do those of plugins, which are
 //! libraries that say what they have with [`export!`]. Plugins that show screens
-//! are described in [`video`].
+//! are described in [`video`], those that capture the sound of programs in
+//! [`sound`].
 
 pub mod annexb;
 pub mod clock;
@@ -13,6 +14,7 @@ pub mod filter;
 #[cfg(feature = "loader")]
 pub mod loader;
 pub mod sharing;
+pub mod sound;
 pub mod video;
 
 use std::path::{Path, PathBuf};

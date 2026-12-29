@@ -14,7 +14,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{Extension, Track};
 use sleep_media_core::{PeerEvent, local_ip_towards};
-use sleep_media_video::{Picture, Shown, Source, Viewer};
+use sleep_media_video::{App, Listen, Listener, Picture, Shown, Source, Viewer};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -65,7 +65,8 @@ pub enum Command {
     },
     ListSources,
     ListDevices,
-    Share(Option<Source>),
+    /// What to show, and what to let the others hear.
+    Share(Option<(Source, Option<Listen>)>),
     /// The viewer is part of the window, if that can show it.
     Watch(Option<(UserId, Viewer)>),
     Configure(Settings),
@@ -96,7 +97,8 @@ pub enum Update {
         user: UserId,
         speaking: bool,
     },
-    Sources(Vec<Source>),
+    /// What can be shown, and the programs that can be heard.
+    Sources(Vec<Source>, Vec<App>),
     Devices {
         inputs: Vec<String>,
         outputs: Vec<String>,
@@ -443,8 +445,16 @@ impl Actor {
                 let (updates, plugins) = (self.updates.clone(), self.settings.plugins.clone());
                 // Slow on macOS, and may show the permission prompt.
                 tokio::task::spawn_blocking(move || {
-                    let (list, failed) = sleep_media_video::sources(&plugins);
-                    let _ = updates.send(Update::Sources(list));
+                    let (list, mut failed) = sleep_media_video::sources(&plugins);
+                    let apps = Listener::find(&plugins).map_or(Ok(vec![]), Listener::apps);
+                    let apps = apps.unwrap_or_else(|e| {
+                        // Usually the same permission is missing.
+                        if failed.is_empty() {
+                            failed.push(e);
+                        }
+                        vec![]
+                    });
+                    let _ = updates.send(Update::Sources(list, apps));
                     if !failed.is_empty() {
                         let _ = updates
                             .send(Update::Notice(format!("Нет доступа к захвату экрана: {}", failed.join("; "))));
@@ -458,12 +468,12 @@ impl Actor {
                     let _ = updates.send(Update::Devices { inputs, outputs });
                 });
             }
-            Command::Share(source) => self.share(source.as_ref()),
+            Command::Share(what) => self.share(what),
             Command::Watch(viewer) => self.watch(viewer),
             Command::Configure(settings) => {
                 self.settings = settings;
                 let forbidden = |p: &str| !self.settings.plugins.iter().any(|allowed| allowed == p);
-                let sharing = self.voice.as_ref().and_then(Voice::share_plugin).is_some_and(forbidden);
+                let sharing = self.voice.as_ref().is_some_and(|v| v.share_plugins().iter().any(|p| forbidden(p)));
                 let watching = self.voice.as_ref().and_then(Voice::watch_plugin).is_some_and(forbidden);
                 if watching {
                     self.watch(None);
@@ -757,6 +767,7 @@ impl Actor {
             output: self.settings.output_device.clone(),
             extensions: self.settings.active_extensions(Track::Microphone),
             voices: self.settings.active_extensions(Track::Voices),
+            screen_gain: self.settings.stream_volume as f32 / 100.0,
             muted: self.muted || self.deafened,
             deafened: self.deafened,
         }
@@ -792,9 +803,9 @@ impl Actor {
         self.to_server(ClientCommand::VoiceWatch { user_id: watched });
     }
 
-    fn share(&mut self, source: Option<&Source>) {
+    fn share(&mut self, what: Option<(Source, Option<Listen>)>) {
         let Some(voice) = &mut self.voice else { return };
-        let Some(source) = source else {
+        let Some((source, listen)) = what else {
             voice.stop_share();
             self.update(Update::Sharing(false));
             return self.announce();
@@ -803,7 +814,8 @@ impl Actor {
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();
         let (limits, fps) = (self.settings.stream_quality.limits(), self.settings.stream_fps);
-        let started = voice.share(number, source, limits, fps, move |result| {
+        let sound = listen.and_then(|listen| Some((Listener::find(&self.settings.plugins)?, listen)));
+        let started = voice.share(number, &source, sound, limits, fps, move |result| {
             drop(internal.send(Internal::ShareStarted { number, result }));
         });
         // Before it has started, so that the user can change their mind. The

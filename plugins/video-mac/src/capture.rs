@@ -49,7 +49,14 @@ fn describe(error: *mut NSError) -> String {
     unsafe { error.as_ref() }.map_or_else(|| "неизвестная ошибка".into(), |e| e.localizedDescription().to_string())
 }
 
-fn content() -> Result<Retained<SCShareableContent>, String> {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Windows {
+    OnScreen,
+    All,
+}
+
+/// Screens, windows, and the programs that have such windows.
+pub fn content(windows: Windows) -> Result<Retained<SCShareableContent>, String> {
     let (tx, rx) = channel();
     let done = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         // SAFETY: null or a live object, retained here.
@@ -59,7 +66,9 @@ fn content() -> Result<Retained<SCShareableContent>, String> {
     // SAFETY: the block may run on any thread.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &done,
+            true,
+            windows == Windows::OnScreen,
+            &done,
         );
     }
     let content = rx.recv_timeout(LIST_TIMEOUT).map_err(|_| "система не ответила".to_owned())?;
@@ -74,7 +83,7 @@ fn scale(display: CGDirectDisplayID) -> f64 {
 }
 
 pub fn sources() -> Result<Vec<Source>, String> {
-    let content = content()?;
+    let content = content(Windows::OnScreen)?;
     let mut list = vec![];
     // SAFETY: getters on live objects.
     unsafe {
@@ -107,7 +116,7 @@ pub fn sources() -> Result<Vec<Source>, String> {
 fn find(id: &str) -> Result<(Retained<SCContentFilter>, (f64, f64)), String> {
     let (kind, number) = id.split_once(':').ok_or("неизвестный источник")?;
     let number: u32 = number.parse().map_err(|_| "неизвестный источник")?;
-    let content = content()?;
+    let content = content(Windows::OnScreen)?;
     // SAFETY: calls on live objects.
     unsafe {
         if kind == "display" {
@@ -253,15 +262,26 @@ impl Output {
     }
 }
 
-struct Capture {
+/// A running stream with its delegate, which it does not keep alive.
+pub struct Capture<R> {
     stream: Retained<SCStream>,
-    /// The stream does not keep its delegate alive.
-    _receiver: Retained<Receiver>,
+    _receiver: Retained<R>,
 }
 
 // SAFETY: SCStream may be used from any thread, and the receiver is only
 // touched by the stream.
-unsafe impl Send for Capture {}
+unsafe impl<R> Send for Capture<R> {}
+
+impl<R> Capture<R> {
+    pub fn start(stream: Retained<SCStream>, receiver: Retained<R>) -> Result<Self, String> {
+        let capture = Self { stream, _receiver: receiver };
+        let (tx, started) = channel();
+        // SAFETY: the block may run on any thread.
+        unsafe { capture.stream.startCaptureWithCompletionHandler(Some(&completion(tx))) };
+        started.recv_timeout(START_TIMEOUT).map_err(|_| "система не ответила".to_owned())??;
+        Ok(capture)
+    }
+}
 
 fn completion(done: Sender<Result<(), String>>) -> RcBlock<dyn Fn(*mut NSError)> {
     RcBlock::new(move |error: *mut NSError| {
@@ -295,15 +315,10 @@ pub fn start(request: Request, sink: Sink) -> Result<Box<dyn Share>, String> {
             .map_err(|e| e.localizedDescription().to_string())?;
         stream
     };
-    let capture = Capture { stream, _receiver: receiver };
-    let (tx, started) = channel();
-    // SAFETY: the block may run on any thread.
-    unsafe { capture.stream.startCaptureWithCompletionHandler(Some(&completion(tx))) };
-    started.recv_timeout(START_TIMEOUT).map_err(|_| "система не ответила".to_owned())??;
-    Ok(Box::new(encoding.fed_by(capture)))
+    Ok(Box::new(encoding.fed_by(Capture::start(stream, receiver)?)))
 }
 
-impl Drop for Capture {
+impl<R> Drop for Capture<R> {
     fn drop(&mut self) {
         let (tx, stopped) = channel();
         // SAFETY: as for the start. Fails if the stream has ended by itself.

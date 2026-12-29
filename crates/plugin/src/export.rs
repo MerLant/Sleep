@@ -9,6 +9,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::Plugin;
+use crate::sound::Sound;
 use crate::video::Video;
 
 /// Identifies the compiler and the source of this crate.
@@ -30,13 +31,14 @@ pub struct Header {
 pub struct Exports {
     pub nodes: &'static [Plugin],
     pub video: Option<Video>,
+    pub sound: Option<Sound>,
     /// Runs the closure with the plugin's own standard library, and returns
     /// whether it got to its end. Not for plugins to set.
     pub guard: fn(&mut dyn FnMut()) -> bool,
 }
 
 impl Exports {
-    pub const NONE: Self = Self { nodes: &[], video: None, guard };
+    pub const NONE: Self = Self { nodes: &[], video: None, sound: None, guard };
 }
 
 fn guard(f: &mut dyn FnMut()) -> bool {

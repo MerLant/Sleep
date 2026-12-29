@@ -7,7 +7,7 @@ publish.workspace = true
 
 [package.metadata.sleep]
 name = "Экран на Windows"
-about = "Показывает экран и смотрит чужой на видеокарте"
+about = "Показывает экран со звуком и смотрит чужой на видеокарте"
 platforms = ["windows"]
 
 [lib]
@@ -15,6 +15,8 @@ crate-type = ["cdylib"]
 
 [target.'cfg(windows)'.dependencies]
 sleep-plugin.workspace = true
+# `windows::core::implement` refers to it.
+windows-core.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
     "Graphics_Capture",
@@ -24,8 +26,12 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Threading",

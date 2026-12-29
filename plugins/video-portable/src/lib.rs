@@ -1,10 +1,19 @@
 //! Shows screens on any system, through CPU memory: `pinray` captures, OpenH264
-//! encodes and decodes. Realistic up to about 1080p30.
+//! encodes and decodes. Realistic up to about 1080p30. Captures the sound of
+//! programs on Linux; other systems have plugins of their own for that.
 
 mod capture;
 mod codec;
+#[cfg(target_os = "linux")]
+mod sound;
 
+use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
+
+#[cfg(target_os = "linux")]
+const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, start: sound::start });
+#[cfg(not(target_os = "linux"))]
+const SOUND: Option<Sound> = None;
 
 sleep_plugin::export! {
     video: Some(Video {
@@ -12,6 +21,7 @@ sleep_plugin::export! {
         // The client draws the pictures.
         watch: Some(|_, pictures| Ok(Box::new(codec::Viewer::new(pictures)?))),
     }),
+    sound: SOUND,
 }
 
 #[cfg(test)]

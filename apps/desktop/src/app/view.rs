@@ -10,6 +10,7 @@ use gpui_component::input::Input;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Sizable};
 use sleep_media_audio::{Control, Extension, Place, Track};
+use sleep_media_video::Listen;
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, section};
 
@@ -496,7 +497,7 @@ impl AppView {
         div().flex_1().min_w_0().h_full().flex().flex_col().child(body)
     }
 
-    fn header(&self, title: impl Into<SharedString>, close: Option<Button>) -> impl IntoElement {
+    fn header(&self, title: impl Into<SharedString>, close: Option<AnyElement>) -> impl IntoElement {
         div()
             .h(px(48.0))
             .flex_none()
@@ -510,11 +511,14 @@ impl AppView {
             .children(close)
     }
 
-    fn close_button(&self, cx: &mut Cx) -> Button {
-        icon_button("close", "x", "Закрыть").small().on_click(cx.listener(|this, _, _, cx| {
-            this.center = Center::Chat;
-            cx.notify();
-        }))
+    fn close_button(&self, cx: &mut Cx) -> AnyElement {
+        icon_button("close", "x", "Закрыть")
+            .small()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.center = Center::Chat;
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn chat_view(&self, cx: &mut Cx) -> impl IntoElement {
@@ -629,6 +633,26 @@ impl AppView {
             Some((width, height)) => format!("Экран: {} · {width}×{height}", self.model.name(user)),
             None => format!("Экран: {}", self.model.name(user)),
         };
+        let volume = self.settings.stream_volume;
+        let step = |id, label, to: Option<u32>| {
+            Button::new(id).xsmall().outline().label(label).disabled(to.is_none()).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if let Some(to) = to {
+                        this.set_stream_volume(to);
+                        cx.notify();
+                    }
+                },
+            ))
+        };
+        let volume = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(icon("volume-2").size_4().text_color(color::faint()))
+            .child(step("quieter", "−", volume.checked_sub(10)))
+            .child(div().w(px(40.0)).text_center().child(format!("{volume} %")))
+            .child(step("louder", "+", Some(volume + 10).filter(|v| *v <= 200)));
         let close = icon_button("stop-watching", "x", "Закрыть").small().on_click(cx.listener(|this, _, _, cx| {
             this.stop_watching(cx);
             cx.notify();
@@ -637,18 +661,26 @@ impl AppView {
             .image
             .clone()
             .map(|i| gpui::img(i).object_fit(gpui::ObjectFit::Contain).size_full().into_any_element());
-        div().size_full().flex().flex_col().child(self.header(title, Some(close))).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .bg(gpui::black())
-                .children(self.native.clone())
-                .children(picture)
-                .when(self.picture.is_none(), |d| {
-                    d.child(div().absolute().inset_0().child(empty("", "Ждём картинку…")))
-                }),
-        )
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.header(
+                title,
+                Some(div().flex().flex_none().items_center().gap_3().child(volume).child(close).into_any_element()),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .bg(gpui::black())
+                    .children(self.native.clone())
+                    .children(picture)
+                    .when(self.picture.is_none(), |d| {
+                        d.child(div().absolute().inset_0().child(empty("", "Ждём картинку…")))
+                    }),
+            )
     }
 
     fn picker_view(&self, cx: &mut Cx) -> impl IntoElement {
@@ -663,18 +695,18 @@ impl AppView {
                     .iter()
                     .enumerate()
                     .map(|(i, source)| {
-                        let chosen = source.clone();
                         div()
                             .id(("source", i))
                             .px_3()
                             .py_2()
                             .rounded_md()
                             .cursor_pointer()
+                            .when(self.chosen == Some(i), |d| d.bg(color::raised()).text_color(color::moon()))
                             .hover(|s| s.bg(color::raised()))
                             .truncate()
                             .child(source.title.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_share(chosen.clone());
+                                this.chosen = Some(i);
                                 cx.notify();
                             }))
                     })
@@ -688,6 +720,65 @@ impl AppView {
             .flex_col()
             .child(self.header("Что показать", Some(self.close_button(cx))))
             .child(div().flex_1().min_h_0().child(body))
+            .children(self.sources.as_ref().is_some_and(|s| !s.is_empty()).then(|| self.picker_footer(cx)))
+    }
+
+    /// The sound, which need not belong to what is shown, and the start.
+    fn picker_footer(&self, cx: &mut Cx) -> impl IntoElement {
+        let set = |id: &'static str, label: &'static str, listen: Option<Listen>| {
+            choice(id, label, self.listen == listen).on_click(cx.listener(move |this, _, _, cx| {
+                this.listen = listen.clone();
+                cx.notify();
+            }))
+        };
+        let sound = if self.can_share_sound() {
+            let apps = self.apps.iter().enumerate().map(|(i, app)| {
+                let on = matches!(&self.listen, Some(Listen::Apps(chosen)) if chosen.contains(&app.id));
+                let id = app.id.clone();
+                choice(("app", i), app.name.clone(), on).on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_app(&id);
+                    cx.notify();
+                }))
+            });
+            let apps = div().id("apps").max_h(px(150.0)).overflow_y_scroll().flex().flex_wrap().gap_2().children(apps);
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().flex().gap_2().child(set("sound-none", "Без звука", None)).child(set(
+                    "sound-all",
+                    "Весь компьютер",
+                    Some(Listen::Everything),
+                )))
+                .when(!self.apps.is_empty(), |d| {
+                    d.child(div().text_xs().text_color(color::muted()).child("Или одна или несколько программ:"))
+                        .child(apps)
+                })
+        } else {
+            div().text_xs().text_color(color::muted()).child("Включённые плагины не умеют передавать звук")
+        };
+        div()
+            .flex_none()
+            .p_4()
+            .border_t_1()
+            .border_color(color::line())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section("Звук"))
+            .child(sound)
+            .child(
+                div().flex().justify_end().child(
+                    Button::new("start-share")
+                        .primary()
+                        .label("Начать демонстрацию")
+                        .disabled(self.chosen.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_share();
+                            cx.notify();
+                        })),
+                ),
+            )
     }
 
     fn settings_view(&self, cx: &mut Cx) -> impl IntoElement {

@@ -17,6 +17,9 @@ openh264.workspace = true
 pinray.workspace = true
 sleep-plugin.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire.workspace = true
+
 # The tests go through the client's side of the interface.
 [dev-dependencies]
 sleep-media-video.workspace = true

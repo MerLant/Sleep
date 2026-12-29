@@ -1,4 +1,5 @@
-//! cpal streams reduced to "a ring of mono f32 at some rate".
+//! cpal streams reduced to rings of f32 at some rate: mono from the microphone,
+//! stereo to the speakers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,7 +55,8 @@ pub struct Input {
 }
 
 pub struct Output {
-    pub ring: Producer<f32>,
+    /// Left and right.
+    pub ring: Producer<[f32; 2]>,
     pub rate: u32,
     /// Largest block the device has asked for, in frames.
     pub block: Arc<AtomicUsize>,
@@ -170,7 +172,7 @@ pub fn open_output(name: Option<&str>, failed: Arc<AtomicBool>) -> Result<Output
 fn render<T: SizedSample + FromSample<f32>>(
     device: &Device,
     config: &SupportedStreamConfig,
-    mut ring: Consumer<f32>,
+    mut ring: Consumer<[f32; 2]>,
     block: Arc<AtomicUsize>,
     failed: Arc<AtomicBool>,
 ) -> Result<Stream, AudioError> {
@@ -180,7 +182,7 @@ fn render<T: SizedSample + FromSample<f32>>(
         move |data: &mut [T], _: &_| {
             block.fetch_max(data.len() / channels, Ordering::Relaxed);
             for frame in data.chunks_exact_mut(channels) {
-                frame.fill(T::from_sample_(ring.pop().unwrap_or(0.0)));
+                spread(ring.pop().unwrap_or_default(), frame);
             }
         },
         on_error(failed),
@@ -189,9 +191,28 @@ fn render<T: SizedSample + FromSample<f32>>(
     Ok(stream)
 }
 
+/// A single speaker, and any beyond the first two, get both sides.
+fn spread<T: SizedSample + FromSample<f32>>([left, right]: [f32; 2], frame: &mut [T]) {
+    frame.fill(T::from_sample_(f32::midpoint(left, right)));
+    if let [l, r, ..] = frame {
+        (*l, *r) = (T::from_sample_(left), T::from_sample_(right));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_fits_any_number_of_speakers() {
+        let spread = |n| {
+            let mut frame = vec![9.0f32; n];
+            super::spread([0.5, 0.25], &mut frame);
+            frame
+        };
+        assert_eq!((spread(1), spread(2)), (vec![0.375], vec![0.5, 0.25]));
+        assert_eq!(spread(4), [0.5, 0.25, 0.375, 0.375]);
+    }
 
     #[test]
     fn a_single_live_channel_keeps_its_level() {

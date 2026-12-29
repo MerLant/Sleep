@@ -206,7 +206,7 @@ impl Peer {
             match t.state {
                 OutState::ToOpen => {
                     let kind = match t.kind {
-                        TrackKind::Voice => MediaKind::Audio,
+                        TrackKind::Voice | TrackKind::ScreenSound => MediaKind::Audio,
                         TrackKind::Screen => MediaKind::Video,
                     };
                     t.state = OutState::Opening(api.add_media(kind, Direction::SendOnly, None, None, None));
@@ -541,13 +541,16 @@ impl Engine {
                 p.closing.get_or_insert("connection lost");
             }
             Event::MediaAdded(m) => {
+                let known = |kind| p.tracks_in.iter().any(|t| t.kind == kind);
+                // In the order of the offer, where the voice comes first.
                 let kind = match m.kind {
+                    MediaKind::Audio if known(TrackKind::Voice) => TrackKind::ScreenSound,
                     MediaKind::Audio => TrackKind::Voice,
                     MediaKind::Video => TrackKind::Screen,
                 };
                 // Only the client's own offer adds receiving media, and one
                 // track per kind is all the protocol allows.
-                if m.direction.is_receiving() && p.tracks_in.iter().all(|t| t.kind != kind) {
+                if m.direction.is_receiving() && !known(kind) {
                     p.tracks_in.push(TrackIn { mid: m.mid, kind, keyframe_asked: None });
                     let (user, room) = (p.user, p.room);
                     let others: Vec<_> =

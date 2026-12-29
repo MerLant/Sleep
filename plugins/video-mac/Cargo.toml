@@ -7,7 +7,7 @@ publish.workspace = true
 
 [package.metadata.sleep]
 name = "Экран на Mac"
-about = "Показывает экран и смотрит чужой на видеоядре Mac, без копирования кадров"
+about = "Показывает экран со звуком и смотрит чужой на видеоядре Mac, без копирования кадров"
 platforms = ["macos"]
 
 [lib]
@@ -17,6 +17,7 @@ crate-type = ["cdylib"]
 block2.workspace = true
 dispatch2.workspace = true
 objc2.workspace = true
+objc2-core-audio-types.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-core-media.workspace = true

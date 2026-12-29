@@ -7438,6 +7438,7 @@ dependencies = [
  "block2 0.6.2",
  "dispatch2",
  "objc2 0.6.5",
+ "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-media",
@@ -7456,6 +7457,7 @@ version = "0.1.0"
 dependencies = [
  "openh264",
  "pinray",
+ "pipewire",
  "sleep-media-video",
  "sleep-plugin",
 ]
@@ -7468,6 +7470,7 @@ dependencies = [
  "sleep-media-video",
  "sleep-plugin",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
