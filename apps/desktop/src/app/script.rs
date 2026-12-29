@@ -10,7 +10,7 @@ use gpui::{
     Window,
 };
 use sleep_media_audio::Track;
-use sleep_media_video::Sharer;
+use sleep_media_video::sharers;
 use sleep_plugin::ui::{Input, View};
 use sleep_protocol::ChannelKind;
 
@@ -51,13 +51,12 @@ impl AppView {
                 }
             }
             ("unwatch", _) => self.stop_watching(cx),
-            ("picker", _) => self.toggle_share(),
-            ("mixer", _) => self.open_sharing(),
-            ("share", _) => self.start_share(),
-            // `sharer:video-mac` opens the panel of this plugin.
+            ("picker", _) => self.toggle_share(cx),
+            ("mixer", _) => self.open_sharing(cx),
+            // `sharer:video-mac` opens the page of this plugin.
             ("sharer", folder) => {
-                if let Some(sharer) = Sharer::all(&self.settings.plugins).into_iter().find(|s| s.plugin() == folder) {
-                    self.open_picker(sharer);
+                if let Some(plugin) = sharers(&self.settings.plugins).into_iter().find(|p| p.folder == folder) {
+                    self.open_sharer(&plugin.folder, cx);
                 }
             }
             // Things of plugins: `click:Без звука` clicks the first one whose name begins

@@ -1,6 +1,6 @@
 //! User preferences (TOML) and the login token (system keychain).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -77,8 +77,6 @@ pub struct Settings {
     pub voices: Vec<Slot>,
     /// Of those whose volume has been changed.
     pub volumes: Vec<Volumes>,
-    /// What plugins remember about showing the screen, by folder.
-    pub sharing: BTreeMap<String, sleep_media_video::Values>,
 }
 
 impl Default for Settings {
@@ -93,7 +91,6 @@ impl Default for Settings {
             extensions: vec![],
             voices: vec![],
             volumes: vec![],
-            sharing: BTreeMap::new(),
         }
     }
 }
@@ -331,7 +328,6 @@ mod tests {
         s.extensions[0].on = false;
         s.extensions[0].values.insert("volume".into(), 70.0);
         s.sharer = Some("video-mac".into());
-        s.sharing.insert("video-mac".into(), [("apps".into(), "Firefox\nМузыка".into())].into());
         assert_eq!(parse(&toml::to_string_pretty(&s).unwrap()), s);
     }
 }

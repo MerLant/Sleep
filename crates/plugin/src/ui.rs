@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::events::Events;
+use crate::sound::Sounds;
+use crate::video::Request;
 use crate::{Control, Param, Track};
 
 // ---- the plugin's side ----
@@ -48,6 +50,7 @@ pub enum Action {
     Configure { node: String, param: String, value: f32 },
     Message { node: String, message: Box<dyn Any + Send> },
     ChooseFiles { id: String, prompt: String },
+    Share { request: Request, sounds: Sounds },
 }
 
 impl Client {
@@ -95,6 +98,13 @@ impl Client {
     /// the user changes their mind.
     pub fn choose_files(&self, id: impl Into<String>, prompt: impl Into<String>) {
         self.0.send(Action::ChooseFiles { id: id.into(), prompt: prompt.into() });
+    }
+
+    /// Shows this to the others in the room, with this sound. If the plugin shows
+    /// something already, changes it without a pause. What is shown comes back in
+    /// [`App::shown`].
+    pub fn share(&self, request: Request, sounds: Sounds) {
+        self.0.send(Action::Share { request, sounds });
     }
 }
 
@@ -145,6 +155,8 @@ pub struct App {
     pub watching: Option<i64>,
     /// Which of the plugin's own pages is open.
     pub page: Option<String>,
+    /// What the user shows with this plugin.
+    pub shown: Option<Request>,
     /// The plugin's own nodes, for every track they fit.
     pub nodes: Vec<Node>,
 }

@@ -14,13 +14,14 @@ use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
 use sleep_media_audio::{Extension, Track};
-use sleep_media_video::Sharer;
+use sleep_media_video::sharers;
+use sleep_plugin::loader::Plugin;
 use sleep_plugin::ui::{self, Region};
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
 use super::plugin_ui::Owner;
-use super::{AppView, Ask, Center, Picker, Stage, TYPING_SHOWN};
+use super::{AppView, Ask, Center, Stage, TYPING_SHOWN};
 use crate::backend::Command;
 use crate::settings::{Heard, Volumes};
 
@@ -197,9 +198,6 @@ impl AppView {
 
     /// Channels and chat share one pane. Switching between them never resizes the video.
     fn main_view(&mut self, width: gpui::Pixels, cx: &mut Cx) -> Div {
-        if self.center != Center::SharePicker {
-            self.picker = None;
-        }
         let wide = width > px(1080.0);
         let native_video = self.native.is_some() && self.center == Center::Content && self.watching.is_some();
         let menu = self.participant_menu(cx).map(|menu| {
@@ -212,7 +210,6 @@ impl AppView {
         });
         let body = match (self.center, self.watching) {
             (Center::Settings, _) => Some(self.settings_view(cx).into_any_element()),
-            (Center::SharePicker, _) => Some(self.picker_view(cx).into_any_element()),
             (Center::People, _) => Some(self.members_view(cx).into_any_element()),
             (Center::Page(plugin), _) => Some(self.page_view(plugin, cx)),
             (Center::Content, Some(user)) => Some(self.screen_view(user, cx).into_any_element()),
@@ -1035,9 +1032,9 @@ impl AppView {
                             "Показать экран…"
                         })
                         .disabled(!voice.connected && !voice.sharing)
-                        .on_click(act(cx, |this, _| {
+                        .on_click(act(cx, |this, cx| {
                             this.tuned = None;
-                            this.toggle_share();
+                            this.toggle_share(cx);
                         })),
                 );
         } else if state.sharing {
@@ -1104,11 +1101,11 @@ impl AppView {
         } else {
             icon_button("share", "monitor-up", "Показать экран…").outline().disabled(!voice.connected)
         }
-        .on_click(act(cx, |this, _| this.toggle_share()));
+        .on_click(act(cx, |this, cx| this.toggle_share(cx)));
         let mixer = voice.sharing.then(|| {
             icon_button("share-sound", "sliders-vertical", "Окно, качество и звук показа")
                 .outline()
-                .on_click(act(cx, |this, _| this.open_sharing()))
+                .on_click(act(cx, |this, cx| this.open_sharing(cx)))
         });
         let [before, after] = self.around(&Region::Switches, cx);
         row.relative().children(before).child(share).children(mixer).children(after)
@@ -1146,11 +1143,7 @@ impl AppView {
     }
 
     pub fn close_button(&self, cx: &mut Cx) -> AnyElement {
-        let label = match (self.center, self.watching) {
-            (Center::SharePicker, _) if !self.voice.as_ref().is_some_and(|v| v.sharing) => "Отмена",
-            (_, Some(_)) => "← К трансляции",
-            _ => "Закрыть",
-        };
+        let label = if self.watching.is_some() { "← К трансляции" } else { "Закрыть" };
         Button::new("close")
             .small()
             .outline()
@@ -1323,57 +1316,14 @@ impl AppView {
         div().w_full().flex().child(row).into_any_element()
     }
 
-    /// The plugin decides what can be chosen; we only draw it, and start.
-    fn picker_view(&self, cx: &mut Cx) -> impl IntoElement {
-        let sharing = self.voice.as_ref().is_some_and(|v| v.sharing);
-        let body = match &self.picker {
-            None => empty("Для демонстрации нужен видеоплагин", crate::plugins::INSTALL_VIDEO).into_any_element(),
-            Some(Picker { failed: Some(e), .. }) => empty("Плагин не может показать экран", e).into_any_element(),
-            Some(Picker { views: None, .. }) => empty("", "Ищу экраны и окна…").into_any_element(),
-            Some(Picker { views: Some(views), .. }) => div()
-                .id("panel")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_4()
-                .children(
-                    views.iter().enumerate().map(|(i, v)| self.draw(Owner::Panel, &format!("panel-{i}"), v, true, cx)),
-                )
-                .into_any_element(),
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(self.header("Демонстрация экрана", Some(self.close_button(cx))))
-            .children(self.sharers(cx))
-            .child(div().flex_1().min_h_0().child(body))
-            .children(self.picker.as_ref().map(|_| {
-                div().flex_none().p_4().border_t_1().border_color(color::line()).flex().justify_end().child(
-                    Button::new("start-share")
-                        .primary()
-                        .label(if sharing {
-                            "Переключить показ"
-                        } else {
-                            "Начать демонстрацию"
-                        })
-                        .disabled(!self.has_choice())
-                        .on_click(act(cx, |this, _| this.start_share())),
-                )
-            }))
-    }
-
     /// Which plugin shows the screen, if there are several.
-    fn sharers(&self, cx: &mut Cx) -> Option<Div> {
-        let sharers = Sharer::all(&self.settings.plugins);
-        let current = self.picker.as_ref()?.panel.plugin();
-        let button = |sharer: Sharer| {
-            let folder = sharer.plugin();
+    pub fn sharers(&self, current: &str, cx: &mut Cx) -> Option<Div> {
+        let sharers = sharers(&self.settings.plugins);
+        let button = |plugin: &'static Plugin| {
+            let folder = plugin.folder.as_str();
             let title = self.plugins.iter().find(|p| p.folder == folder).map_or(folder, |p| &p.title);
             choice(SharedString::from(folder), title.to_owned(), folder == current)
-                .on_click(act(cx, move |this, _| this.open_picker(sharer)))
+                .on_click(act(cx, move |this, cx| this.open_sharer(folder, cx)))
         };
         (sharers.len() > 1)
             .then(|| div().flex_none().px_4().flex().flex_wrap().gap_2().children(sharers.into_iter().map(button)))

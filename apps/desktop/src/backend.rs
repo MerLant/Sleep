@@ -14,7 +14,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::Track;
 use sleep_media_core::{PeerEvent, local_ip_towards};
-use sleep_media_video::{PanelEvent, Picture, Shown, Sounds, Stream, Viewer};
+use sleep_media_video::{Picture, Shown, Sounds, Stream, Viewer};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -97,8 +97,6 @@ pub enum Update {
         user: UserId,
         speaking: bool,
     },
-    /// From where the user chooses what to show, in the plugin with this folder.
-    Panel(&'static str, PanelEvent),
     /// What the plugin with this folder draws in the window, or wants.
     PluginUi(&'static str, UiEvent),
     Devices {
@@ -148,12 +146,6 @@ impl Backend {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
-    }
-
-    /// Passes on what the panel of this plugin reports.
-    pub fn on_panel(&self, plugin: &'static str) -> impl FnMut(PanelEvent) + Send + 'static {
-        let updates = self.updates.clone();
-        move |event| drop(updates.send(Update::Panel(plugin, event)))
     }
 
     /// Passes on what the plugin draws, or wants.

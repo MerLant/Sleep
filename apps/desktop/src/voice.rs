@@ -591,9 +591,8 @@ mod tests {
 
     use sleep_plugin::export::Exports;
     use sleep_plugin::loader::Plugin;
-    use sleep_plugin::panel::Values;
     use sleep_plugin::sound::{self, Sound};
-    use sleep_plugin::video::{self, Request, Sharing, Sink, Video};
+    use sleep_plugin::video::{self, Request, Sink, Video};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
@@ -611,8 +610,7 @@ mod tests {
     }
 
     /// Starts when the test lets it, like a system that asks for permission.
-    const SLOW: Video =
-        Video { sharing: Some(Sharing { panel: |_, _| Err("не нужно".into()), start }), watch: None };
+    const SLOW: Video = Video { share: Some(start), watch: None };
     static GO: Mutex<Option<Receiver<()>>> = Mutex::new(None);
     static STOPPED: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
@@ -676,7 +674,7 @@ mod tests {
         let (tx, started) = channel();
         let share = |voice: &mut Voice, number, listen| {
             let tx = tx.clone();
-            let (source, options) = ("screen".into(), Values::new());
+            let (source, options) = ("screen".into(), Default::default());
             let request = Request { source, max_width: 640, max_height: 360, fps: 30, adaptive: true, options };
             let stream = Stream::new(slow, request, Sounds::from([(listen, 100)])).unwrap();
             voice.share(number, stream, move |r| drop(tx.send(r))).unwrap();
@@ -751,10 +749,7 @@ mod tests {
 
     #[test]
     fn another_capture_takes_over_without_a_pause() {
-        const NAMED: Video = Video {
-            sharing: Some(Sharing { panel: |_, _| Err("не нужно".into()), start: start_named }),
-            watch: None,
-        };
+        const NAMED: Video = Video { share: Some(start_named), watch: None };
         let exports = Exports { video: Some(NAMED), ..Exports::NONE };
         let plugin = Plugin::new(Path::new("named"), exports).unwrap();
         let (peer, mut sent) = unbounded_channel();
@@ -770,7 +765,7 @@ mod tests {
             updates,
         };
         let stream = |source: &str| {
-            let (source, options) = (source.into(), Values::new());
+            let (source, options) = (source.into(), Default::default());
             let request = Request { source, max_width: 640, max_height: 360, fps: 30, adaptive: true, options };
             Stream::new(plugin, request, Sounds::new()).unwrap()
         };

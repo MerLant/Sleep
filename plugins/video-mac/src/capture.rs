@@ -29,11 +29,11 @@ use objc2_screen_capture_kit::{
 };
 use sleep_plugin::ui::Image;
 use sleep_plugin::video::{Kind, PREVIEW, Request, Share, Sink, Source};
-use sleep_plugin_kit::panel::add_pictures;
+use sleep_plugin_kit::panel::{add_pictures, option};
 use sleep_plugin_kit::sharing::{Encoding, Frames, fit};
 
+use crate::CURSOR;
 use crate::codec::{Encoder, Frame};
-use crate::panel;
 
 /// The permission prompt may be on the screen meanwhile.
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -222,7 +222,7 @@ fn configuration((width, height): (u32, u32), request: &Request) -> Retained<SCS
         c.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_601_4);
         // Viewers take the picture for sRGB, while most Macs have P3 screens.
         c.setColorSpaceName(kCGColorSpaceSRGB);
-        c.setShowsCursor(panel::shows_cursor(&request.options));
+        c.setShowsCursor(option(&request.options, &CURSOR) != 0.0);
         c.setQueueDepth(SURFACES);
         if c.respondsToSelector(sel!(setCaptureResolution:)) {
             c.setCaptureResolution(SCCaptureResolutionType::Best);

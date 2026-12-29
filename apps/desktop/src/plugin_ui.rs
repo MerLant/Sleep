@@ -23,7 +23,7 @@ pub enum UiEvent {
 }
 
 enum Message {
-    App(App),
+    App(Box<App>),
     Input(String, Input),
     Redraw,
     /// What was shown last is on the screen.
@@ -133,7 +133,7 @@ impl Host {
 
     pub fn tell(&mut self, app: App) {
         if self.told.as_ref() != Some(&app) {
-            let _ = self.inbox.send(Message::App(app.clone()));
+            let _ = self.inbox.send(Message::App(Box::new(app.clone())));
             self.told = Some(app);
         }
     }

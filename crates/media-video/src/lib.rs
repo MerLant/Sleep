@@ -2,22 +2,19 @@
 //! [`sleep_plugin::video`].
 //!
 //! All of it is done by plugins; without them there is no video. One lets the user
-//! choose in its [`Panel`], captures and encodes, another may decode what arrives. That one draws the
-//! pictures itself, in a view that is part of the client's window, or hands them
+//! choose on its page, captures and encodes, another may decode what arrives. That one
+//! draws the pictures itself, in a view that is part of the client's window, or hands them
 //! over in memory where that is not possible. The [sound](Listener) that goes with a
 //! screen is captured apart from it, by the same plugin.
 
-mod panel;
 mod sound;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-pub use panel::{Panel, PanelEvent, Sharer, Stream};
 use sleep_plugin::events;
 use sleep_plugin::loader::{Owned, Plugin, loaded};
-pub use sleep_plugin::panel::Values;
-use sleep_plugin::video::{self, Pictures, Sink, Watch};
+use sleep_plugin::video::{self, Pictures, Sink, StartShare, Watch};
 pub use sleep_plugin::video::{Picture, Request, ShareEvent, Shown};
 pub use sound::{App, Listen, Listener, Listening, Sounds};
 
@@ -42,6 +39,38 @@ impl<T: ?Sized, E> Running<T, E> {
     }
 }
 
+/// Those of these plugins, given by folder, that can show the user's screen.
+pub fn sharers(folders: &[String]) -> Vec<&'static Plugin> {
+    let shares = |p: &&Plugin| p.exports.ui.is_some() && p.exports.video.is_some_and(|v| v.share.is_some());
+    loaded(folders).into_iter().filter(shares).collect()
+}
+
+/// What the user has chosen, ready to be [shown](Share).
+#[derive(Clone)]
+pub struct Stream {
+    plugin: &'static Plugin,
+    start: StartShare,
+    pub request: Request,
+    /// What is heard with it at first.
+    pub sounds: Sounds,
+}
+
+impl Stream {
+    pub fn new(plugin: &'static Plugin, request: Request, sounds: Sounds) -> Option<Self> {
+        Some(Self { plugin, start: plugin.exports.video?.share?, request, sounds })
+    }
+
+    /// Folder name of the plugin.
+    pub fn plugin(&self) -> &'static str {
+        &self.plugin.folder
+    }
+
+    /// Captures the sound that goes with it.
+    pub fn listener(&self) -> Option<Listener> {
+        Listener::of(self.plugin)
+    }
+}
+
 /// A stream that is being captured and encoded. Dropping it stops the plugin and
 /// waits for it.
 pub struct Share(Running<dyn video::Share, ShareEvent>);
@@ -54,7 +83,7 @@ impl Share {
         bitrate: u32,
         on_event: impl FnMut(ShareEvent) + Send + 'static,
     ) -> Result<Self, String> {
-        let (start, request) = (stream.sharing.start, stream.request.clone());
+        let (start, request) = (stream.start, stream.request.clone());
         Running::start(stream.plugin, on_event, |l| start(request, bitrate, Sink::new(l.events()))).map(Self)
     }
 
@@ -146,9 +175,7 @@ mod tests {
 
     use sleep_plugin::export::Exports;
     use sleep_plugin::loader;
-    use sleep_plugin::panel::{self, Panel as _};
-    use sleep_plugin::ui::{Input, View, text};
-    use sleep_plugin::video::{Sharing, Video};
+    use sleep_plugin::video::Video;
     use sleep_plugin_kit::sharing::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
 
     use super::*;
@@ -156,40 +183,15 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     /// "Captures" single bytes, and encodes them together with the bitrate.
-    const BOTH: Video = Video {
-        sharing: Some(Sharing { panel: |values, _| Ok(Box::new(TestPanel(values.clone()))), start }),
-        watch: Some(|native, pictures| Ok(Box::new(TestViewer(native, pictures)))),
-    };
+    const BOTH: Video =
+        Video { share: Some(start), watch: Some(|native, pictures| Ok(Box::new(TestViewer(native, pictures)))) };
 
     /// Somebody's faster viewer.
-    const FASTER: Video = Video { sharing: None, ..BOTH };
-
-    const REFUSING: Video =
-        Video { sharing: Some(Sharing { panel: |_, _| Err("нет доступа".into()), start }), watch: None };
-
-    /// Shows the source that was clicked last, and remembers it.
-    struct TestPanel(Values);
-    impl panel::Panel for TestPanel {
-        fn view(&self) -> Vec<View> {
-            vec![text(self.0.get("source").cloned().unwrap_or_default())]
-        }
-        fn input(&mut self, id: &str, input: Input) {
-            assert!(input == Input::Click, "expected in this test");
-            self.0.insert("source".into(), id.into());
-        }
-        fn request(&self) -> Option<Request> {
-            let source = self.0.get("source")?.clone();
-            let options = Values::new();
-            Some(Request { source, max_width: 640, max_height: 360, fps: 60, adaptive: true, options })
-        }
-        fn values(&self) -> Values {
-            self.0.clone()
-        }
-    }
+    const FASTER: Video = Video { share: None, ..BOTH };
 
     fn stream(plugin: &'static Plugin, source: &str) -> Stream {
-        let values = Values::from([("source".into(), source.into())]);
-        let request = TestPanel(values).request().unwrap();
+        let (source, options) = (source.into(), Default::default());
+        let request = Request { source, max_width: 640, max_height: 360, fps: 60, adaptive: true, options };
         Stream::new(plugin, request, Sounds::new()).unwrap()
     }
 
@@ -261,38 +263,14 @@ mod tests {
     }
 
     fn plugin(name: &str, video: Video) -> &'static Plugin {
-        Plugin::new(Path::new(name), Exports { video: Some(video), ..Exports::NONE }).unwrap()
+        Plugin::new(
+            Path::new(name),
+            Exports { video: Some(video), ui: Some(|_| Err("не нужно".into())), ..Exports::NONE },
+        )
+        .unwrap()
     }
 
     const BITRATE: u32 = 1_000_000;
-
-    #[test]
-    fn a_panel_answers_every_input_until_it_fails() {
-        let open = |plugin, values| {
-            let (tx, events) = mpsc::channel();
-            let panel = Sharer::of(plugin).unwrap().open(values, None, move |e| drop(tx.send(e)));
-            let next = move || match events.recv_timeout(WAIT) {
-                Ok(PanelEvent::Shown { views, stream, values, .. }) => {
-                    Ok((views[0].label().unwrap().to_owned(), stream.map(|s| s.request.source), values))
-                }
-                Ok(PanelEvent::Failed(e)) => Err(e),
-                Err(e) => panic!("no answer: {e}"),
-            };
-            (panel, next)
-        };
-        let both = plugin("panel", BOTH);
-        let (panel, next) = open(both, Values::new());
-        assert_eq!(next(), Ok((String::new(), None, Values::new())));
-        panel.input("good", Input::Click);
-        let (title, source, values) = next().unwrap();
-        assert_eq!((title.as_str(), source.as_deref()), ("good", Some("good")));
-        // The next one starts with what this one has remembered.
-        assert_eq!(open(both, values).1().unwrap().0, "good");
-        panel.input("good", Input::Value(1.0));
-        assert!(next().unwrap_err().contains("паника"));
-
-        assert_eq!(open(plugin("refusing", REFUSING), Values::new()).1(), Err("нет доступа".into()));
-    }
 
     #[test]
     fn a_share_lasts_until_it_is_stopped() {
@@ -367,7 +345,7 @@ mod tests {
         }
         let chosen = |folders: &[&str]| {
             let folders: Vec<_> = folders.iter().map(|f| (*f).to_owned()).collect();
-            (!Sharer::all(&folders).is_empty(), Watcher::find(&folders).map(Watcher::plugin))
+            (!sharers(&folders).is_empty(), Watcher::find(&folders).map(Watcher::plugin))
         };
         assert_eq!(chosen(&["both", "faster"]), (true, Some("faster")));
         assert_eq!(chosen(&["faster", "both"]), (true, Some("both")));

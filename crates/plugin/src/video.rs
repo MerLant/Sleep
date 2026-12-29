@@ -1,12 +1,18 @@
 //! Showing the user's screen and watching those of others. A plugin does one of
 //! the two or both: see [`Video`].
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use crate::events::Events;
-use crate::panel::{Panel, Values};
 use crate::ui::Image;
+
+/// The id of the [page](crate::ui::Place::Page) where the user chooses what to show. The
+/// client opens it, and the plugin starts with
+/// [`Client::share`](crate::ui::Client::share). A plugin that [shares](Video::share)
+/// needs it; `SharePage` of `sleep-plugin-kit` has it ready.
+pub const PAGE: &str = "share";
 
 /// Something that can be shown: a screen or a window.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,8 +35,8 @@ pub enum Kind {
 /// The largest width and height of a [picture](Source::picture).
 pub const PREVIEW: (u32, u32) = (416, 234);
 
-/// What the user has chosen in the plugin's [panel](Panel). The stream should fit
-/// into the limits, keep the proportions, and have even sides.
+/// What the user has chosen on the plugin's [page](PAGE). The stream should fit into the
+/// limits, keep the proportions, and have even sides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     /// The `id` of a [`Source`].
@@ -41,8 +47,8 @@ pub struct Request {
     /// Whether fewer frames may be sent while the network does not take enough bits, and
     /// fewer bits while a viewer cannot take them.
     pub adaptive: bool,
-    /// Whatever else the panel has to tell the plugin's `start`.
-    pub options: Values,
+    /// Whatever else the page has to tell [`StartShare`], by names of the plugin's own.
+    pub options: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -161,17 +167,8 @@ pub trait Viewer: Send {
     }
 }
 
-pub type OpenPanel = fn(&Values, Option<&Request>) -> Result<Box<dyn Panel>, String>;
+/// Gets the bits per second the network takes at first.
 pub type StartShare = fn(Request, u32, Sink) -> Result<Box<dyn Share>, String>;
-
-#[derive(Clone, Copy)]
-pub struct Sharing {
-    /// Where the user chooses what to show, and how. Gets what the last one wanted to
-    /// remember. If something is shown already, also what: the user may change it.
-    pub panel: OpenPanel,
-    /// Gets the bits per second the network takes at first.
-    pub start: StartShare,
-}
 
 /// Runs on the main thread. If the flag is set, the viewer may have a view of its
 /// own; otherwise it has to send pictures. Every plugin has to be able to do that:
@@ -186,6 +183,6 @@ pub type Watch = fn(bool, Pictures) -> Result<Box<dyn Viewer>, String>;
 /// and the BT.601 matrix.
 #[derive(Clone, Copy)]
 pub struct Video {
-    pub sharing: Option<Sharing>,
+    pub share: Option<StartShare>,
     pub watch: Option<Watch>,
 }

@@ -8,7 +8,6 @@ mod view;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,8 +18,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use sleep_media_audio::{Extension, Track};
-use sleep_media_video::{Panel, PanelEvent, Picture, Request, Sharer, Stream, Viewer, Watcher};
-use sleep_plugin::ui::View;
+use sleep_media_video::{Picture, Request, Sounds, Stream, Viewer, Watcher, sharers};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -46,7 +44,6 @@ enum Center {
     /// Everybody on the server.
     People,
     Settings,
-    SharePicker,
     /// A page of the plugin with this folder.
     Page(&'static str),
 }
@@ -71,16 +68,6 @@ struct VoiceUi {
     channel: ChannelId,
     connected: bool,
     sharing: bool,
-}
-
-/// Where the user chooses what to show. A plugin says what is in it.
-struct Picker {
-    panel: Panel,
-    /// `None` until the plugin is ready.
-    views: Option<Vec<Rc<View>>>,
-    /// What would be shown now.
-    stream: Option<Stream>,
-    failed: Option<String>,
 }
 
 pub struct AppView {
@@ -128,8 +115,6 @@ pub struct AppView {
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
     muted: bool,
     deafened: bool,
-    /// Only while its page is open.
-    picker: Option<Picker>,
     /// What we show, and with which plugin.
     shown: Option<(&'static str, Request)>,
     watching: Option<UserId>,
@@ -274,7 +259,6 @@ impl AppView {
             faders: HashMap::new(),
             muted: false,
             deafened: false,
-            picker: None,
             shown: None,
             watching: None,
             watch_paused: false,
@@ -345,9 +329,7 @@ impl AppView {
                 self.model.speaking.clear();
                 if channel.is_none() {
                     self.stop_watching(cx);
-                    if self.center == Center::SharePicker {
-                        self.center = Center::Content;
-                    }
+                    self.close_sharer();
                 }
             }
             Update::VoiceConnected => {
@@ -363,7 +345,6 @@ impl AppView {
                 }
             }
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
-            Update::Panel(plugin, event) => self.panel_event(plugin, event),
             Update::PluginUi(plugin, event) => self.plugin_event(plugin, event, cx),
             Update::Sharing(sharing) => {
                 if !sharing {
@@ -654,30 +635,23 @@ impl AppView {
         self.backend.send(Command::SetMuted { muted: self.muted, deafened: self.deafened });
     }
 
-    fn toggle_share(&mut self) {
+    fn toggle_share(&mut self, cx: &mut Context<Self>) {
         if self.voice.as_ref().is_some_and(|v| v.sharing) {
             return self.backend.send(Command::Share(None));
         }
-        self.open_sharing();
+        self.open_sharing(cx);
     }
 
     /// Where the user chooses what to show, or changes it while they do.
-    fn open_sharing(&mut self) {
-        self.center = Center::SharePicker;
+    fn open_sharing(&mut self, cx: &mut Context<Self>) {
         self.plugins = plugins::list();
-        let sharers = Sharer::all(&self.settings.plugins);
+        let sharers = sharers(&self.settings.plugins);
         // The one used last; at first the one that was switched on last.
-        let last = sharers.iter().find(|s| Some(s.plugin()) == self.settings.sharer.as_deref());
-        if let Some(sharer) = last.or(sharers.last()) {
-            self.open_picker(*sharer);
+        let last = sharers.iter().find(|p| Some(&p.folder) == self.settings.sharer.as_ref());
+        match last.or(sharers.last()) {
+            Some(plugin) => self.open_sharer(&plugin.folder, cx),
+            None => self.notify(format!("Чтобы показать экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx),
         }
-    }
-
-    fn open_picker(&mut self, sharer: Sharer) {
-        let values = self.settings.sharing.get(sharer.plugin()).cloned().unwrap_or_default();
-        let panel =
-            sharer.open(values, self.shown_by(sharer.plugin()).cloned(), self.backend.on_panel(sharer.plugin()));
-        self.picker = Some(Picker { panel, views: None, stream: None, failed: None });
     }
 
     /// What we show with this plugin.
@@ -685,46 +659,21 @@ impl AppView {
         self.shown.as_ref().filter(|(by, _)| *by == plugin).map(|(_, request)| request)
     }
 
-    /// Whether the user has chosen something that is not shown yet.
-    fn has_choice(&self) -> bool {
-        let stream = self.picker.as_ref().and_then(|p| p.stream.as_ref());
-        stream.is_some_and(|s| self.shown_by(s.plugin()) != Some(&s.request))
-    }
-
-    fn panel_event(&mut self, plugin: &str, event: PanelEvent) {
-        let shown = self.shown_by(plugin).cloned();
-        let Some(picker) = self.picker.as_mut().filter(|p| p.panel.plugin() == plugin) else { return };
-        match event {
-            PanelEvent::Shown { views, stream, sounds, values } => {
-                if let Some(shown) = shown {
-                    match &stream {
-                        // The quality changes at once. Another window waits for a click on the
-                        // button, or a slip would show the others something private.
-                        Some(stream) if stream.request.source == shown.source && stream.request != shown => {
-                            self.shown = Some((stream.plugin(), stream.request.clone()));
-                            self.backend.send(Command::Share(Some(stream.clone())));
-                        }
-                        _ => self.backend.send(Command::ShareSounds(sounds)),
-                    }
-                }
-                (picker.views, picker.stream) = (Some(views.into_iter().map(Rc::new).collect()), stream);
-                if self.settings.sharing.get(plugin) != Some(&values) {
-                    self.settings.sharing.insert(plugin.to_owned(), values);
-                    self.save_settings();
-                }
-            }
-            PanelEvent::Failed(e) => (picker.views, picker.stream, picker.failed) = (None, None, Some(e)),
+    /// A plugin asks for it: on its page the user has chosen what to show, or has changed
+    /// that.
+    fn share(&mut self, folder: &'static str, request: Request, sounds: Sounds) {
+        let plugin = sharers(&self.settings.plugins).into_iter().find(|p| p.folder == folder);
+        let stream = plugin.and_then(|p| Stream::new(p, request.clone(), sounds.clone()));
+        let (Some(stream), Some(_)) = (stream, &self.voice) else { return };
+        if self.shown_by(folder) == Some(&request) {
+            return self.backend.send(Command::ShareSounds(sounds));
         }
-        self.plugin_ui.changed();
-    }
-
-    fn start_share(&mut self) {
-        let Some(stream) = self.picker.as_mut().and_then(|p| p.stream.take()) else { return };
-        self.center = Center::Content;
-        self.settings.sharer = Some(stream.plugin().to_owned());
-        self.shown = Some((stream.plugin(), stream.request.clone()));
-        self.save_settings();
+        self.shown = Some((folder, request));
         self.backend.send(Command::Share(Some(stream)));
+        if self.settings.sharer.as_deref() != Some(folder) {
+            self.settings.sharer = Some(folder.to_owned());
+            self.save_settings();
+        }
     }
 
     fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {

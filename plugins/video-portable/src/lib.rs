@@ -8,23 +8,24 @@ mod codec;
 mod sound;
 
 use sleep_plugin::sound::Sound;
-use sleep_plugin::video::{Sharing, Video};
-use sleep_plugin_kit::panel::{Basics, Offer, RATES, SIZES};
+use sleep_plugin::video::Video;
+use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
 
 #[cfg(target_os = "linux")]
 const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: |_| vec![], start: sound::start });
 #[cfg(not(target_os = "linux"))]
 const SOUND: Option<Sound> = None;
 
-const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES };
+const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES, options: &[] };
 
 sleep_plugin::export! {
     video: Some(Video {
-        sharing: Some(Sharing { panel: |values, shown| Ok(Box::new(Basics::open(OFFER, values, shown))), start: capture::start }),
+        share: Some(capture::start),
         // The client draws the pictures.
         watch: Some(|_, pictures| Ok(Box::new(codec::Viewer::new(pictures)?))),
     }),
     sound: SOUND,
+    ui: Some(|setup| SharePage::open(OFFER, setup)),
 }
 
 #[cfg(test)]

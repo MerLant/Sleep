@@ -57,7 +57,7 @@ impl Codec {
     /// A viewer without a view.
     fn viewer(self) -> (Viewer, mpsc::Receiver<Picture>) {
         let software =
-            Video { sharing: None, watch: Some(|_, pictures| Ok(Box::new(openh264_plugin::Viewer::new(pictures)?))) };
+            Video { share: None, watch: Some(|_, pictures| Ok(Box::new(openh264_plugin::Viewer::new(pictures)?))) };
         let exports = match self {
             Hardware => *super::SLEEP_PLUGIN.exports,
             Software => Exports { video: Some(software), ..Exports::NONE },

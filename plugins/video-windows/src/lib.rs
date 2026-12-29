@@ -16,16 +16,17 @@ mod tests;
 mod view;
 
 use sleep_plugin::sound::Sound;
-use sleep_plugin::video::{Sharing, Video};
-use sleep_plugin_kit::panel::{Basics, Offer, RATES, SIZES};
+use sleep_plugin::video::Video;
+use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
 
 const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: sound::within, start: sound::start });
-const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES };
+const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES, options: &[] };
 
 sleep_plugin::export! {
     video: Some(Video {
-        sharing: Some(Sharing { panel: |values, shown| Ok(Box::new(Basics::open(OFFER, values, shown))), start: capture::start }),
+        share: Some(capture::start),
         watch: Some(|native, pictures| Ok(Box::new(decoder::Viewer::new(native, pictures)?))),
     }),
     sound: SOUND,
+    ui: Some(|setup| SharePage::open(OFFER, setup)),
 }

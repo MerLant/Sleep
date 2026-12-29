@@ -22,6 +22,7 @@ use sleep_media_audio::{Control, Extension, Track};
 use sleep_plugin::ui::{
     self, Action, Align, Color, Image, Input, Look, Pointer, Region, Shape, Side, Style, View, What,
 };
+use sleep_plugin::video::PAGE;
 use sleep_protocol::{ChannelId, ChannelKind};
 use sleep_ui::{color, icon};
 
@@ -36,8 +37,6 @@ type Cx<'a> = gpui::Context<'a, AppView>;
 pub enum Owner {
     /// The plugin with this folder.
     Plugin(&'static str),
-    /// The open panel for sharing the screen.
-    Panel,
     /// The settings of the node with this place in the list of the track.
     Node(Track, usize),
 }
@@ -115,13 +114,6 @@ pub struct PluginUi {
     messages: Option<(MessagesOf, Arc<[ui::Message]>)>,
 }
 
-impl PluginUi {
-    /// The next views have other elements.
-    pub fn changed(&mut self) {
-        self.stale = true;
-    }
-}
-
 impl AppView {
     // ---- the plugins ----
 
@@ -145,6 +137,20 @@ impl AppView {
         cx.notify();
     }
 
+    /// Opens the page where the user chooses what to show with this plugin.
+    pub fn open_sharer(&mut self, folder: &'static str, cx: &mut Cx) {
+        // One that has failed gets another chance.
+        self.sync_plugins(cx);
+        self.plugin_ui.page = PAGE.into();
+        self.center = Center::Page(folder);
+    }
+
+    pub fn close_sharer(&mut self) {
+        if matches!(self.center, Center::Page(_)) && self.plugin_ui.page == PAGE {
+            self.center = Center::Content;
+        }
+    }
+
     fn host(&self, folder: &str) -> Option<&Host> {
         self.plugin_ui.hosts.iter().find(|(f, _)| *f == folder).map(|(_, host)| host)
     }
@@ -160,14 +166,15 @@ impl AppView {
 
     pub fn plugin_event(&mut self, folder: &'static str, event: UiEvent, cx: &mut Cx) {
         // Its last words, after it was switched off.
-        let Some((_, host)) = self.plugin_ui.hosts.iter_mut().find(|(f, _)| *f == folder) else { return };
+        let hosts = &mut self.plugin_ui.hosts;
+        let Some(i) = hosts.iter().position(|(f, _)| *f == folder) else { return };
         match event {
             UiEvent::Shown(parts) => {
-                host.show(parts);
+                hosts[i].1.show(parts);
                 self.collect_parts();
             }
             UiEvent::Failed(e) => {
-                host.show(vec![]);
+                hosts.remove(i);
                 self.collect_parts();
                 if self.center == Center::Page(folder) {
                     self.center = Center::Content;
@@ -206,6 +213,7 @@ impl AppView {
                     self.backend.send(Command::Message { node, message });
                 }
             }
+            Action::Share { request, sounds } => self.share(folder, request, sounds),
             Action::ChooseFiles { id, prompt } => {
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -236,8 +244,8 @@ impl AppView {
         let mut hosts = std::mem::take(&mut self.plugin_ui.hosts);
         for (folder, host) in &mut hosts {
             let page = (self.center == Center::Page(folder)).then(|| self.plugin_ui.page.clone());
-            let nodes = self.own_nodes(folder);
-            host.tell(ui::App { page, nodes, ..everything.clone() });
+            let (shown, nodes) = (self.shown_by(folder).cloned(), self.own_nodes(folder));
+            host.tell(ui::App { page, shown, nodes, ..everything.clone() });
         }
         self.plugin_ui.hosts = hosts;
     }
@@ -303,6 +311,7 @@ impl AppView {
             messages,
             watching: self.watching.map(|u| u.0),
             page: None,
+            shown: None,
             nodes: vec![],
         }
     }
@@ -314,11 +323,6 @@ impl AppView {
             Owner::Plugin(folder) => {
                 if let Some(host) = self.host(folder) {
                     host.input(id, input);
-                }
-            }
-            Owner::Panel => {
-                if let Some(picker) = &self.picker {
-                    picker.panel.input(id, input);
                 }
             }
             Owner::Node(track, index) => {
@@ -333,12 +337,11 @@ impl AppView {
 
     /// Everything of plugins that is or could be shown now.
     pub fn plugin_views(&self) -> Vec<(Owner, Rc<View>)> {
-        let panel = self.picker.iter().flat_map(|p| p.views.iter().flatten()).map(|v| (Owner::Panel, v.clone()));
         let plugins = self.plugin_ui.hosts.iter().flat_map(|(folder, host)| {
             let owner = Owner::Plugin(folder);
             host.views().map(move |view| (owner, view.clone()))
         });
-        panel.chain(plugins).collect()
+        plugins.collect()
     }
 
     /// Before anything is drawn.
@@ -437,13 +440,16 @@ impl AppView {
             Some((_, view)) => self.draw(Owner::Plugin(folder), &format!("{folder}-page-{page}"), view, false, cx),
             None => sleep_ui::empty("", "Загрузка…").into_any_element(),
         };
-        let title = shown.map_or(folder, |(title, _)| title).to_owned();
+        let sharing = page == PAGE;
+        let title = shown.map_or(if sharing { "Демонстрация экрана" } else { folder }, |(title, _)| title).to_owned();
+        let sharers = if sharing { self.sharers(folder, cx) } else { None };
         let close = self.close_button(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(self.header(title, Some(close)))
+            .children(sharers)
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .into_any_element()
     }

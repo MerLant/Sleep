@@ -3,8 +3,7 @@
 //!
 //! The client's own nodes implement [`Node`]; so do those of plugins, which are
 //! libraries that say what they have with [`export!`]. Plugins that show screens
-//! are described in [`video`], what the user can set for that in [`panel`], and the
-//! sound of programs that goes with it in [`sound`]. What plugins draw in the window
+//! are described in [`video`], and the sound of programs that goes with it in [`sound`]. What plugins draw in the window
 //! is described in [`ui`].
 //!
 //! Only what both sides have to agree on belongs here: any change in this crate makes
@@ -15,7 +14,6 @@ pub mod events;
 pub mod export;
 #[cfg(feature = "loader")]
 pub mod loader;
-pub mod panel;
 pub mod sound;
 pub mod ui;
 pub mod video;

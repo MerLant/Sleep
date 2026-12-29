@@ -1,20 +1,23 @@
-//! The usual [`Panel`]: the source, the sound, the size and the frame rate. A plugin
-//! with more to offer keeps a [`Basics`] and adds sections of its own.
+//! The usual [page](PAGE) for sharing a screen: the source, the sound, the size and the
+//! frame rate, and [options](Offer::options) of the plugin's own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use sleep_plugin::panel::{Panel, Values};
 use sleep_plugin::sound::{App, Listen, Sound, Sounds};
 use sleep_plugin::ui::{
-    Align, Color, Image, Input, View, button, choice, column, icon, icon_button, image, note, param, row, section,
-    slider, text, wrap,
+    Align, App as Window, Client, Color, Image, Input, Look, Part, Setup, Ui, View, button, choice, column, icon,
+    icon_button, image, note, param, row, section, slider, text, wrap,
 };
-use sleep_plugin::video::{Kind, Request, Source};
+use sleep_plugin::video::{Kind, PAGE, Request, Source};
 use sleep_plugin::{Control, Param};
 
-/// What a plugin has for [`Basics`].
+/// What the page remembers, by name.
+type Values = BTreeMap<String, String>;
+
+/// What a plugin has for its [`SharePage`].
 #[derive(Clone, Copy)]
 pub struct Offer {
     /// Everything that can be shown, screens first. May be slow and may ask the user
@@ -26,6 +29,96 @@ pub struct Offer {
     pub sizes: &'static [(&'static str, (u32, u32))],
     /// Frames per second. At first, the last one is chosen.
     pub rates: &'static [u32],
+    /// More to set. The values come in [`Request::options`]: see [`option`].
+    pub options: &'static [Param],
+}
+
+/// The value of one of the [options](Offer::options).
+pub fn option(options: &BTreeMap<String, String>, param: &Param) -> f32 {
+    param.repair(options.get(param.id).and_then(|v| v.parse().ok()))
+}
+
+/// For `ui` in `export!`. A plugin with more to draw wraps it in a [`Ui`] of its own.
+pub struct SharePage {
+    offer: Offer,
+    client: Client,
+    /// Where the choices are kept.
+    file: PathBuf,
+    /// Only while the page is open: looking for windows takes a while, and may ask the
+    /// user for permission.
+    basics: Option<Basics>,
+}
+
+impl SharePage {
+    pub fn open(offer: Offer, setup: Setup) -> Result<Box<dyn Ui>, String> {
+        Ok(Box::new(Self { offer, client: setup.client, file: setup.data.join("share"), basics: None }))
+    }
+}
+
+impl Ui for SharePage {
+    fn view(&mut self, app: &Window) -> Vec<Part> {
+        if app.page.as_deref() != Some(PAGE) {
+            self.basics = None;
+            return vec![];
+        }
+        let new = || Basics::open(self.offer, &read(&self.file), app.shown.as_ref());
+        let basics = self.basics.get_or_insert_with(new);
+        let label = if app.shown.is_some() {
+            "Переключить показ"
+        } else {
+            "Начать демонстрацию"
+        };
+        let news = basics.request().is_some_and(|r| app.shown.as_ref() != Some(&r));
+        let start = row([button("start", label).look(Look::Primary).enabled(news)]);
+        let line = row([]).height(1.0).background(Color::Line);
+        let all = column(basics.view()).gap(16.0).padding(16.0).grow().scroll();
+        let page = column([all, line, start.justify(Align::End).padding(16.0)]).gap(0.0).grow();
+        vec![Part::page(PAGE, "Демонстрация экрана", page)]
+    }
+
+    fn input(&mut self, id: &str, input: Input, app: &Window) {
+        let Some(basics) = &mut self.basics else { return };
+        if id == "start" {
+            if let Some(request) = basics.request() {
+                self.client.share(request, basics.sounds());
+                self.client.close();
+            }
+            return;
+        }
+        let known = basics.values();
+        basics.input(id, input);
+        let values = basics.values();
+        if values != known {
+            write(&self.file, &values);
+        }
+        if let Some(shown) = &app.shown {
+            // The quality and the sound change at once. Another window waits for a click on
+            // the button, or a slip would show the others something private.
+            let same = basics.request().filter(|r| r.source == shown.source);
+            self.client.share(same.unwrap_or_else(|| shown.clone()), basics.sounds());
+        }
+    }
+}
+
+/// A name and a value in every line. A value with several lines has its name in each.
+fn read(file: &Path) -> Values {
+    let mut values = Values::new();
+    for (name, line) in std::fs::read_to_string(file).unwrap_or_default().lines().filter_map(|l| l.split_once(' ')) {
+        let value = values.entry(name.to_owned()).or_default();
+        if !value.is_empty() {
+            value.push('\n');
+        }
+        value.push_str(line);
+    }
+    values
+}
+
+fn write(file: &Path, values: &Values) {
+    let lines = values.iter().flat_map(|(name, value)| value.lines().map(move |line| format!("{name} {line}\n")));
+    let written = file.parent().map_or(Ok(()), std::fs::create_dir_all);
+    if let Err(e) = written.and_then(|()| std::fs::write(file, lines.collect::<String>())) {
+        eprintln!("the choices are not remembered: {e}");
+    }
 }
 
 pub const SIZES: &[(&str, (u32, u32))] = &[("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("4K", (3840, 2160))];
@@ -39,7 +132,7 @@ const CARD: (f32, f32) = (208.0, 117.0);
 /// Of the sound, in percent.
 const FULL: u32 = 100;
 
-pub struct Basics {
+struct Basics {
     offer: Offer,
     sources: Vec<Source>,
     apps: Vec<App>,
@@ -56,10 +149,12 @@ pub struct Basics {
     size: usize,
     rate: usize,
     adaptive: bool,
+    /// Of the plugin's own options, in order.
+    options: Vec<f32>,
 }
 
 impl Basics {
-    pub fn open(offer: Offer, values: &Values, shown: Option<&Request>) -> Self {
+    fn open(offer: Offer, values: &Values, shown: Option<&Request>) -> Self {
         let value = |name: &str| values.get(name).map(String::as_str);
         let size = offer.sizes.iter().position(|(name, size)| match shown {
             Some(shown) => *size == (shown.max_width, shown.max_height),
@@ -90,6 +185,7 @@ impl Basics {
             volumes: sounds.into_iter().map(|(_, volume, sound)| (sound, volume)).collect(),
             size: size.unwrap_or(0),
             rate: rate.unwrap_or(offer.rates.len().saturating_sub(1)),
+            options: offer.options.iter().map(|p| option(shown.map_or(values, |s| &s.options), p)).collect(),
             adaptive: shown.map_or(value(ADAPTIVE.id) != Some("off"), |s| s.adaptive),
         };
         basics.look();
@@ -227,21 +323,7 @@ impl Basics {
         let card = column(std::iter::once(what).chain(sound)).gap(0.0).padding(2.0).radius(8.0);
         card.border(if chosen { Color::Moon } else { Color::Line })
     }
-}
 
-/// Fills in what sources look like, by their places in the list, as it arrives. Does
-/// not wait for long: a program may hang.
-pub fn add_pictures(sources: &mut [Source], pictures: &Receiver<(usize, Image)>) {
-    const PATIENCE: Duration = Duration::from_secs(2);
-    let end = Instant::now() + PATIENCE;
-    while let Ok((i, picture)) = pictures.recv_timeout(end.saturating_duration_since(Instant::now())) {
-        if let Some(source) = sources.get_mut(i) {
-            source.picture = Some(picture);
-        }
-    }
-}
-
-impl Panel for Basics {
     fn view(&self) -> Vec<View> {
         let look = wrap([button("look", "Обновить список").small()]);
         let what = "Экран или окно";
@@ -262,7 +344,12 @@ impl Panel for Basics {
         .gap(24.0);
         let adaptive = param(&ADAPTIVE, f32::from(self.adaptive))
             .tooltip("Когда вам или зрителю не хватает скорости интернета, качество снижается. Если выключить, слабые зрители получат только звук");
-        vec![what, self.sound(), section("Качество", [quality, adaptive])]
+        let mut view = vec![what, self.sound(), section("Качество", [quality, adaptive])];
+        if !self.options.is_empty() {
+            let options = self.offer.options.iter().zip(&self.options).map(|(p, value)| param(p, *value));
+            view.push(section("Дополнительно", options));
+        }
+        view
     }
 
     fn input(&mut self, id: &str, input: Input) {
@@ -271,7 +358,6 @@ impl Panel for Basics {
             ("look", _) => self.look(),
             ("source", id) => self.source = Some(id.to_owned()),
             ("volume", place) => {
-                // What is muted keeps its volume.
                 // What is muted keeps its volume.
                 if let (Some(sound), Input::Value(volume)) = (self.sound_at(place), input)
                     && self.heard.contains(&sound)
@@ -291,7 +377,12 @@ impl Panel for Basics {
             }
             ("size", i) => self.size = index(i, self.offer.sizes.len()).unwrap_or(self.size),
             ("rate", i) => self.rate = index(i, self.offer.rates.len()).unwrap_or(self.rate),
-            _ => {}
+            _ => {
+                let option = self.offer.options.iter().position(|p| p.id == id);
+                if let (Some(i), Input::Value(value)) = (option, input) {
+                    self.options[i] = self.offer.options[i].repair(Some(value));
+                }
+            }
         }
     }
 
@@ -303,8 +394,12 @@ impl Panel for Basics {
             max_height,
             fps: *self.offer.rates.get(self.rate)?,
             adaptive: self.adaptive,
-            options: Values::new(),
+            options: self.options().collect(),
         })
+    }
+
+    fn options(&self) -> impl Iterator<Item = (String, String)> {
+        self.offer.options.iter().zip(&self.options).map(|(p, value)| (p.id.to_owned(), value.to_string()))
     }
 
     fn sounds(&self) -> Sounds {
@@ -331,13 +426,29 @@ impl Panel for Basics {
             .into_iter()
             .flatten()
             .map(|(name, value)| (name.to_owned(), value))
+            .chain(self.options())
             .collect()
+    }
+}
+
+/// Fills in what sources look like, by their places in the list, as it arrives. Does
+/// not wait for long: a program may hang.
+pub fn add_pictures(sources: &mut [Source], pictures: &Receiver<(usize, Image)>) {
+    const PATIENCE: Duration = Duration::from_secs(2);
+    let end = Instant::now() + PATIENCE;
+    while let Ok((i, picture)) = pictures.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if let Some(source) = sources.get_mut(i) {
+            source.picture = Some(picture);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use sleep_plugin::events::Listener;
+    use sleep_plugin::ui::{Action, What};
 
     use super::*;
 
@@ -360,6 +471,7 @@ mod tests {
         }),
         sizes: SIZES,
         rates: RATES,
+        options: &[Param { id: "cursor", name: "", initial: 1.0, control: Control::Switch }],
     };
 
     /// Everything is closed once the flag is set.
@@ -416,6 +528,65 @@ mod tests {
         CLOSED.store(true, Ordering::Relaxed);
         click(&mut panel, &["look"]);
         assert_eq!(panel.request(), None);
+    }
+
+    #[test]
+    fn the_page_starts_and_changes_what_is_shown() {
+        let data = std::env::temp_dir().join(format!("sleep-share-{}", std::process::id()));
+        let (tx, actions) = std::sync::mpsc::channel();
+        let listener = Listener::new(move |a| drop(tx.send(a)));
+        let open = || {
+            let client = Client::new(listener.events());
+            SharePage::open(OPEN, Setup { directory: data.clone(), data: data.clone(), client }).unwrap()
+        };
+        let shared = || match actions.try_recv() {
+            Ok(Action::Share { request, sounds }) => (request, sounds),
+            _ => panic!("nothing is shared"),
+        };
+        let mut page = open();
+        let mut app = Window::default();
+        // It does not look for windows before it is open.
+        assert!(page.view(&app).is_empty());
+        page.input("source:window:1", Input::Click, &app);
+        app.page = Some(PAGE.into());
+        let enabled = |parts: &[Part]| {
+            let mut enabled = None;
+            parts[0].view.walk(&mut |v| {
+                if let (Some("start"), What::Button { enabled: yes, .. }) = (v.id.as_deref(), &v.what) {
+                    enabled = Some(*yes);
+                }
+            });
+            enabled.unwrap()
+        };
+        assert!(!enabled(&page.view(&app)));
+        page.input("start", Input::Click, &app);
+        for id in ["source:window:1", "mute:app:a", "mute:app:b"] {
+            page.input(id, Input::Click, &app);
+        }
+        page.input("cursor", Input::Value(0.0), &app);
+        assert!(enabled(&page.view(&app)) && actions.try_recv().is_err());
+        page.input("start", Input::Click, &app);
+        let (request, sounds) = shared();
+        assert_eq!((request.source.as_str(), sounds.len()), ("window:1", 2));
+        assert_eq!(option(&request.options, &OPEN.options[0]), 0.0);
+        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
+
+        // Open again, by a plugin that has been started anew.
+        let mut page = open();
+        app.shown = Some(request.clone());
+        assert!(!enabled(&page.view(&app)));
+        page.input("size:1", Input::Click, &app);
+        let (better, same) = shared();
+        assert_eq!((better.source.as_str(), better.max_height, same), ("window:1", 1440, sounds));
+        // Another window waits for the button; the sound does not.
+        page.input("source:window:2", Input::Click, &app);
+        assert_eq!(shared().0, request);
+        page.input("mute:app:b", Input::Click, &app);
+        assert_eq!(shared(), (request, Sounds::from([(self::app("a"), 100)])));
+        assert!(enabled(&page.view(&app)));
+        page.input("start", Input::Click, &app);
+        assert_eq!(shared().0.source, "window:2");
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

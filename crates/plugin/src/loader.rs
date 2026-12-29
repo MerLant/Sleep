@@ -93,7 +93,7 @@ unsafe fn check(header: *const Header) -> Result<Exports, String> {
 impl Plugin {
     /// Leaks, as plugins are never unloaded.
     pub fn new(directory: &Path, exports: Exports) -> Result<&'static Self, String> {
-        let video = exports.video.is_some_and(|v| v.sharing.is_some() || v.watch.is_some());
+        let video = exports.video.is_some_and(|v| v.share.is_some() || v.watch.is_some());
         // Sound alone is of no use: it goes with a screen.
         if exports.nodes.is_empty() && exports.ui.is_none() && !video {
             return Err("в плагине ничего нет".into());
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn useless_libraries_are_refused() {
         const WATCHER: Exports = Exports {
-            video: Some(Video { sharing: None, watch: Some(|_, _| Err("не сейчас".into())) }),
+            video: Some(Video { share: None, watch: Some(|_, _| Err("не сейчас".into())) }),
             ..Exports::NONE
         };
         // SAFETY: a header that outlives the call.
@@ -171,7 +171,7 @@ mod tests {
         let new = |exports| Plugin::new(Path::new("/plugins/one"), exports).map(|p| p.folder.as_str());
         assert_eq!(new(WATCHER), Ok("one"));
         assert!(new(Exports::NONE).unwrap_err().contains("ничего"));
-        let nothing = Exports { video: Some(Video { sharing: None, watch: None }), ..Exports::NONE };
+        let nothing = Exports { video: Some(Video { share: None, watch: None }), ..Exports::NONE };
         assert!(new(nothing).unwrap_err().contains("ничего"));
     }
 

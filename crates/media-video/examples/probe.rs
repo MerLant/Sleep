@@ -6,9 +6,11 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use sleep_media_video::{PanelEvent, Share, ShareEvent, Sharer, Stream, Values};
-use sleep_plugin::loader;
-use sleep_plugin::ui::{Input, column};
+use sleep_media_video::{Share, ShareEvent, Stream};
+use sleep_plugin::events::Listener;
+use sleep_plugin::loader::{self, Plugin};
+use sleep_plugin::ui::{Action, App, Client, Input, Setup};
+use sleep_plugin::video::PAGE;
 
 /// Time all threads of this process have spent on a CPU.
 #[cfg(unix)]
@@ -27,26 +29,33 @@ fn cpu() -> Duration {
     Duration::ZERO
 }
 
-/// Clicks the first source in the plugin's panel that fits.
-fn choose(sharer: Sharer, wanted: &str) -> Result<Stream, String> {
-    let (tx, events) = mpsc::channel();
-    let panel = sharer.open(Values::new(), None, move |e| drop(tx.send(e)));
-    let next = || match events.recv().map_err(|e| e.to_string())? {
-        PanelEvent::Shown { views, stream, .. } => Ok((column(views), stream)),
-        PanelEvent::Failed(e) => Err(e),
-    };
-    let view = next()?.0;
+/// Clicks the first source on the plugin's page that fits, and starts.
+fn choose(plugin: &'static Plugin, wanted: &str) -> Result<Stream, String> {
+    let (tx, actions) = mpsc::channel();
+    let listener = Listener::new(move |a| drop(tx.send(a)));
+    // Nothing is remembered from the client, nor for it.
+    let data = std::env::temp_dir().join(format!("sleep-probe-{}", std::process::id()));
+    let setup = Setup { directory: plugin.directory.clone(), data, client: Client::new(listener.events()) };
+    let mut ui = plugin.exports.ui.ok_or("it shows nothing")?(setup)?;
+    let app = App { page: Some(PAGE.into()), ..App::default() };
     // Whatever can be clicked, with its id.
     let mut sources = vec![];
-    view.walk(&mut |v| {
-        if let (Some(id), Some(label)) = (&v.id, v.reads()) {
-            println!("{id}: {label}");
-            sources.extend(id.starts_with("source:").then_some((id, label)));
-        }
-    });
+    for part in &ui.view(&app) {
+        part.view.walk(&mut |v| {
+            if let (Some(id), Some(label)) = (&v.id, v.reads()) {
+                println!("{id}: {label}");
+                sources.extend(id.starts_with("source:").then(|| (id.clone(), label.to_owned())));
+            }
+        });
+    }
     let (id, _) = sources.iter().find(|(_, label)| label.contains(wanted)).ok_or("no such source")?;
-    panel.input(id.as_str(), Input::Click);
-    next()?.1.ok_or_else(|| "something else has to be chosen".into())
+    ui.input(id, Input::Click, &app);
+    ui.input("start", Input::Click, &app);
+    let chosen = actions.try_iter().find_map(|a| match a {
+        Action::Share { request, sounds } => Stream::new(plugin, request, sounds),
+        _ => None,
+    });
+    chosen.ok_or_else(|| "something else has to be chosen".into())
 }
 
 fn main() -> Result<(), String> {
@@ -55,7 +64,7 @@ fn main() -> Result<(), String> {
     let wanted = args.get(1).map_or("", String::as_str);
     let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
     let bitrate = args.get(3).and_then(|s| s.parse::<u32>().ok()).map_or(u32::MAX, |k| k.saturating_mul(1000));
-    let stream = choose(Sharer::of(loader::load(Path::new(folder))?).ok_or("it shows nothing")?, wanted)?;
+    let stream = choose(loader::load(Path::new(folder))?, wanted)?;
 
     let (tx, events) = mpsc::channel();
     let start = Instant::now();

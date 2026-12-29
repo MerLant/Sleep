@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn sound_lasts_until_it_is_switched_off() {
-        let video = Video { sharing: None, watch: Some(|_, _| Err("не сейчас".into())) };
+        let video = Video { share: None, watch: Some(|_, _| Err("не сейчас".into())) };
         let exports = Exports { video: Some(video), sound: Some(SOUND), ..Exports::NONE };
         let listener = Listener::of(Plugin::new(Path::new("hearing"), exports).unwrap()).unwrap();
         assert_eq!(listener.apps().unwrap()[0].name, "Плеер");
