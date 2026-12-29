@@ -3,11 +3,11 @@
 use std::path::Path;
 use std::sync::Once;
 
-use sleep_plugin::{Block, Control, Event, Files, Node, Param, Place, Plugin, Track, raw};
+use sleep_plugin::export::Exports;
+use sleep_plugin::{Block, Control, Event, Files, Node, Param, Place, Plugin, Track, loader};
 
 use crate::CHUNK;
-use crate::extension::{Active, register_for_test};
-use crate::plugin::describe_all;
+use crate::extension::{Active, add_nodes};
 
 pub const BEEPER: &str = "beeper";
 
@@ -80,8 +80,10 @@ static PLUGINS: &[Plugin] = &[Plugin {
 
 pub fn install() {
     static ONCE: Once = Once::new();
-    // SAFETY: made by `export`, which leaks.
-    ONCE.call_once(|| register_for_test(unsafe { describe_all(raw::export(PLUGINS)) }.unwrap()));
+    ONCE.call_once(|| {
+        let exports = Exports { nodes: PLUGINS, ..Exports::NONE };
+        add_nodes(loader::Plugin::new(Path::new("/test"), exports).unwrap()).unwrap();
+    });
 }
 
 pub fn beeper(level: f32, monitor: f32) -> Active {

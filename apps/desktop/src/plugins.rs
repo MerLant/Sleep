@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use sleep_plugin::host::PLUGIN_FILE;
+use sleep_plugin::PLUGIN_FILE;
 use sleep_plugin::loader::{self, InUse};
 use sleep_plugin_package::{Manifest, Package};
 use tracing::warn;

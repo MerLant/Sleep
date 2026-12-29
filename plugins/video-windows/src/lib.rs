@@ -15,7 +15,9 @@ mod view;
 
 use sleep_plugin::video::{Sharing, Video};
 
-sleep_plugin::export_video!(Video {
-    sharing: Some(Sharing { sources: capture::sources, start: capture::start }),
-    watch: Some(|native, pictures| Ok(Box::new(decoder::Viewer::new(native, pictures)?))),
-});
+sleep_plugin::export! {
+    video: Some(Video {
+        sharing: Some(Sharing { sources: capture::sources, start: capture::start }),
+        watch: Some(|native, pictures| Ok(Box::new(decoder::Viewer::new(native, pictures)?))),
+    }),
+}

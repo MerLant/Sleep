@@ -4,16 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError, RwLock};
 
-use crate::host::{PLUGIN_FILE, check_version};
-use crate::raw;
-use crate::video::{self, RawVideo};
-
-/// The interfaces a library has, one or several.
-#[derive(Clone, Copy, Default)]
-pub struct Exports {
-    pub nodes: Option<&'static raw::Library>,
-    pub video: Option<&'static RawVideo>,
-}
+use crate::PLUGIN_FILE;
+use crate::export::{BUILD, Exports, Header, SYMBOL};
 
 /// A plugin that is loaded, and stays so until the client exits.
 pub struct Plugin {
@@ -44,8 +36,7 @@ pub fn load(directory: &Path) -> Result<&'static Plugin, String> {
     let library = unsafe { libloading::Library::new(directory.join(PLUGIN_FILE)) }.map_err(|e| e.to_string())?;
     // Leaked: its code is used until the client exits.
     let library = Box::leak(Box::new(library));
-    // SAFETY: the types are those of sleep_plugin.h, and what is returned stays
-    // valid forever, as it requires.
+    // SAFETY: the symbol is what `export!` has defined.
     let plugin = unsafe { exports(library) }.and_then(|exports| Plugin::new(directory, exports));
     loaded.push(Loaded { folder, plugin: plugin.clone() });
     plugin
@@ -131,68 +122,78 @@ fn folder_of(directory: &Path) -> Result<String, String> {
 }
 
 /// # Safety
-/// The library must be as sleep_plugin.h requires.
+/// If the library has a [`SYMBOL`], it must be a [`Header`].
 unsafe fn exports(library: &'static libloading::Library) -> Result<Exports, String> {
-    /// # Safety
-    /// The function of this name must return a `T` that lives forever, or null.
-    unsafe fn get<T>(library: &'static libloading::Library, name: &str) -> Result<Option<&'static T>, String> {
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            let Ok(entry) = library.get::<unsafe extern "C" fn() -> *const T>(name.as_bytes()) else { return Ok(None) };
-            entry().as_ref().map(Some).ok_or_else(|| "плагин ничего не описал".into())
-        }
+    // SAFETY: guaranteed by the caller; a library that is never closed keeps it.
+    unsafe {
+        let header = library
+            .get::<*const Header>(SYMBOL.as_bytes())
+            .map_err(|_| "это не плагин Sleep, или он собран для старой версии")?;
+        check(*header)
     }
-    // SAFETY: guaranteed by the caller.
-    unsafe { Ok(Exports { nodes: get(library, raw::ENTRY)?, video: get(library, video::ENTRY)? }) }
+}
+
+/// # Safety
+/// `header` must point to a [`Header`] that lives forever.
+unsafe fn check(header: *const Header) -> Result<Exports, String> {
+    // SAFETY: guaranteed by the caller. Everything beyond `build` is understood
+    // only if that is the same.
+    unsafe {
+        if (&raw const (*header).build).read() != BUILD {
+            return Err("плагин собран для другой версии Sleep, его нужно пересобрать".into());
+        }
+        Ok(*(*header).exports)
+    }
 }
 
 impl Plugin {
-    /// Checks what can be checked without calling the plugin. Leaks, as plugins
-    /// are never unloaded.
+    /// Leaks, as plugins are never unloaded.
     pub fn new(directory: &Path, exports: Exports) -> Result<&'static Self, String> {
-        let Exports { nodes, video } = exports;
-        let versions = [nodes.map(|e| e.abi_version), video.map(|e| e.abi_version)];
-        if versions.iter().all(Option::is_none) {
-            return Err("это не плагин Sleep".into());
-        }
-        versions.into_iter().flatten().try_for_each(check_version)?;
-        if !video.is_none_or(RawVideo::is_complete) {
-            return Err("в плагине нет обязательных функций".into());
+        if exports.nodes.is_empty() && !exports.video.is_some_and(|v| v.sharing.is_some() || v.watch.is_some()) {
+            return Err("в плагине ничего нет".into());
         }
         Ok(Box::leak(Box::new(Self { folder: folder_of(directory)?, directory: directory.to_owned(), exports })))
+    }
+
+    /// Everything that may run the plugin's code goes through here, dropping its
+    /// objects too: a panic becomes an error, while elsewhere it would abort the
+    /// client. `f` itself must not panic.
+    pub fn run<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let (mut f, mut result) = (Some(f), None);
+        let finished = (self.exports.guard)(&mut || result = f.take().map(|f| f()));
+        result.filter(|_| finished).unwrap_or_else(|| Err("паника в плагине".into()))
+    }
+
+    /// For what cannot fail. A panic is ignored.
+    pub fn tell(&self, f: impl FnOnce()) {
+        let _ = self.run(|| {
+            f();
+            Ok(())
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::{Describe, Video, export};
-
-    struct Watcher;
-    impl Describe for Watcher {
-        const VIDEO: Video = Video { sharing: None, watch: Some(|_, _| Err("не сейчас".into())) };
-    }
+    use crate::video::Video;
 
     #[test]
     fn useless_libraries_are_refused() {
+        const WATCHER: Exports = Exports {
+            video: Some(Video { sharing: None, watch: Some(|_, _| Err("не сейчас".into())) }),
+            ..Exports::NONE
+        };
+        // SAFETY: a header that outlives the call.
+        let checked = |build| unsafe { check(&Header { build, exports: &WATCHER }) };
+        assert!(checked(BUILD).is_ok());
+        assert!(checked([b'0'; 16]).err().unwrap().contains("пересобрать"));
+
         let new = |exports| Plugin::new(Path::new("/plugins/one"), exports).map(|p| p.folder.as_str());
-        assert!(new(Exports::default()).unwrap_err().contains("не плагин"));
-        let video = |raw: RawVideo| new(Exports { video: Some(Box::leak(Box::new(raw))), ..Exports::default() });
-        let old = RawVideo { abi_version: raw::ABI_VERSION + 1, ..export::<Watcher>() };
-        assert!(video(old).unwrap_err().contains("версии"));
-        assert_eq!(video(export::<Watcher>()), Ok("one"));
-        for useless in [
-            RawVideo { watch: None, decode: None, close: None, ..export::<Watcher>() },
-            RawVideo { decode: None, ..export::<Watcher>() },
-        ] {
-            assert!(video(useless).unwrap_err().contains("обязательных"));
-        }
-        let nodes = Box::leak(Box::new(raw::Library {
-            abi_version: raw::ABI_VERSION,
-            plugin_count: 0,
-            plugins: std::ptr::null(),
-        }));
-        assert_eq!(new(Exports { nodes: Some(nodes), ..Exports::default() }), Ok("one"));
+        assert_eq!(new(WATCHER), Ok("one"));
+        assert!(new(Exports::NONE).unwrap_err().contains("ничего"));
+        let nothing = Exports { video: Some(Video { sharing: None, watch: None }), ..Exports::NONE };
+        assert!(new(nothing).unwrap_err().contains("ничего"));
     }
 
     #[test]

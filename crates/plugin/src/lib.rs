@@ -1,23 +1,30 @@
 //! The one interface for everything that changes sound: between the microphone
 //! and its encoder, and between a received voice and the speakers.
 //!
-//! The client's own nodes implement [`Node`] directly. A plugin written in
-//! Rust implements the same trait and calls [`export_plugins!`], which wraps
-//! it in the C interface of [`raw`]. Plugins that show screens are described in
-//! [`video`].
+//! The client's own nodes implement [`Node`]; so do those of plugins, which are
+//! libraries that say what they have with [`export!`]. Plugins that show screens
+//! are described in [`video`].
 
 pub mod annexb;
 pub mod clock;
-mod export;
+pub mod events;
+pub mod export;
 pub mod filter;
-pub mod host;
 #[cfg(feature = "loader")]
 pub mod loader;
-pub mod raw;
 pub mod sharing;
 pub mod video;
 
 use std::path::{Path, PathBuf};
+
+/// File name of the library in a plugin's folder.
+pub const PLUGIN_FILE: &str = if cfg!(target_os = "macos") {
+    "plugin.dylib"
+} else if cfg!(windows) {
+    "plugin.dll"
+} else {
+    "plugin.so"
+};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Samples in a block: 10 ms.
@@ -26,7 +33,6 @@ pub const MAX_CHANNELS: usize = 2;
 
 /// 10 ms of a track, the microphone or a received voice. Channels are kept
 /// apart, not interleaved; beyond `channels` they mean nothing.
-#[repr(C)]
 #[derive(Clone)]
 pub struct Block {
     /// Changed in place, nominally -1 to 1.
@@ -150,7 +156,7 @@ pub struct Files {
     pub check: fn(&Path) -> Result<(), String>,
 }
 
-/// What a plugin library offers; see [`export_plugins!`].
+/// A kind of node that a plugin offers; see [`export!`].
 pub struct Plugin {
     /// Unique among all plugins; never changes. Lower-case Latin letters,
     /// digits, `_` and `-`.
@@ -166,18 +172,6 @@ pub struct Plugin {
     pub files: Option<Files>,
     /// Gets the plugin's folder. Runs on a thread of its own, may be slow.
     pub create: fn(&Path) -> Result<Box<dyn Node>, String>,
-}
-
-/// Exports a `&'static [Plugin]` from a `cdylib`.
-#[macro_export]
-macro_rules! export_plugins {
-    ($plugins:expr) => {
-        #[unsafe(no_mangle)]
-        pub extern "C" fn sleep_plugin_library() -> *const $crate::raw::Library {
-            static LIBRARY: ::std::sync::OnceLock<&'static $crate::raw::Library> = ::std::sync::OnceLock::new();
-            *LIBRARY.get_or_init(|| $crate::raw::export($plugins))
-        }
-    };
 }
 
 /// Transparent below 0.8, then bends smoothly towards 1.0, so several loud

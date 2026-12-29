@@ -7328,7 +7328,6 @@ dependencies = [
 name = "sleep-media-audio"
 version = "0.1.0"
 dependencies = [
- "cc",
  "cpal",
  "nnnoiseless",
  "opus",
@@ -7375,14 +7374,12 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sleep-plugin",
- "tracing",
 ]
 
 [[package]]
 name = "sleep-plugin"
 version = "0.1.0"
 dependencies = [
- "cbindgen",
  "libloading",
 ]
 

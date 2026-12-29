@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use sleep_plugin::host::PLUGIN_FILE;
+use sleep_plugin::PLUGIN_FILE;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 

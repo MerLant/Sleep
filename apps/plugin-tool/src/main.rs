@@ -9,13 +9,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use sha2::{Digest, Sha256};
-use sleep_plugin::host::PLUGIN_FILE;
+use sleep_plugin::PLUGIN_FILE;
 use sleep_plugin_package::{COMMON, EXTENSION, Manifest, Package, extract, pack, platform};
 use zip::ZipArchive;
 
 const USAGE: &str = "\
-cargo plugin build [NAME|FOLDER]...  build Rust plugins, by default all in plugins/ for this system
-cargo plugin pack FOLDER             pack a ready folder: plugin.toml, PLATFORM/plugin.so, common/
+cargo plugin build [NAME|FOLDER]...  build plugins, by default all in plugins/ for this system
 cargo plugin merge FILE...           join builds of a plugin for different systems into one file
 
 The result is dist/NAME.sleepplugin.";
@@ -30,7 +29,6 @@ fn main() -> Result<()> {
             ensure!(source.fits(), "{name} не собирается для {}, только для {:?}", platform(), source.meta.platforms);
             source.build()
         }),
-        ("pack", [folder]) => pack_folder(Path::new(folder), Path::new("dist")),
         ("merge", files @ [_, _, ..]) => merge(files),
         _ => bail!("{USAGE}"),
     }
@@ -149,7 +147,7 @@ struct Message {
     filenames: Vec<PathBuf>,
 }
 
-/// A plugin written in Rust.
+/// The source of a plugin.
 struct Source {
     cargo_toml: PathBuf,
     package_id: String,

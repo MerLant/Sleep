@@ -4,16 +4,17 @@ use std::time::{Duration, Instant};
 
 use openh264_plugin::Frame;
 use sleep_media_video::{Picture, Shown, Viewer, Watcher};
-use sleep_plugin::loader::{Exports, Plugin};
+use sleep_plugin::export::Exports;
+use sleep_plugin::loader::Plugin;
 use sleep_plugin::sharing::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
-use sleep_plugin::video::{Describe, RawVideo, Video, export};
+use sleep_plugin::video::Video;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use super::encoder;
 use super::gpu::{Gpu, Usage};
 
 /// The other codec, to check that they understand each other. Two libraries
-/// that export the same function cannot be linked together, hence its source.
+/// that export the same symbol cannot be linked together, hence its source.
 #[path = "../../video-portable/src/codec.rs"]
 mod openh264_plugin;
 
@@ -54,20 +55,13 @@ impl Codec {
     }
 
     fn viewer(self) -> (Viewer, mpsc::Receiver<Picture>) {
-        struct Other;
-        impl Describe for Other {
-            const VIDEO: Video = Video {
-                sharing: None,
-                watch: Some(|_, pictures| Ok(Box::new(openh264_plugin::Viewer::new(pictures)?))),
-            };
-        }
-        static OTHER: RawVideo = export::<Other>();
-        let raw = match self {
-            // SAFETY: a description that lives forever.
-            Hardware => unsafe { &*super::sleep_plugin_video() },
-            Software => &OTHER,
+        let software =
+            Video { sharing: None, watch: Some(|_, pictures| Ok(Box::new(openh264_plugin::Viewer::new(pictures)?))) };
+        let exports = match self {
+            Hardware => *super::SLEEP_PLUGIN.exports,
+            Software => Exports { video: Some(software), ..Exports::NONE },
         };
-        let plugin = Plugin::new(Path::new("test"), Exports { video: Some(raw), ..Exports::default() }).unwrap();
+        let plugin = Plugin::new(Path::new("test"), exports).unwrap();
         let (tx, pictures) = mpsc::channel();
         let viewer = Watcher::of(plugin).unwrap().open(false, move |shown| match shown {
             Shown::Picture(p) => drop(tx.send(p)),

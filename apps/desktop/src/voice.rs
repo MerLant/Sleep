@@ -320,8 +320,9 @@ fn decode(units: &Receiver<Unit>, mut viewer: Viewer, request_keyframe: impl Fn(
 mod tests {
     use std::path::Path;
 
-    use sleep_plugin::loader::{self, Exports, Plugin};
-    use sleep_plugin::video::{self, Describe, RawVideo, Sharing, Sink, Video, export};
+    use sleep_plugin::export::Exports;
+    use sleep_plugin::loader::{self, Plugin};
+    use sleep_plugin::video::{self, Sharing, Sink, Video};
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
@@ -329,17 +330,13 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     /// Starts when the test lets it, like a system that asks for permission.
-    struct Slow;
-    impl Describe for Slow {
-        const VIDEO: Video = Video {
-            sharing: Some(Sharing {
-                sources: || Ok(vec![video::Source { id: "screen".into(), title: String::new() }]),
-                start,
-            }),
-            watch: None,
-        };
-    }
-    static SLOW: RawVideo = export::<Slow>();
+    const SLOW: Video = Video {
+        sharing: Some(Sharing {
+            sources: || Ok(vec![video::Source { id: "screen".into(), title: String::new() }]),
+            start,
+        }),
+        watch: None,
+    };
     static GO: Mutex<Option<Receiver<()>>> = Mutex::new(None);
     static STOPPED: Mutex<Option<Sender<()>>> = Mutex::new(None);
 
@@ -367,7 +364,7 @@ mod tests {
 
     #[test]
     fn a_slow_start_holds_nothing_up_and_can_be_stopped() {
-        let exports = Exports { video: Some(&SLOW), ..Exports::default() };
+        let exports = Exports { video: Some(SLOW), ..Exports::NONE };
         loader::add(Plugin::new(Path::new("slow"), exports).unwrap());
         let source = sleep_media_video::sources(&["slow".to_owned()]).0.remove(0);
         let ((go, waits), (gone, stopped)) = (channel(), channel());

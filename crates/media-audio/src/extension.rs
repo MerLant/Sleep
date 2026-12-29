@@ -2,28 +2,21 @@
 //! loaded plugins.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::RwLock;
 
-use sleep_plugin::loader::{InUse, Plugin};
-use sleep_plugin::raw::RawPlugin;
-use sleep_plugin::{Control, Node, Param, Place, Track};
+use sleep_plugin::{Control, Node, Param, Place, Plugin, Track, loader};
 
 use crate::nodes::{Clarity, Gate, RnNoise};
-use crate::plugin::{self, Described, External};
+use crate::plugin::{self, External};
 
 /// Parameter values by id. Missing ones take their defaults; a switch is 0 or 1.
 pub type Values = BTreeMap<String, f32>;
 
 enum Make {
     BuiltIn(fn() -> Box<dyn Node>),
-    Plugin(&'static RawPlugin, PathBuf),
+    Plugin(&'static loader::Plugin, &'static Plugin),
 }
-
-// SAFETY: descriptions are read-only, and the interface lets `create` run on
-// any thread.
-unsafe impl Send for Make {}
-unsafe impl Sync for Make {}
 
 pub struct Extension {
     /// Identifies the extension in settings; never changes.
@@ -106,25 +99,14 @@ pub fn extensions() -> Vec<&'static Extension> {
 }
 
 /// Offers the nodes of a plugin, if it has any. Doing it again changes nothing.
-pub fn add_nodes(plugin: &'static Plugin) -> Result<(), String> {
-    let Some(nodes) = plugin.exports.nodes else { return Ok(()) };
+pub fn add_nodes(plugin: &'static loader::Plugin) -> Result<(), String> {
     let mut loaded = LOADED.write().unwrap_or_else(|e| e.into_inner());
     if loaded.iter().any(|e| e.plugin == Some(&plugin.folder)) {
         return Ok(());
     }
-    // SAFETY: whoever loaded the plugin relies on sleep_plugin.h, too.
-    let described = unsafe { plugin::describe_all(nodes) }?;
-    register(&mut loaded, described, &plugin.folder, &plugin.directory)
-}
-
-fn register(
-    loaded: &mut Vec<&'static Extension>,
-    described: Vec<Described>,
-    folder: &'static str,
-    directory: &Path,
-) -> Result<(), String> {
     let mut new: Vec<&'static Extension> = vec![];
-    for described in described {
+    for described in plugin.exports.nodes {
+        plugin::check(described)?;
         if BUILT_IN.iter().chain(loaded.iter().chain(&new).copied()).any(|e| e.id == described.id) {
             return Err(format!("id «{}» уже занят", described.id));
         }
@@ -135,20 +117,14 @@ fn register(
             place: described.place,
             max_channels: described.max_channels,
             params: described.params,
-            file_types: described.file_types,
+            file_types: described.files.as_ref().map_or(&[], |f| f.types),
             on_by_default: described.on_by_default,
-            plugin: Some(folder),
-            make: Make::Plugin(described.raw, directory.to_owned()),
+            plugin: Some(&plugin.folder),
+            make: Make::Plugin(plugin, described),
         })));
     }
     loaded.extend(new);
     Ok(())
-}
-
-/// Adds plugins that are part of the test binary.
-#[cfg(test)]
-pub fn register_for_test(described: Vec<Described>) {
-    register(&mut LOADED.write().unwrap(), described, "test", Path::new("/")).unwrap();
 }
 
 impl Extension {
@@ -169,10 +145,9 @@ impl Extension {
 
     /// Asks the plugin whether a file is of use to it. May be slow.
     pub fn check_file(&self, path: &Path) -> Result<(), String> {
-        let _in_use = self.plugin.map(InUse::new);
         match &self.make {
             Make::BuiltIn(_) => Ok(()),
-            Make::Plugin(raw, _) => plugin::check_file(raw, path),
+            Make::Plugin(plugin, described) => plugin::check_file(plugin, described, path),
         }
     }
 
@@ -183,9 +158,7 @@ impl Extension {
     pub(crate) fn create(&self) -> Result<Box<dyn Node>, String> {
         match &self.make {
             Make::BuiltIn(make) => Ok(make()),
-            Make::Plugin(raw, directory) => {
-                Ok(Box::new(External::create(raw, directory, self.plugin.map(InUse::new))?))
-            }
+            Make::Plugin(plugin, described) => Ok(Box::new(External::create(plugin, described)?)),
         }
     }
 }

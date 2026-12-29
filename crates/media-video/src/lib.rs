@@ -1,23 +1,18 @@
 //! Showing the user's screen, and watching those of others: the client's side of
-//! `sleep_plugin.h`.
+//! [`sleep_plugin::video`].
 //!
 //! All of it is done by plugins; without them there is no video. One captures and
 //! encodes a [`Source`], another may decode what arrives. That one draws the
 //! pictures itself, in a view that is part of the client's window, or hands them
 //! over in memory where that is not possible.
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
-use sleep_plugin::host::{self, Callback};
+use sleep_plugin::events::Listener;
 use sleep_plugin::loader::{InUse, Plugin, loaded};
-use sleep_plugin::video::{RawPacket, RawPicture, RawShareEvents, RawShareRequest, RawVideo, RawWatchEvents};
-use tracing::warn;
-
-fn missing() -> String {
-    "в плагине нет обязательных функций".into()
-}
+use sleep_plugin::video::{self, Pictures, Sharing, Sink, Watch};
+pub use sleep_plugin::video::{Picture, ShareEvent, Shown};
 
 // ---- sharing ----
 
@@ -25,7 +20,7 @@ fn missing() -> String {
 #[derive(Clone)]
 pub struct Source {
     plugin: &'static Plugin,
-    raw: &'static RawVideo,
+    sharing: Sharing,
     id: String,
     pub title: String,
 }
@@ -37,33 +32,31 @@ impl Source {
     }
 }
 
+fn sharing(plugin: &Plugin) -> Option<Sharing> {
+    plugin.exports.video?.sharing
+}
+
 /// Whether one of these plugins, given by folder, can show the user's screen.
 pub fn can_share(folders: &[String]) -> bool {
-    loaded(folders).iter().any(|p| p.exports.video.is_some_and(RawVideo::shares))
+    loaded(folders).into_iter().any(|p| sharing(p).is_some())
 }
 
 /// Everything these plugins can show, and what went wrong with those that cannot
 /// tell. Slow, and may ask for permission.
 pub fn sources(folders: &[String]) -> (Vec<Source>, Vec<String>) {
-    unsafe extern "C" fn add(context: *mut c_void, id: *const c_char, title: *const c_char) {
-        if id.is_null() || title.is_null() {
-            return;
-        }
-        // SAFETY: `context` is the list below; the texts are valid now.
-        unsafe {
-            let text = |s| CStr::from_ptr(s).to_string_lossy().into_owned();
-            (*context.cast::<Vec<(String, String)>>()).push((text(id), text(title)));
-        }
-    }
     let (mut sources, mut failed) = (vec![], vec![]);
     for plugin in loaded(folders) {
-        let Some(raw) = plugin.exports.video else { continue };
-        let Some(list) = raw.list else { continue };
-        let mut found: Vec<(String, String)> = vec![];
+        let Some(sharing) = sharing(plugin) else { continue };
         let _in_use = InUse::new(&plugin.folder);
-        // SAFETY: valid arguments; `add` is used during the call only.
-        match host::call(|error, size| unsafe { list(add, (&raw mut found).cast(), error, size) }) {
-            Ok(()) => sources.extend(found.into_iter().map(|(id, title)| Source { plugin, raw, id, title })),
+        match plugin.run(sharing.sources) {
+            Ok(found) => {
+                sources.extend(found.into_iter().map(|video::Source { id, title }| Source {
+                    plugin,
+                    sharing,
+                    id,
+                    title,
+                }));
+            }
             Err(e) => failed.push(format!("{}: {e}", plugin.folder)),
         }
     }
@@ -79,30 +72,54 @@ pub struct Request {
     pub bitrate: u32,
 }
 
-#[derive(Debug)]
-pub enum ShareEvent {
-    /// The stream has this size from now on, and would use this many bits per
-    /// second at most.
-    Format { width: u32, height: u32, bitrate: u32 },
-    /// An access unit; the time is on a 90 kHz clock.
-    Packet { time: u64, keyframe: bool, data: Arc<[u8]> },
-    /// It ended by itself, e.g. the window was closed.
-    Ended(String),
+/// Something of a plugin's that reports events. Dropping it silences these, and
+/// then waits for the plugin to drop its part.
+struct Running<T: ?Sized, E> {
+    plugin: &'static Plugin,
+    /// Both are `None` only while it is dropped.
+    inner: Option<Box<T>>,
+    listener: Option<Listener<E>>,
+    /// Goes after `drop` has dropped the others.
+    _in_use: InUse,
+}
+
+impl<T: ?Sized, E> Running<T, E> {
+    fn start(
+        plugin: &'static Plugin,
+        on_event: impl FnMut(E) + Send + 'static,
+        start: impl FnOnce(&Listener<E>) -> Result<Box<T>, String>,
+    ) -> Result<Self, String> {
+        // In this order: the last one is dropped first if it does not start.
+        let in_use = InUse::new(&plugin.folder);
+        let listener = Listener::new(on_event);
+        let inner = plugin.run(|| start(&listener))?;
+        Ok(Self { plugin, inner: Some(inner), listener: Some(listener), _in_use: in_use })
+    }
+
+    fn call<R>(&mut self, call: impl FnOnce(&mut T) -> Result<R, String>) -> Result<R, String> {
+        let inner = self.inner.as_mut().ok_or("уже закрыто")?;
+        self.plugin.run(|| call(inner))
+    }
+
+    /// For what cannot fail.
+    fn tell(&mut self, tell: impl FnOnce(&mut T)) {
+        if let Some(inner) = &mut self.inner {
+            self.plugin.tell(|| tell(inner));
+        }
+    }
+}
+
+impl<T: ?Sized, E> Drop for Running<T, E> {
+    fn drop(&mut self) {
+        drop(self.listener.take());
+        let inner = self.inner.take();
+        self.plugin.tell(|| drop(inner));
+    }
 }
 
 /// A source that is being captured and encoded. Dropping it stops the plugin and
 /// waits for it.
-pub struct Share {
-    source: Source,
-    share: *mut c_void,
-    /// Outlives the share, which `drop` stops first.
-    _on_event: Callback<ShareEvent>,
-    _in_use: InUse,
-}
-
-// SAFETY: the interface has no thread requirements, and `&mut self` serialises
-// our calls.
-unsafe impl Send for Share {}
+pub struct Share(Running<dyn video::Share, ShareEvent>);
 
 impl Share {
     /// `on_event` runs on the plugin's threads.
@@ -111,95 +128,33 @@ impl Share {
         Request { limits: (max_width, max_height), fps, bitrate }: Request,
         on_event: impl FnMut(ShareEvent) + Send + 'static,
     ) -> Result<Self, String> {
-        let start = source.raw.share.ok_or_else(missing)?;
-        let id = CString::new(source.id.as_str()).map_err(|_| "непонятный источник")?;
-        let on_event = Callback::new(on_event);
-        let in_use = InUse::new(source.plugin());
-        let events = RawShareEvents { context: on_event.context(), format, packet, ended };
-        let request = RawShareRequest { max_width, max_height, fps, bitrate };
-        // SAFETY: valid arguments; `on_event` lives until after `stop`.
-        let share = host::open(|error, size| unsafe { start(id.as_ptr(), &request, &events, error, size) })?;
-        Ok(Self { source: source.clone(), share, _on_event: on_event, _in_use: in_use })
+        let request = video::Request { source: source.id.clone(), max_width, max_height, fps, bitrate };
+        let start = source.sharing.start;
+        Running::start(source.plugin, on_event, |listener| start(request, Sink::new(listener.events()))).map(Self)
     }
 
     /// Folder name of the plugin.
     pub fn plugin(&self) -> &'static str {
-        self.source.plugin()
+        &self.0.plugin.folder
     }
 
     /// The network takes this many bits per second now.
     pub fn set_bitrate(&mut self, bitrate: u32) {
-        if let Some(set) = self.source.raw.set_bitrate {
-            // SAFETY: a running share.
-            unsafe { set(self.share, bitrate) }
-        }
+        self.0.tell(|share| share.set_bitrate(bitrate));
     }
 
     pub fn request_keyframe(&mut self) {
-        if let Some(request) = self.source.raw.request_keyframe {
-            // SAFETY: a running share.
-            unsafe { request(self.share) }
-        }
-    }
-}
-
-impl Drop for Share {
-    fn drop(&mut self) {
-        if let Some(stop) = self.source.raw.stop {
-            // SAFETY: a running share that is not used again.
-            unsafe { stop(self.share) }
-        }
-    }
-}
-
-unsafe extern "C" fn format(context: *mut c_void, width: u32, height: u32, bitrate: u32) {
-    // SAFETY: `context` is the callback of a share that is not stopped yet.
-    unsafe { Callback::send(context, ShareEvent::Format { width, height, bitrate }) }
-}
-
-unsafe extern "C" fn packet(context: *mut c_void, packet: *const RawPacket) {
-    // SAFETY: as above, and the packet is valid during the call.
-    unsafe {
-        let RawPacket { time, keyframe, size, data } = packet.read();
-        if data.is_null() || size == 0 {
-            return;
-        }
-        let data = std::slice::from_raw_parts(data, size as usize).into();
-        Callback::send(context, ShareEvent::Packet { time, keyframe: keyframe != 0, data });
-    }
-}
-
-unsafe extern "C" fn ended(context: *mut c_void, reason: *const c_char) {
-    // SAFETY: as above; `reason` is valid during the call.
-    unsafe {
-        let reason =
-            if reason.is_null() { String::new() } else { CStr::from_ptr(reason).to_string_lossy().into_owned() };
-        Callback::send(context, ShareEvent::Ended(reason));
+        self.0.tell(|share| share.request_keyframe());
     }
 }
 
 // ---- watching ----
 
-/// A decoded picture: rows of 8-bit BGRA without gaps.
-pub struct Picture {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<u8>,
-}
-
-/// What a viewer reports.
-pub enum Shown {
-    /// For the client to draw.
-    Picture(Picture),
-    /// The view shows pictures of this size from now on.
-    Drawn { width: u32, height: u32 },
-}
-
 /// A plugin that can show what others share.
 #[derive(Clone, Copy)]
 pub struct Watcher {
     plugin: &'static Plugin,
-    raw: &'static RawVideo,
+    watch: Watch,
 }
 
 impl Watcher {
@@ -210,7 +165,7 @@ impl Watcher {
     }
 
     pub fn of(plugin: &'static Plugin) -> Option<Self> {
-        Some(Self { plugin, raw: plugin.exports.video.filter(|v| v.watches())? })
+        Some(Self { plugin, watch: plugin.exports.video?.watch? })
     }
 
     /// Folder name of the plugin.
@@ -222,36 +177,27 @@ impl Watcher {
     /// [view](Viewer::view) of its own; otherwise it sends pictures. `on_shown`
     /// runs on any thread.
     pub fn open(self, native: bool, on_shown: impl FnMut(Shown) + Send + 'static) -> Result<Viewer, String> {
-        let watch = self.raw.watch.ok_or_else(missing)?;
-        let on_shown = Callback::new(on_shown);
-        let in_use = InUse::new(self.plugin());
-        let events = RawWatchEvents { context: on_shown.context(), picture, drawn };
-        let mut view = std::ptr::null_mut();
-        let wanted = if native { &raw mut view } else { std::ptr::null_mut() };
-        // SAFETY: valid arguments, on the main thread; `on_shown` lives until the
-        // viewer is closed.
-        let viewer = host::open(|error, size| unsafe { watch(&events, wanted, error, size) })?;
-        Ok(Viewer { watcher: self, viewer, view, _on_shown: on_shown, _in_use: in_use })
+        let watch = |listener: &Listener<Shown>| (self.watch)(native, Pictures::new(listener.events()));
+        let mut viewer = Running::start(self.plugin, on_shown, watch)?;
+        let view = if native { viewer.call(|v| Ok(v.view()))? } else { std::ptr::null_mut() };
+        Ok(Viewer { viewer, view })
     }
 }
 
 /// Shows one stream. Can be dropped on any thread.
 pub struct Viewer {
-    watcher: Watcher,
-    viewer: *mut c_void,
+    viewer: Running<dyn video::Viewer, Shown>,
     view: *mut c_void,
-    /// Outlives the viewer, which `drop` closes first.
-    _on_shown: Callback<Shown>,
-    _in_use: InUse,
 }
 
-// SAFETY: as for `Share`. The view is only handed out, for the main thread.
+// SAFETY: everything else is `Send`, and the view is only handed out, for the
+// main thread.
 unsafe impl Send for Viewer {}
 
 impl Viewer {
     /// Folder name of the plugin.
     pub fn plugin(&self) -> &'static str {
-        self.watcher.plugin()
+        &self.viewer.plugin.folder
     }
 
     /// What the system's windows are made of, for GPUI's `NativeView`. Without it
@@ -262,39 +208,8 @@ impl Viewer {
 
     /// Takes one access unit. After an error, resume with a keyframe.
     pub fn decode(&mut self, data: &[u8], time: u64) -> Result<(), String> {
-        let decode = self.watcher.raw.decode.ok_or_else(missing)?;
-        // SAFETY: a live viewer and valid arguments.
-        host::call(|error, size| unsafe { decode(self.viewer, data.as_ptr(), data.len() as u32, time, error, size) })
+        self.viewer.call(|v| v.decode(data, time))
     }
-}
-
-impl Drop for Viewer {
-    fn drop(&mut self) {
-        if let Some(close) = self.watcher.raw.close {
-            // SAFETY: a live viewer that is not used again.
-            unsafe { close(self.viewer) }
-        }
-    }
-}
-
-unsafe extern "C" fn picture(context: *mut c_void, picture: *const RawPicture) {
-    // SAFETY: `context` is ours, and the picture is valid during the call.
-    unsafe {
-        let RawPicture { width, height, stride, data } = picture.read();
-        let (row, stride) = (width as usize * 4, stride as usize);
-        if data.is_null() || width == 0 || height == 0 || stride < row {
-            return warn!("skipping a picture of an impossible size");
-        }
-        let rows = std::slice::from_raw_parts(data, stride * height as usize);
-        let data =
-            if stride == row { rows.to_vec() } else { rows.chunks(stride).flat_map(|r| &r[..row]).copied().collect() };
-        Callback::send(context, Shown::Picture(Picture { width, height, data }));
-    }
-}
-
-unsafe extern "C" fn drawn(context: *mut c_void, width: u32, height: u32) {
-    // SAFETY: `context` is ours.
-    unsafe { Callback::send(context, Shown::Drawn { width, height }) }
 }
 
 #[cfg(test)]
@@ -304,44 +219,33 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use sleep_plugin::loader::{self, Exports};
+    use sleep_plugin::export::Exports;
+    use sleep_plugin::loader;
     use sleep_plugin::sharing::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
-    use sleep_plugin::video::{self, Describe, Pictures, Sharing, Sink, Video, export};
+    use sleep_plugin::video::Video;
 
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(5);
 
     /// "Captures" single bytes, and encodes them together with the bitrate.
-    struct Test;
-    impl Describe for Test {
-        const VIDEO: Video = Video {
-            sharing: Some(Sharing {
-                sources: || {
-                    let source = |id: &str| video::Source { id: id.into(), title: format!("Окно {id}") };
-                    Ok(["good", "wide", "bad", "panics"].map(source).into())
-                },
-                start,
-            }),
-            watch: Some(|native, pictures| Ok(Box::new(TestViewer(native, pictures)))),
-        };
-    }
-    static BOTH: RawVideo = export::<Test>();
+    const BOTH: Video = Video {
+        sharing: Some(Sharing {
+            sources: || {
+                let source = |id: &str| video::Source { id: id.into(), title: format!("Окно {id}") };
+                Ok(["good", "wide", "bad", "panics"].map(source).into())
+            },
+            start,
+        }),
+        watch: Some(|native, pictures| Ok(Box::new(TestViewer(native, pictures)))),
+    };
 
     /// Somebody's faster viewer.
-    struct Faster;
-    impl Describe for Faster {
-        const VIDEO: Video = Video { sharing: None, watch: Test::VIDEO.watch };
-    }
-    static FASTER: RawVideo = export::<Faster>();
+    const FASTER: Video = Video { sharing: None, ..BOTH };
 
     /// Has no permission to capture.
-    struct Refusing;
-    impl Describe for Refusing {
-        const VIDEO: Video =
-            Video { sharing: Some(Sharing { sources: || Err("нет доступа".into()), start }), watch: None };
-    }
-    static REFUSING: RawVideo = export::<Refusing>();
+    const REFUSING: Video =
+        Video { sharing: Some(Sharing { sources: || Err("нет доступа".into()), start }), watch: None };
 
     static STOPPED: AtomicU32 = AtomicU32::new(0);
 
@@ -410,20 +314,20 @@ mod tests {
         }
     }
 
-    fn plugin(name: &str, raw: &'static RawVideo) -> &'static Plugin {
-        Plugin::new(Path::new(name), Exports { video: Some(raw), ..Exports::default() }).unwrap()
+    fn plugin(name: &str, video: Video) -> &'static Plugin {
+        Plugin::new(Path::new(name), Exports { video: Some(video), ..Exports::NONE }).unwrap()
     }
 
     const REQUEST: Request = Request { limits: (640, 360), fps: 60, bitrate: 1_000_000 };
 
     #[test]
     fn a_share_lasts_until_it_is_stopped() {
-        loader::add(plugin("sharing", &BOTH));
+        loader::add(plugin("sharing", BOTH));
         let allowed = ["sharing".to_owned()];
         assert!(can_share(&allowed) && !can_share(&[]));
         assert!(sources(&[]).0.is_empty());
         // One that fails does not hide what the others have.
-        loader::add(plugin("refusing", &REFUSING));
+        loader::add(plugin("refusing", REFUSING));
         let (list, failed) = sources(&["refusing".to_owned(), "sharing".to_owned()]);
         assert_eq!((list.len(), failed), (4, vec!["refusing: нет доступа".to_owned()]));
         assert_eq!(list[0].title, "Окно good");
@@ -469,7 +373,7 @@ mod tests {
 
     #[test]
     fn a_viewer_draws_itself_or_sends_pictures() {
-        let watcher = Watcher::of(plugin("watching", &BOTH)).unwrap();
+        let watcher = Watcher::of(plugin("watching", BOTH)).unwrap();
         let open = |native| {
             let (tx, shown) = mpsc::channel();
             (watcher.open(native, move |s| drop(tx.send(s))).unwrap(), shown)
@@ -493,8 +397,8 @@ mod tests {
 
     #[test]
     fn the_last_allowed_plugin_that_fits_is_chosen() {
-        for (name, raw) in [("both", &BOTH), ("faster", &FASTER)] {
-            loader::add(plugin(name, raw));
+        for (name, video) in [("both", BOTH), ("faster", FASTER)] {
+            loader::add(plugin(name, video));
         }
         let chosen = |folders: &[&str]| {
             let folders: Vec<_> = folders.iter().map(|f| (*f).to_owned()).collect();

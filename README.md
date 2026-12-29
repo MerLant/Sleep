@@ -45,7 +45,7 @@ scripts/bundle-macos.sh
 | `crates/media-core` | Настройка str0m, UDP, TURN, клиентская сторона WebRTC |
 | `crates/media-sfu` | Пересылка кадров между участниками |
 | `crates/media-audio` | cpal, узлы (RNNoise, gate, эквалайзер, плагины), Opus, джиттер-буфер |
-| `crates/plugin` | API плагинов: звук (`Node`) и видео (`video`), конвейер показа экрана для плагинов на Rust (`sharing`), загрузка (`loader`), заголовок для C |
+| `crates/plugin` | API плагинов: звук (`Node`) и видео (`video`), конвейер показа экрана (`sharing`), экспорт (`export!`), загрузка (`loader`) |
 | `crates/plugin-package` | Файл `.sleepplugin`: упаковка, проверка, распаковка |
 | `apps/plugin-tool` | Команда `cargo plugin`: сборка плагинов в один файл |
 | `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
@@ -60,6 +60,7 @@ scripts/bundle-macos.sh
 Решения, которые не видны из кода сразу:
 
 - **Системное — в плагинах.** Код под одну систему живёт в `plugins/` и собирается отдельно, командой `cargo plugin`. Обычный `cargo build` собирает только клиент, сервер и общие крейты.
+- **Плагины без C.** Клиент и плагин обмениваются обычными типами Rust. Их раскладка в памяти совпадает, только если обе стороны собраны одним компилятором из одного и того же `crates/plugin`, поэтому плагин несёт хеш того и другого, и чужой клиент не загрузит. Стандартная библиотека у каждого своя, и паника ловится только на той стороне, где возникла: весь код плагина клиент запускает через `Plugin::run`.
 - **SDP без коллизий.** Клиент делает единственный offer при входе в канал, все следующие — сервер.
 - **Экран по запросу.** SFU шлёт видео только тем, кто открыл просмотр, и начинает с ключевого кадра.
 - **Медиа в своём потоке** со своим рантаймом: нагрузка на API не задерживает голос.
@@ -97,7 +98,7 @@ cargo run --release -p sleep-desktop --features aec
 
 Плагин может уметь только показывать или только смотреть. Если смотреть умеют несколько, берётся тот, что включён последним; для показа клиент перечисляет экраны и окна из всех.
 
-Свой плагин можно написать на Rust или на C, C++, Swift: [`sleep_plugin.h`](crates/plugin/include/sleep_plugin.h). На Rust достаточно захвата и кодировщика, остальное сделает `Encoding` из [`sharing.rs`](crates/plugin/src/sharing.rs); пример — [`plugins/video-portable`](plugins/video-portable/src/lib.rs).
+Для своего плагина достаточно захвата и кодировщика, остальное сделает `Encoding` из [`sharing.rs`](crates/plugin/src/sharing.rs); пример — [`plugins/video-portable`](plugins/video-portable/src/lib.rs).
 
 Проверить просмотр без сервера: пример показывает тестовое видео через плагин или из памяти и меняет размер на ходу (параметры описаны в [`player.rs`](apps/desktop/examples/player.rs)):
 
@@ -164,10 +165,9 @@ cargo plugin merge mac/soundpad.sleepplugin linux/soundpad.sleepplugin
 
 #### Свой плагин
 
-- На C, C++, Swift: [`sleep_plugin.h`](crates/plugin/include/sleep_plugin.h), пример — [`gain.c`](crates/plugin/examples/gain.c).
-- На Rust: трейт `Node` и макрос `export_plugins!` из `crates/plugin`, пример — [`plugins/soundpad`](plugins/soundpad/src/lib.rs).
+Плагины пишутся на Rust: трейт `Node` для звука, `Video` для экрана и макрос `export!` из `crates/plugin`. Самый простой пример — [`gain.rs`](crates/plugin/examples/gain.rs), настоящий — [`plugins/soundpad`](plugins/soundpad/src/lib.rs). Библиотеки на других языках подключаются из плагина на Rust, как в [`plugins/gigaedge`](plugins/gigaedge/src/lib.rs).
 
-Плагину на Rust нужны `crate-type = ["cdylib"]` и описание в `Cargo.toml`; `cargo plugin build ПАПКА` соберёт его и вне этого репозитория:
+Нужны `crate-type = ["cdylib"]` и описание в `Cargo.toml`; `cargo plugin build ПАПКА` соберёт плагин и вне этого репозитория:
 
 ```toml
 [package.metadata.sleep]
@@ -177,7 +177,9 @@ about = "Включает звуки в голосовой канал"
 # и положить рядом, пример в plugins/gigaedge.
 ```
 
-Плагин на другом языке собирается чем угодно, а потом папка упаковывается командой `cargo plugin pack ПАПКА`:
+Плагин подходит только клиенту, собранному тем же Rust (версия закреплена в `rust-toolchain.toml`) и с тем же `crates/plugin`. Когда меняется одно из двух, плагины нужно пересобрать: клиент сам скажет об этом. Свой `#[global_allocator]` в плагине недопустим.
+
+Что лежит в файле `.sleepplugin`:
 
 ```
 plugin.toml                 id, name, version, about
@@ -193,12 +195,6 @@ common/                     файлы для всех систем, необя�
 
 ```bash
 cargo test --workspace
-```
-
-Заголовок для C создаётся из типов в `crates/plugin/src`. Если они изменились, его обновляет команда:
-
-```bash
-UPDATE_HEADER=1 cargo test -p sleep-plugin --test header
 ```
 
 Скорость VideoToolbox в 4K:

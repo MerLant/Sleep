@@ -12,6 +12,11 @@ loader = ["dep:libloading"]
 [dependencies]
 libloading = { workspace = true, optional = true }
 
-# Writes the header for C.
-[dev-dependencies]
-cbindgen.workspace = true
+# The smallest plugin; `tests/library.rs` loads it.
+[[example]]
+name = "gain"
+crate-type = ["cdylib"]
+
+[[test]]
+name = "library"
+required-features = ["loader"]

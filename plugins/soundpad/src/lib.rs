@@ -7,27 +7,29 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use sleep_plugin::{Block, CHUNK, Control, Event, Files, Node, Param, Place, Plugin, Track, export_plugins, soft_clip};
+use sleep_plugin::{Block, CHUNK, Control, Event, Files, Node, Param, Place, Plugin, Track, soft_clip};
 
-export_plugins!(&[Plugin {
-    id: "soundpad",
-    name: "Саундпад",
-    about: "Включает звуки в голосовой канал",
-    place: Place::AfterGate,
-    max_channels: 2,
-    on_by_default: Some(Track::Microphone),
-    params: &[
-        Param {
-            id: "volume",
-            name: "Громкость звуков",
-            initial: 50.0,
-            control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
-        },
-        Param { id: "monitor", name: "Слышать самому", initial: 1.0, control: Control::Switch },
-    ],
-    files: Some(Files { types: clip::TYPES, check: |path| clip::load(path).map(drop) }),
-    create: |_| Ok(Box::new(Soundpad::new())),
-}]);
+sleep_plugin::export! {
+    nodes: &[Plugin {
+        id: "soundpad",
+        name: "Саундпад",
+        about: "Включает звуки в голосовой канал",
+        place: Place::AfterGate,
+        max_channels: 2,
+        on_by_default: Some(Track::Microphone),
+        params: &[
+            Param {
+                id: "volume",
+                name: "Громкость звуков",
+                initial: 50.0,
+                control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
+            },
+            Param { id: "monitor", name: "Слышать самому", initial: 1.0, control: Control::Switch },
+        ],
+        files: Some(Files { types: clip::TYPES, check: |path| clip::load(path).map(drop) }),
+        create: |_| Ok(Box::new(Soundpad::new())),
+    }],
+}
 
 struct Soundpad {
     /// Clips on their way from the threads that read them.

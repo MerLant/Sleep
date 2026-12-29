@@ -6,11 +6,13 @@ mod codec;
 
 use sleep_plugin::video::{Sharing, Video};
 
-sleep_plugin::export_video!(Video {
-    sharing: Some(Sharing { sources: capture::sources, start: capture::start }),
-    // The client draws the pictures.
-    watch: Some(|_, pictures| Ok(Box::new(codec::Viewer::new(pictures)?))),
-});
+sleep_plugin::export! {
+    video: Some(Video {
+        sharing: Some(Sharing { sources: capture::sources, start: capture::start }),
+        // The client draws the pictures.
+        watch: Some(|_, pictures| Ok(Box::new(codec::Viewer::new(pictures)?))),
+    }),
+}
 
 #[cfg(test)]
 mod tests {
@@ -18,16 +20,15 @@ mod tests {
     use std::sync::{Arc, mpsc};
 
     use sleep_media_video::{Shown, Watcher};
-    use sleep_plugin::loader::{Exports, Plugin};
+    use sleep_plugin::loader::Plugin;
     use sleep_plugin::sharing::{Encoder as _, EncoderConfig};
 
     use super::codec::{Encoder, Frame};
 
     #[test]
     fn round_trip_with_scaling_and_true_colours() {
-        // SAFETY: a description that lives forever.
-        let exports = Exports { video: Some(unsafe { &*super::sleep_plugin_video() }), ..Exports::default() };
-        let watcher = Watcher::of(Plugin::new(Path::new("video-portable"), exports).unwrap()).unwrap();
+        let watcher =
+            Watcher::of(Plugin::new(Path::new("video-portable"), *super::SLEEP_PLUGIN.exports).unwrap()).unwrap();
         // Left half red, right half blue, with a gap after each row.
         let row: Vec<u8> = (0..1280)
             .flat_map(|x| if x < 640 { [30, 30, 220, 255] } else { [220, 40, 40, 255] })

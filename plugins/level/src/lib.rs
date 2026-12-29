@@ -1,24 +1,26 @@
 //! Brings all voices to the same loudness.
 
 use sleep_plugin::filter::Biquad;
-use sleep_plugin::{Block, CHUNK, Control, Node, Param, Place, Plugin, Track, export_plugins};
+use sleep_plugin::{Block, CHUNK, Control, Node, Param, Place, Plugin, Track};
 
-export_plugins!(&[Plugin {
-    id: "level",
-    name: "Ровная громкость",
-    about: "Тихих делает громче, громких тише, смягчает крики",
-    place: Place::BeforeGate,
-    max_channels: 1,
-    on_by_default: Some(Track::Voices),
-    params: &[Param {
-        id: "target",
-        name: "Целевая громкость",
-        initial: -20.0,
-        control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
+sleep_plugin::export! {
+    nodes: &[Plugin {
+        id: "level",
+        name: "Ровная громкость",
+        about: "Тихих делает громче, громких тише, смягчает крики",
+        place: Place::BeforeGate,
+        max_channels: 1,
+        on_by_default: Some(Track::Voices),
+        params: &[Param {
+            id: "target",
+            name: "Целевая громкость",
+            initial: -20.0,
+            control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
+        }],
+        files: None,
+        create: |_| Ok(Box::new(Level::new())),
     }],
-    files: None,
-    create: |_| Ok(Box::new(Level::new())),
-}]);
+}
 
 /// Loudness is measured as in ITU-R BS.1770.
 /// Only speech counts, so pauses are not raised to the loudness of speech.
