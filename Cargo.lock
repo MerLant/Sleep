@@ -7242,11 +7242,8 @@ dependencies = [
 name = "sleep-media-video"
 version = "0.1.0"
 dependencies = [
- "objc2-core-foundation",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-video-toolbox",
- "openh264",
+ "libloading",
+ "sleep-plugin",
  "thiserror 2.0.27",
  "tracing",
 ]
@@ -7267,6 +7264,15 @@ dependencies = [
 name = "sleep-plugin-level"
 version = "0.1.0"
 dependencies = [
+ "sleep-plugin",
+]
+
+[[package]]
+name = "sleep-plugin-openh264"
+version = "0.1.0"
+dependencies = [
+ "openh264",
+ "sleep-media-video",
  "sleep-plugin",
 ]
 
@@ -7294,6 +7300,23 @@ dependencies = [
  "rubato",
  "sleep-plugin",
  "symphonia",
+]
+
+[[package]]
+name = "sleep-plugin-videotoolbox"
+version = "0.1.0"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-video-toolbox",
+ "openh264",
+ "sleep-media-video",
+ "sleep-plugin",
 ]
 
 [[package]]

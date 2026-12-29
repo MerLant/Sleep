@@ -4,8 +4,9 @@
 //! The client's own nodes implement [`Node`] directly. A plugin written in
 //! Rust implements the same trait and calls [`export_plugins!`], which wraps
 //! it in the C interface of `include/sleep_plugin.h`. Plugins that capture the
-//! screen are described in [`screen`].
+//! screen are described in [`screen`], video codecs in [`codec`].
 
+pub mod codec;
 pub mod filter;
 pub mod host;
 pub mod raw;

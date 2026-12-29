@@ -43,6 +43,17 @@ impl Frame {
         let owner = Box::into_raw(data).cast();
         Self { kind: BGRA, width, height, stride, data: pixels, owner, release: Some(release) }
     }
+
+    /// The rows of a BGRA frame, `stride` bytes each.
+    ///
+    /// # Safety
+    /// The frame must be as `sleep_screen.h` requires.
+    pub unsafe fn pixels(&self) -> Option<&[u8]> {
+        let size = self.stride as usize * self.height as usize;
+        // SAFETY: guaranteed by the caller.
+        (self.kind == BGRA && !self.data.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts(self.data.cast(), size) })
+    }
 }
 
 impl Drop for Frame {
@@ -52,6 +63,15 @@ impl Drop for Frame {
             unsafe { release(self.owner) }
         }
     }
+}
+
+#[repr(C)]
+pub struct RawRequest {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub fps: u32,
+    pub format_count: u32,
+    pub formats: *const u32,
 }
 
 #[repr(C)]
@@ -72,8 +92,9 @@ pub type Add = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
 pub struct RawScreen {
     pub abi_version: u32,
     pub list: Option<unsafe extern "C" fn(Add, *mut c_void, *mut c_char, u32) -> i32>,
-    pub start:
-        Option<unsafe extern "C" fn(*const c_char, u32, u32, u32, *const RawEvents, *mut c_char, u32) -> *mut c_void>,
+    pub start: Option<
+        unsafe extern "C" fn(*const c_char, *const RawRequest, *const RawEvents, *mut c_char, u32) -> *mut c_void,
+    >,
     pub stop: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
@@ -92,6 +113,16 @@ pub struct Request {
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
+    /// The kinds of frames the client takes, best first.
+    pub formats: Vec<u32>,
+}
+
+impl Request {
+    /// The best format for the client among those the plugin can deliver.
+    pub fn choose(&self, offered: &[u32]) -> Result<u32, String> {
+        let known = self.formats.iter().copied().find(|f| offered.contains(f));
+        known.ok_or_else(|| "нет общего формата кадров с кодировщиком".into())
+    }
 }
 
 /// Fits `width`×`height` into the limits, keeping the aspect ratio. H.264
@@ -164,6 +195,13 @@ pub const fn export<T: Describe>() -> RawScreen {
     RawScreen { abi_version: ABI_VERSION, list: Some(list::<T>), start: Some(start::<T>), stop: Some(stop) }
 }
 
+/// # Safety
+/// `data` must be null or point to `count` values.
+pub(crate) unsafe fn copy<T: Copy>(data: *const T, count: u32) -> Vec<T> {
+    // SAFETY: guaranteed by the caller.
+    if data.is_null() { vec![] } else { unsafe { std::slice::from_raw_parts(data, count as usize) }.to_vec() }
+}
+
 struct Running {
     capture: Option<Box<dyn Any + Send>>,
     sink: Sink,
@@ -190,17 +228,20 @@ unsafe extern "C" fn list<T: Describe>(add: Add, context: *mut c_void, error: *m
 
 unsafe extern "C" fn start<T: Describe>(
     source: *const c_char,
-    max_width: u32,
-    max_height: u32,
-    fps: u32,
+    request: *const RawRequest,
     events: *const RawEvents,
     error: *mut c_char,
     size: u32,
 ) -> *mut c_void {
-    // SAFETY: both are valid during the call.
-    let (source, events) = unsafe { (CStr::from_ptr(source).to_string_lossy().into_owned(), *events) };
+    // SAFETY: all of them are valid during the call.
+    let (source, request, formats, events) = unsafe {
+        let request = &*request;
+        let formats = copy(request.formats, request.format_count);
+        (CStr::from_ptr(source).to_string_lossy().into_owned(), request, formats, *events)
+    };
     let sink = Sink(Arc::new(RwLock::new(Some(events))));
-    let request = Request { source, max_width, max_height, fps };
+    let request =
+        Request { source, max_width: request.max_width, max_height: request.max_height, fps: request.fps, formats };
     let given = sink.clone();
     match catch_unwind(AssertUnwindSafe(|| (T::SCREEN.start)(request, given))).unwrap_or_else(|_| Err(PANIC.into())) {
         Ok(capture) => Box::into_raw(Box::new(Running { capture: Some(capture), sink })).cast(),
@@ -224,6 +265,20 @@ unsafe extern "C" fn stop(capture: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_client_prefers_and_the_plugin_limits() {
+        let request = |formats: &[u32]| Request {
+            source: String::new(),
+            max_width: 2,
+            max_height: 2,
+            fps: 1,
+            formats: formats.to_vec(),
+        };
+        assert_eq!(request(&[PIXEL_BUFFER, BGRA]).choose(&[BGRA, PIXEL_BUFFER]), Ok(PIXEL_BUFFER));
+        assert_eq!(request(&[PIXEL_BUFFER, BGRA]).choose(&[BGRA]), Ok(BGRA));
+        assert!(request(&[PIXEL_BUFFER]).choose(&[BGRA]).is_err());
+    }
 
     #[test]
     fn fit_keeps_aspect_and_evenness() {

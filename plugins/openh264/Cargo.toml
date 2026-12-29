@@ -1,0 +1,17 @@
+[package]
+name = "sleep-plugin-openh264"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openh264.workspace = true
+sleep-plugin.workspace = true
+
+# The tests go through the client's side of the interface.
+[dev-dependencies]
+sleep-media-video.workspace = true

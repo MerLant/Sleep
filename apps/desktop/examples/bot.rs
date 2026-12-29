@@ -1,16 +1,17 @@
 //! A test participant: joins the first voice channel, hums, and shares a
 //! moving test picture. Lets one person try voice and screen sharing.
 //!
-//! `cargo run -p sleep-desktop --example bot -- <host:port> <token> [seconds]`
+//! `cargo run -p sleep-desktop --example bot -- <host:port> <token> <codec plugin folder> [seconds]`
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_media_video::{BgraFrame, Decoder, Encoder, EncoderConfig};
+use sleep_media_video::{Codec, Decoder, Encoder, EncoderConfig, Frame, Output};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -18,7 +19,14 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let [_, server, token, rest @ ..] = args.as_slice() else { bail!("usage: bot <host:port> <token> [seconds]") };
+    let [_, server, token, plugin, rest @ ..] = args.as_slice() else {
+        bail!("usage: bot <host:port> <token> <codec plugin folder> [seconds]")
+    };
+    let plugin = Path::new(plugin);
+    sleep_media_video::load_plugin(plugin).map_err(|e| anyhow!(e))?;
+    let folders = [plugin.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned()];
+    let encoding = Codec::for_encoding(&folders).context("the plugin does not encode video")?;
+    let decoding = Codec::for_decoding(&folders).context("the plugin does not decode video")?;
     let seconds = rest.first().map_or(Ok(3600), |s| s.parse())?;
 
     let mut request = format!("ws://{server}/api/v1/ws").into_client_request()?;
@@ -39,18 +47,19 @@ async fn main() -> Result<()> {
     // Picture and hum run on their own threads: drawing must not delay voice.
     let keyframe = Arc::new(AtomicBool::new(true));
     let (video, wanted) = (tx.clone(), keyframe.clone());
-    std::thread::spawn(move || share(&video, &wanted).inspect_err(|e| println!("video: {e}")));
+    std::thread::spawn(move || share(&video, encoding, &wanted).inspect_err(|e| println!("video: {e}")));
     let voice = tx.clone();
     std::thread::spawn(move || hum(&voice).inspect_err(|e| println!("voice: {e}")));
 
     // Watches whoever shares and reports what arrives.
     let mut pictures = 0u64;
-    let mut decoder = Decoder::new(move |p| {
+    let mut decoder = Decoder::new(decoding, None, move |output| {
+        let Output::Picture(p) = output else { return };
         pictures += 1;
         if pictures % 60 == 1 {
             println!("screen: picture {pictures}, {}x{}", p.width(), p.height());
         }
-    });
+    })?;
 
     let (mut me, mut session) = (UserId(0), 0);
     let mut heard = 0u64;
@@ -101,17 +110,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn share(peer: &UnboundedSender<PeerCommand>, keyframe: &AtomicBool) -> Result<()> {
+fn share(peer: &UnboundedSender<PeerCommand>, codec: Codec, keyframe: &AtomicBool) -> Result<()> {
     let (width, height, fps) = (1280u32, 720u32, 30u32);
     let config = EncoderConfig { width, height, fps, bitrate: 3_000_000 };
     let to_peer = peer.clone();
-    let mut encoder = Encoder::new(config, move |p| {
+    let mut encoder = Encoder::new(codec, config, move |p| {
         let _ = to_peer.send(PeerCommand::Video(EncodedFrame { time: p.time, data: p.data }));
     })?;
     let start = Instant::now();
     for n in 0.. {
         let time = n * u64::from(90_000 / fps);
-        encoder.encode(test_picture(width, height, n), time, keyframe.swap(false, Ordering::Relaxed))?;
+        encoder.encode(&test_picture(width, height, n)?, time, keyframe.swap(false, Ordering::Relaxed))?;
         sleep_until(start + Duration::from_secs(n + 1) / fps);
     }
     Ok(())
@@ -140,7 +149,7 @@ fn sleep_until(at: Instant) {
 }
 
 /// Red, green, blue and grey bars with a white block moving across.
-fn test_picture(width: u32, height: u32, n: u64) -> BgraFrame {
+fn test_picture(width: u32, height: u32, n: u64) -> Result<Frame> {
     const BARS: [[u8; 4]; 4] = [[40, 40, 210, 255], [60, 180, 60, 255], [210, 80, 50, 255], [90, 90, 90, 255]];
     let block = (n as u32 * 8) % width;
     let mut data = Vec::with_capacity((width * height * 4) as usize);
@@ -150,5 +159,5 @@ fn test_picture(width: u32, height: u32, n: u64) -> BgraFrame {
             data.extend(if white { [255; 4] } else { BARS[(x * 4 / width) as usize] });
         }
     }
-    BgraFrame { width, height, stride: width * 4, data: Arc::new(data) }
+    Ok(Frame::bgra(width, height, width * 4, data)?)
 }

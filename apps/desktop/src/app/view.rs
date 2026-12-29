@@ -285,8 +285,8 @@ impl AppView {
             .when(p.sharing && !can_watch, |d| d.child(icon("monitor-up").size_3p5().text_color(color::moon())))
             .when(can_watch, |d| {
                 d.child(icon_button(("watch", user.0 as usize), "monitor-up", "Смотреть экран").xsmall().on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.watch(user, cx);
+                    cx.listener(move |this, _, window, cx| {
+                        this.watch(user, window, cx);
                         cx.notify();
                     }),
                 ))
@@ -536,16 +536,13 @@ impl AppView {
 
     fn screen_view(&self, user: UserId, cx: &mut Cx) -> impl IntoElement {
         let title = match &self.picture {
-            Some(p) => format!("Экран: {} · {}×{}", self.model.name(user), p.width(), p.height()),
+            Some((width, height)) => format!("Экран: {} · {width}×{height}", self.model.name(user)),
             None => format!("Экран: {}", self.model.name(user)),
         };
         let close = icon_button("stop-watching", "x", "Закрыть").small().on_click(cx.listener(|this, _, _, cx| {
             this.stop_watching(cx);
             cx.notify();
         }));
-        #[cfg(target_os = "macos")]
-        let picture = self.picture.as_ref().map(|p| gpui::surface(p.pixel_buffer()).size_full().into_any_element());
-        #[cfg(not(target_os = "macos"))]
         let picture = self
             .image
             .clone()
@@ -554,18 +551,22 @@ impl AppView {
             div()
                 .flex_1()
                 .min_h_0()
+                .relative()
                 .bg(gpui::black())
-                .child(picture.unwrap_or_else(|| empty("", "Ждём картинку…").into_any_element())),
+                .children(self.native.clone())
+                .children(picture)
+                .when(self.picture.is_none(), |d| {
+                    d.child(div().absolute().inset_0().child(empty("", "Ждём картинку…")))
+                }),
         )
     }
 
     fn picker_view(&self, cx: &mut Cx) -> impl IntoElement {
         let body = match &self.sources {
-            None if !sleep_media_capture::available(&self.settings.plugins) => empty(
-                "Нужен плагин для захвата экрана",
-                "Установите его командой scripts/install-plugin.sh screen и включите в настройках",
-            )
-            .into_any_element(),
+            None if !self.missing_for_sharing().is_empty() => {
+                empty("Для демонстрации не хватает плагинов", crate::plugins::install_hint(&self.missing_for_sharing()))
+                    .into_any_element()
+            }
             None => empty("", "Ищу экраны и окна…").into_any_element(),
             Some(sources) => {
                 let rows: Vec<_> = sources

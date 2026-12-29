@@ -43,12 +43,14 @@ scripts/bundle-macos.sh
 | `crates/media-core` | Настройка str0m, UDP, TURN, клиентская сторона WebRTC |
 | `crates/media-sfu` | Пересылка кадров между участниками |
 | `crates/media-audio` | cpal, узлы (RNNoise, gate, эквалайзер, плагины), Opus, джиттер-буфер |
-| `crates/plugin` | API плагинов: звук (`Node`) и захват экрана (`screen`), заголовки для C |
+| `crates/plugin` | API плагинов: звук (`Node`), захват экрана (`screen`) и видеокодек (`codec`), заголовки для C |
 | `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
 | `plugins/soundpad` | Плагин: саундпад |
 | `plugins/level` | Плагин: одинаковая громкость собеседников |
 | `plugins/screen` | Плагин: захват экрана через ScreenCaptureKit, на других системах — pinray |
-| `crates/media-video` | H.264: VideoToolbox, OpenH264 |
+| `plugins/videotoolbox` | Плагин: аппаратный H.264 на macOS |
+| `plugins/openh264` | Плагин: программный H.264 для любой системы |
+| `crates/media-video` | Загрузка плагинов с видеокодеками |
 | `crates/media-capture` | Загрузка плагинов захвата экрана |
 | `crates/ui` | Палитра и элементы интерфейса |
 
@@ -57,7 +59,8 @@ scripts/bundle-macos.sh
 - **SDP без коллизий.** Клиент делает единственный offer при входе в канал, все следующие — сервер.
 - **Экран по запросу.** SFU шлёт видео только тем, кто открыл просмотр, и начинает с ключевого кадра.
 - **Медиа в своём потоке** со своим рантаймом: нагрузка на API не задерживает голос.
-- **Матрица BT.601.** Её ждёт шейдер `surface()` в GPUI.
+- **Видео рисует плагин.** Кодек открывает своё представление (`NSView`), клиент вставляет его в окно через `NativeView` из GPUI. Где это невозможно, плагин отдаёт BGRA, а рисует клиент. Поэтому в клиенте нет кода под отдельные системы.
+- **Матрица BT.601.** Она закреплена в интерфейсе кодеков: поток не всегда говорит о ней сам.
 - **TURN только для своих.** Сервер сам принимает TURN по TCP и пересылает пакеты только на свой медиапорт, поэтому открытым ретранслятором он не станет. Пароль действует, пока участник в канале. Клиент пробует TURN, если за секунду не соединился по UDP.
 - **Неподвижный экран дошлифовывается.** Когда картинка замирает, последний кадр кодируется ещё несколько раз, и текст становится чётким.
 
@@ -65,11 +68,12 @@ scripts/bundle-macos.sh
 
 | Что | macOS | Windows, Linux |
 | --- | --- | --- |
-| Кодирование и декодирование | VideoToolbox, аппаратно | OpenH264, программно |
-| Показ видео | без копирования (`CVPixelBuffer` → Metal) | через память CPU |
-| Захват экрана (плагин) | без копирования (ScreenCaptureKit → VideoToolbox) | через память CPU |
+| Кодек (плагин) | `videotoolbox`, аппаратно; `openh264`, программно | `openh264`, программно |
+| Показ видео | `videotoolbox` рисует сам, без копирования; с `openh264` через память CPU | через память CPU |
+| Захват экрана (плагин `screen`) | с `videotoolbox` без копирования (ScreenCaptureKit → VideoToolbox), с `openh264` через память CPU | через память CPU |
 
-- `gpu-video` работает через Vulkan Video и не поддерживает macOS. Место для него — `crates/media-video/src/software.rs`.
+- `NativeView` в GPUI 0.3 есть только на macOS. Когда он появится на других системах, плагин сможет рисовать сам и там, клиент менять не придётся.
+- `gpu-video` работает через Vulkan Video и не поддерживает macOS. Место для него — ещё один плагин с кодеком.
 - `pinray` 0.2.9 объявляет нативные GPU-хэндлы, но пока отдаёт кадры только в памяти CPU.
 - AV1 и simulcast не реализованы.
 
@@ -81,18 +85,40 @@ cargo run --release -p sleep-desktop --features aec
 
 ### Демонстрация экрана
 
-Экран захватывает плагин, без него кнопка демонстрации подскажет, что установить:
+Своего видео у клиента нет: чтобы смотреть чужой экран, нужен плагин с кодеком, чтобы показывать свой — ещё и плагин захвата. Без них клиент подскажет, что установить.
+
+На Mac:
 
 ```bash
 scripts/install-plugin.sh screen
 ```
 
-После этого плагин нужно включить в настройках. На macOS система сама уменьшает кадр до нужного размера и переводит в NV12, а кодировщик читает его прямо из видеопамяти. Свой плагин можно написать на Rust ([`plugins/screen`](plugins/screen/src/lib.rs)) или на C, C++, Swift: [`sleep_screen.h`](crates/plugin/include/sleep_screen.h).
+```bash
+scripts/install-plugin.sh videotoolbox
+```
+
+На других системах вместо `videotoolbox` — `openh264`. Он работает на процессоре, реально примерно до 1080p30:
+
+```bash
+scripts/install-plugin.sh openh264
+```
+
+После этого плагины нужно включить в настройках. Плагин может уметь только кодировать или только декодировать. Если подходящих несколько, для каждого дела берётся тот, что включён последним.
+
+Формат кадров согласуется при запуске захвата: клиент перечисляет, что умеет читать кодировщик, а плагин захвата выбирает. С VideoToolbox система сама уменьшает кадр до нужного размера и переводит в NV12, а кодировщик читает его прямо из видеопамяти. OpenH264 получает BGRA в обычной памяти.
+
+Свой плагин можно написать на Rust ([`plugins/screen`](plugins/screen/src/lib.rs)) или на C, C++, Swift: [`sleep_screen.h`](crates/plugin/include/sleep_screen.h). Свой кодек — так же: [`plugins/videotoolbox`](plugins/videotoolbox/src/lib.rs), [`sleep_codec.h`](crates/plugin/include/sleep_codec.h).
+
+Проверить кодек без сервера: пример показывает тестовое видео через плагин или из памяти и меняет размер на ходу (параметры описаны в [`player.rs`](apps/desktop/examples/player.rs)):
+
+```bash
+cargo run --release -p sleep-desktop --example player -- "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
+```
 
 Частота кадров и нагрузка захвата вместе с кодированием:
 
 ```bash
-cargo run --release -p sleep-media-capture --example probe -- "$HOME/Library/Application Support/sleep/plugins/screen"
+cargo run --release -p sleep-media-capture --example probe -- "$HOME/Library/Application Support/sleep/plugins/screen" "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
 ```
 
 ### Звук: узлы и плагины
@@ -141,10 +167,10 @@ scripts/install-gigaedge.sh
 cargo test --workspace
 ```
 
-Скорость видеокодека в 4K:
+Скорость VideoToolbox в 4K:
 
 ```bash
-cargo test -p sleep-media-video --release -- --ignored --nocapture
+cargo test -p sleep-plugin-videotoolbox --release -- --ignored --nocapture
 ```
 
 Скорость и качество GigaEdge (после `scripts/install-gigaedge.sh`):
@@ -156,7 +182,7 @@ cargo test -p sleep-plugin-gigaedge --release -- --ignored --nocapture
 Собеседник-бот, который гудит и показывает тестовую картинку (токен выдаёт `POST /api/v1/auth/login`):
 
 ```bash
-cargo run -p sleep-desktop --example bot -- 127.0.0.1:8080 ТОКЕН
+cargo run -p sleep-desktop --example bot -- 127.0.0.1:8080 ТОКЕН "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
 ```
 
 `SLEEP_PROFILE=имя` запускает клиент с отдельными настройками и аккаунтом, `SLEEP_TOKEN` входит без системной связки ключей.

@@ -5,11 +5,11 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError, RwLock};
 
 use libloading::Library;
-use sleep_media_video::{BgraFrame, Frame};
+use sleep_media_video::Frame;
 pub use sleep_plugin::host::PLUGIN_FILE;
 use sleep_plugin::host::{ErrorBuffer, check_version};
 pub use sleep_plugin::screen::fit;
-use sleep_plugin::screen::{self, RawEvents, RawScreen};
+use sleep_plugin::screen::{self, RawEvents, RawRequest, RawScreen};
 use tracing::warn;
 
 struct Plugin {
@@ -110,13 +110,16 @@ pub enum Event {
     Ended(String),
 }
 
-type OnEvent = Mutex<Box<dyn FnMut(Event) + Send>>;
+struct Receiver {
+    formats: Vec<u32>,
+    on_event: Mutex<Box<dyn FnMut(Event) + Send>>,
+}
 
 /// A running capture; dropping it stops the plugin and waits for it.
 pub struct Capture {
     plugin: &'static Plugin,
     capture: *mut c_void,
-    on_event: *mut OnEvent,
+    receiver: *mut Receiver,
 }
 
 // SAFETY: the interface has no thread requirements, and the callback is
@@ -125,27 +128,38 @@ unsafe impl Send for Capture {}
 
 impl Capture {
     /// `on_event` runs on the plugin's threads. Frames fit into `limits` if
-    /// the plugin does its job; the encoder scales those that do not.
+    /// the plugin does its job; the encoder scales those that do not. Their
+    /// format is one of `formats`, best first: ask the
+    /// [codec](sleep_media_video::Codec::formats).
     pub fn start(
         target: &Target,
         limits: (u32, u32),
         fps: u32,
+        formats: &[u32],
         on_event: impl FnMut(Event) + Send + 'static,
     ) -> Result<Self, String> {
         let start = target.plugin.raw.start.ok_or("нет функции start")?;
         let id = CString::new(target.id.as_str()).map_err(|_| "непонятный источник")?;
-        let on_event: *mut OnEvent = Box::into_raw(Box::new(Mutex::new(Box::new(on_event))));
-        let events = RawEvents { context: on_event.cast(), frame, ended };
+        let receiver = Receiver { formats: formats.to_vec(), on_event: Mutex::new(Box::new(on_event)) };
+        let receiver = Box::into_raw(Box::new(receiver));
+        let events = RawEvents { context: receiver.cast(), frame, ended };
+        let request = RawRequest {
+            max_width: limits.0,
+            max_height: limits.1,
+            fps,
+            format_count: formats.len() as u32,
+            formats: formats.as_ptr(),
+        };
         let mut error = ErrorBuffer::default();
         let size = error.size();
-        // SAFETY: valid arguments; `on_event` lives until after `stop`.
-        let capture = unsafe { start(id.as_ptr(), limits.0, limits.1, fps, &events, error.pointer(), size) };
+        // SAFETY: valid arguments; `receiver` lives until after `stop`.
+        let capture = unsafe { start(id.as_ptr(), &request, &events, error.pointer(), size) };
         if capture.is_null() {
             // SAFETY: the plugin failed to start, so it sends nothing.
-            drop(unsafe { Box::from_raw(on_event) });
+            drop(unsafe { Box::from_raw(receiver) });
             return Err(error.message());
         }
-        Ok(Self { plugin: target.plugin, capture, on_event })
+        Ok(Self { plugin: target.plugin, capture, receiver })
     }
 }
 
@@ -156,62 +170,34 @@ impl Drop for Capture {
             if let Some(stop) = self.plugin.raw.stop {
                 stop(self.capture);
             }
-            drop(Box::from_raw(self.on_event));
+            drop(Box::from_raw(self.receiver));
         }
     }
 }
 
-/// # Safety
-/// `context` must be the `OnEvent` of a capture that is not stopped yet.
-unsafe fn send(context: *mut c_void, event: Event) {
-    // SAFETY: guaranteed by the caller.
-    let on_event = unsafe { &*context.cast::<OnEvent>() };
-    (on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
+impl Receiver {
+    fn send(&self, event: Event) {
+        (self.on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
+    }
 }
 
 unsafe extern "C" fn frame(context: *mut c_void, frame: *const screen::Frame) {
-    // SAFETY: the plugin hands over a valid frame, and `context` is ours.
-    unsafe {
-        match convert(frame.read()) {
-            Some(frame) => send(context, Event::Frame(frame)),
-            None => warn!("skipping a frame in an unexpected format"),
-        }
+    // SAFETY: the plugin hands over a valid frame, and `context` is the
+    // receiver of a capture that is not stopped yet.
+    let (receiver, frame) = unsafe { (&*context.cast::<Receiver>(), Frame::from_raw(frame.read())) };
+    match frame {
+        Ok(frame) if receiver.formats.contains(&frame.kind()) => receiver.send(Event::Frame(frame)),
+        Ok(_) => warn!("skipping a frame in a format nobody asked for"),
+        Err(e) => warn!("skipping a frame: {e}"),
     }
 }
 
 unsafe extern "C" fn ended(context: *mut c_void, reason: *const c_char) {
-    // SAFETY: `reason` is valid during the call, and `context` is ours.
+    // SAFETY: `reason` is valid during the call, and `context` is as above.
     unsafe {
         let reason =
             if reason.is_null() { String::new() } else { CStr::from_ptr(reason).to_string_lossy().into_owned() };
-        send(context, Event::Ended(reason));
-    }
-}
-
-/// BGRA pixels that belong to the plugin until they are dropped.
-struct Pixels(screen::Frame);
-
-impl AsRef<[u8]> for Pixels {
-    fn as_ref(&self) -> &[u8] {
-        // SAFETY: the interface promises `height` rows of `stride` bytes.
-        unsafe { std::slice::from_raw_parts(self.0.data.cast(), self.0.stride as usize * self.0.height as usize) }
-    }
-}
-
-fn convert(frame: screen::Frame) -> Option<Frame> {
-    if frame.data.is_null() {
-        return None;
-    }
-    match frame.kind {
-        screen::BGRA => {
-            let (width, height, stride) = (frame.width, frame.height, frame.stride);
-            Some(Frame::Bgra(BgraFrame { width, height, stride, data: std::sync::Arc::new(Pixels(frame)) }))
-        }
-        // SAFETY: the interface promises a live pixel buffer; it is retained
-        // before `frame` is released.
-        #[cfg(target_os = "macos")]
-        screen::PIXEL_BUFFER => unsafe { sleep_media_video::Picture::retain(frame.data) }.map(Frame::Native),
-        _ => None,
+        (*context.cast::<Receiver>()).send(Event::Ended(reason));
     }
 }
 
@@ -252,6 +238,11 @@ mod tests {
         match request.source.as_str() {
             "good" => {
                 assert_eq!((request.max_width, request.max_height, request.fps), (640, 360, 30));
+                assert_eq!(request.choose(&[screen::BGRA]), Ok(screen::BGRA));
+                // Not what was asked for: must not reach the client.
+                let mut unknown = screen::Frame::bgra(2, 1, 8, vec![0; 8]);
+                unknown.kind = 7;
+                sink.frame(unknown);
                 sink.frame(screen::Frame::bgra(2, 1, 8, (1..=8).collect()));
                 sink.ended("окно закрыто");
                 Ok(Box::new(Running(sink)))
@@ -272,16 +263,17 @@ mod tests {
         assert_eq!(list[0].target.plugin(), "test");
 
         let (tx, events) = mpsc::channel();
-        let capture = Capture::start(&list[0].target, (640, 360), 30, move |e| drop(tx.send(e))).unwrap();
-        let Event::Frame(Frame::Bgra(frame)) = events.recv().unwrap() else { panic!("no frame") };
+        let capture =
+            Capture::start(&list[0].target, (640, 360), 30, &[screen::BGRA], move |e| drop(tx.send(e))).unwrap();
+        let Event::Frame(frame) = events.recv().unwrap() else { panic!("no frame") };
         assert!(matches!(events.recv().unwrap(), Event::Ended(e) if e == "окно закрыто"));
         drop(capture);
         assert_eq!(STOPPED.load(Ordering::Relaxed), 1);
         assert!(events.recv().is_err());
         // A frame outlives its capture.
-        assert_eq!((*frame.data).as_ref(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.pixels(), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
 
-        let fail = |n: usize| Capture::start(&list[n].target, (640, 360), 30, |_| {}).err().unwrap();
+        let fail = |n: usize| Capture::start(&list[n].target, (640, 360), 30, &[screen::BGRA], |_| {}).err().unwrap();
         assert_eq!(fail(1), "нет доступа");
         assert!(fail(2).contains("паника"));
     }

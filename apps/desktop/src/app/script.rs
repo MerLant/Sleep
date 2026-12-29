@@ -38,7 +38,7 @@ impl AppView {
             ("watch", _) => {
                 let sharer = self.model.voice.values().find(|v| v.sharing && Some(v.user_id) != self.model.me);
                 if let Some(user) = sharer.map(|v| v.user_id) {
-                    self.watch(user, cx);
+                    self.watch(user, window, cx);
                 }
             }
             ("unwatch", _) => self.stop_watching(cx),
@@ -62,6 +62,7 @@ impl AppView {
             }
             // Twice in a row, like the button: the first click shows the warning.
             ("plugin", name) => self.allow_plugin(name.to_owned(), cx),
+            ("plugin-off", name) => self.forbid_plugin(name),
             ("quit", _) => cx.quit(),
             // `files:soundpad` opens its files, `file:soundpad/a.mp3` clicks one.
             ("files", id) => {

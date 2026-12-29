@@ -95,6 +95,8 @@ pub fn empty(title: impl Into<SharedString>, hint: impl Into<SharedString>) -> i
         .items_center()
         .justify_center()
         .gap_1()
+        .px_6()
+        .text_center()
         .child(div().text_lg().child(title.into()))
         .child(div().text_sm().text_color(color::muted()).child(hint.into()))
 }

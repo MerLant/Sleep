@@ -1,50 +1,49 @@
-//! VideoToolbox backend. All `unsafe` of this crate is in this file.
+//! VideoToolbox: the encoder, and the decoder with its way into memory.
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFGetTypeID, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
-    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime,
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeRoundingMethod,
     CMVideoFormatDescriptionCreateFromH264ParameterSets, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     kCMBlockBufferAssureMemoryNowFlag, kCMTimeInvalid, kCMVideoCodecType_H264,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferCreateWithBytes, CVPixelBufferGetHeight,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetTypeID, CVPixelBufferGetWidth, CVPixelBufferPool,
-    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrixKey, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
-    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVAttachmentMode, CVImageBuffer, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferCreateWithBytes,
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetTypeID, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVImageBufferCGColorSpaceKey,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_sRGB,
+    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrixKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::*;
-use tracing::{debug, warn};
+use sleep_plugin::codec::{self, EncoderConfig, Packets, Pictures};
+use sleep_plugin::screen::{BGRA, Frame, PIXEL_BUFFER};
 
 use crate::annexb::{NAL_IDR, NAL_PPS, NAL_SPS, START_CODE, nal_type, nals};
-use crate::{BgraFrame, EncoderConfig, Frame, Packet, Pixels, VideoError};
+use crate::view::{Layer, View};
 
 const CLOCK: i32 = 90_000;
 
-fn check(call: &'static str, status: i32) -> Result<(), VideoError> {
-    if status == 0 { Ok(()) } else { Err(VideoError::Os { call, status }) }
+fn check(call: &'static str, status: i32) -> Result<(), String> {
+    if status == 0 { Ok(()) } else { Err(format!("{call} failed with status {status}")) }
 }
 
 /// Takes ownership of an object returned through a "Create" out-parameter.
 ///
 /// # Safety
 /// `raw` must be null or a pointer carrying a +1 reference count.
-unsafe fn created<T: objc2_core_foundation::Type>(
-    call: &'static str,
-    raw: *mut T,
-) -> Result<CFRetained<T>, VideoError> {
-    let raw = NonNull::new(raw).ok_or(VideoError::Os { call, status: 0 })?;
+unsafe fn created<T: objc2_core_foundation::Type>(call: &'static str, raw: *mut T) -> Result<CFRetained<T>, String> {
+    let raw = NonNull::new(raw).ok_or_else(|| format!("{call} returned nothing"))?;
     // SAFETY: guaranteed by the caller.
     Ok(unsafe { CFRetained::from_raw(raw) })
 }
 
 // ---- encoder ----
-
-type OnPacket = Mutex<Box<dyn FnMut(Packet) + Send>>;
 
 pub struct Encoder {
     session: CFRetained<VTCompressionSession>,
@@ -54,17 +53,16 @@ pub struct Encoder {
     /// needs no scaling.
     converter: CFRetained<VTPixelTransferSession>,
     /// Shared with the C callback; freed in `drop` after invalidation.
-    on_packet: *mut OnPacket,
+    packets: *mut Packets,
 }
 
 // SAFETY: VideoToolbox sessions may be used from any thread, `&mut self`
-// serialises our calls, and the callback state is behind a mutex.
+// serialises our calls, and `Packets` may be used from any thread, too.
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    /// `on_packet` runs on a VideoToolbox thread.
-    pub fn new(config: EncoderConfig, on_packet: impl FnMut(Packet) + Send + 'static) -> Result<Self, VideoError> {
-        let on_packet: *mut OnPacket = Box::into_raw(Box::new(Mutex::new(Box::new(on_packet))));
+    pub fn new(config: EncoderConfig, packets: Packets) -> Result<Self, String> {
+        let packets: *mut Packets = Box::into_raw(Box::new(packets));
         // SAFETY: plain FFI; every pointer is valid for the duration of the call.
         let result = unsafe {
             // Rate control made for live calls. It tops out near 400 Mpixel/s on
@@ -94,7 +92,7 @@ impl Encoder {
                 Some(source.as_opaque()),
                 None,
                 Some(encoded),
-                on_packet.cast(),
+                packets.cast(),
                 NonNull::from(&mut raw),
             );
             check("VTCompressionSessionCreate", status).and_then(|()| created("VTCompressionSessionCreate", raw))
@@ -103,7 +101,7 @@ impl Encoder {
             Ok(s) => s,
             Err(e) => {
                 // SAFETY: no session exists, so nothing else holds the pointer.
-                drop(unsafe { Box::from_raw(on_packet) });
+                drop(unsafe { Box::from_raw(packets) });
                 return Err(e);
             }
         };
@@ -113,17 +111,19 @@ impl Encoder {
                 // SAFETY: nothing was encoded, so no callback can be running.
                 unsafe {
                     session.invalidate();
-                    drop(Box::from_raw(on_packet));
+                    drop(Box::from_raw(packets));
                 }
                 return Err(e);
             }
         };
-        let mut encoder = Self { session, config, converter, on_packet };
+        let mut encoder = Self { session, config, converter, packets };
         // SAFETY: reading constant CFString symbols exported by the framework.
         unsafe {
             encoder.set(kVTCompressionPropertyKey_RealTime, CFBoolean::new(true).as_ref());
             // B-frames would add latency and are never used in WebRTC.
             encoder.set(kVTCompressionPropertyKey_AllowFrameReordering, CFBoolean::new(false).as_ref());
+            // With several, OpenH264 garbles whatever moves.
+            encoder.set(kVTCompressionPropertyKey_ReferenceBufferCount, CFNumber::new_i32(1).as_ref());
             encoder
                 .set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel.as_ref());
             encoder.set(kVTCompressionPropertyKey_ExpectedFrameRate, CFNumber::new_i32(config.fps as i32).as_ref());
@@ -131,36 +131,40 @@ impl Encoder {
             encoder.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, CFNumber::new_i32(i32::MAX).as_ref());
             encoder.set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4.as_ref());
         }
-        encoder.set_bitrate(config.bitrate);
+        codec::Encoder::set_bitrate(&mut encoder, config.bitrate);
         Ok(encoder)
     }
 
     /// Which properties an encoder accepts varies by machine; none is vital.
     fn set(&self, key: &CFString, value: &CFType) {
         // SAFETY: a compression session is a `VTSession`; key and value are live.
-        let status = unsafe { VTSessionSetProperty(self.session.as_ref(), key, Some(value)) };
-        if status != 0 {
-            debug!("encoder property {key} refused: {status}");
+        unsafe { VTSessionSetProperty(self.session.as_ref(), key, Some(value)) };
+    }
+
+    fn convert(&self, source: &CVPixelBuffer) -> Result<CFRetained<CVPixelBuffer>, String> {
+        // SAFETY: plain FFI; a successful create returns a +1 reference.
+        unsafe {
+            let pool = self.session.pixel_buffer_pool().ok_or("encoder has no buffers")?;
+            let mut raw = ptr::null_mut();
+            let status = CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut raw));
+            check("CVPixelBufferPoolCreatePixelBuffer", status)?;
+            let converted: CFRetained<CVPixelBuffer> = created("CVPixelBufferPoolCreatePixelBuffer", raw)?;
+            check("VTPixelTransferSessionTransferImage", self.converter.transfer_image(source, &converted))?;
+            Ok(converted)
         }
     }
+}
 
-    pub fn set_bitrate(&mut self, bitrate: u32) {
-        // SAFETY: reading a constant symbol.
-        let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
-        self.set(key, CFNumber::new_i32(bitrate.min(i32::MAX as u32) as i32).as_ref());
-    }
-
-    /// Queues a frame; the packet arrives through the callback. A picture that
-    /// already is what the encoder works on is neither copied nor converted.
-    pub fn encode(&mut self, frame: impl Into<Frame>, time: u64, keyframe: bool) -> Result<(), VideoError> {
-        let picture = match frame.into() {
-            Frame::Native(picture) if picture.is_ready_for(&self.config) => picture.0,
-            Frame::Native(picture) => self.convert(&picture.0)?,
-            Frame::Bgra(frame) => {
-                let buffer = wrap(frame)?;
-                self.convert(&buffer)?
-            }
+impl codec::Encoder for Encoder {
+    /// A picture that already is what the encoder works on is neither copied
+    /// nor converted.
+    fn encode(&mut self, frame: Frame, time: u64, keyframe: bool) -> Result<(), String> {
+        let source = match frame.kind {
+            PIXEL_BUFFER => retain(&frame)?,
+            BGRA => wrap(frame)?,
+            _ => return Err("unexpected format".into()),
         };
+        let picture = if is_ready(&source, &self.config) { source } else { self.convert(&source)? };
         let options = keyframe.then(|| {
             let yes: &CFType = CFBoolean::new(true).as_ref();
             // SAFETY: reading a constant symbol.
@@ -180,30 +184,47 @@ impl Encoder {
         check("VTCompressionSessionEncodeFrame", status)
     }
 
-    fn convert(&self, source: &CVPixelBuffer) -> Result<CFRetained<CVPixelBuffer>, VideoError> {
-        // SAFETY: plain FFI; a successful create returns a +1 reference.
-        unsafe {
-            let pool = self.session.pixel_buffer_pool().ok_or(VideoError::BadFrame("encoder has no buffers"))?;
-            let mut raw = ptr::null_mut();
-            let status = CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut raw));
-            check("CVPixelBufferPoolCreatePixelBuffer", status)?;
-            let converted: CFRetained<CVPixelBuffer> = created("CVPixelBufferPoolCreatePixelBuffer", raw)?;
-            check("VTPixelTransferSessionTransferImage", self.converter.transfer_image(source, &converted))?;
-            Ok(converted)
-        }
+    fn set_bitrate(&mut self, bitrate: u32) {
+        // SAFETY: reading a constant symbol.
+        let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+        self.set(key, CFNumber::new_i32(bitrate.min(i32::MAX as u32) as i32).as_ref());
     }
 }
 
-/// A pixel buffer that shares ownership of the pixels, and only reads them.
-fn wrap(frame: BgraFrame) -> Result<CFRetained<CVPixelBuffer>, VideoError> {
-    frame.check()?;
-    let BgraFrame { width, height, stride, data } = frame;
-    let base = (*data).as_ref().as_ptr() as *mut c_void;
-    let base = NonNull::new(base).ok_or(VideoError::BadFrame("empty"))?;
-    let owner: *mut Pixels = Box::into_raw(Box::new(data));
+/// Whether an encoder can take it as it is, without a copy.
+pub fn is_ready(picture: &CVPixelBuffer, config: &EncoderConfig) -> bool {
+    // SAFETY: a getter on a live buffer, and constant symbols.
+    let (matrix, wanted): (_, &CFType) = unsafe {
+        let matrix = picture.attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut());
+        (matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4.as_ref())
+    };
+    let size = (CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture));
+    CVPixelBufferGetPixelFormatType(picture) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        && size == (config.width as usize, config.height as usize)
+        && matrix.is_some_and(|m| *m == *wanted)
+}
+
+/// The interface lets whoever retains a pixel buffer read it, even after the
+/// frame is released.
+fn retain(frame: &Frame) -> Result<CFRetained<CVPixelBuffer>, String> {
+    let object = NonNull::new(frame.data.cast_mut()).ok_or("no data")?.cast::<CFType>();
+    // SAFETY: the interface promises a live Core Foundation object.
+    unsafe {
+        if CFGetTypeID(Some(object.as_ref())) != CVPixelBufferGetTypeID() {
+            return Err("not a pixel buffer".into());
+        }
+        Ok(CFRetained::retain(object.cast()))
+    }
+}
+
+/// A pixel buffer that owns the frame, and only reads its pixels.
+pub fn wrap(frame: Frame) -> Result<CFRetained<CVPixelBuffer>, String> {
+    let Frame { width, height, stride, data, .. } = frame;
+    let base = NonNull::new(data.cast_mut()).ok_or("no data")?;
+    let owner: *mut Frame = Box::into_raw(Box::new(frame));
     let mut raw = ptr::null_mut();
-    // SAFETY: `check` proved the memory covers stride × height, and `owner`
-    // keeps it alive until `release_pixels`.
+    // SAFETY: the interface promises stride × height bytes, and `owner` keeps
+    // them alive until `release_pixels`.
     unsafe {
         let status = CVPixelBufferCreateWithBytes(
             None,
@@ -234,12 +255,12 @@ impl Drop for Encoder {
             self.session.complete_frames(kCMTimeInvalid);
             self.session.invalidate();
             self.converter.invalidate();
-            drop(Box::from_raw(self.on_packet));
+            drop(Box::from_raw(self.packets));
         }
     }
 }
 
-fn converter() -> Result<CFRetained<VTPixelTransferSession>, VideoError> {
+pub fn converter() -> Result<CFRetained<VTPixelTransferSession>, String> {
     // SAFETY: plain FFI; the session is live when its properties are set.
     unsafe {
         let mut raw = ptr::null_mut();
@@ -262,7 +283,7 @@ fn converter() -> Result<CFRetained<VTPixelTransferSession>, VideoError> {
 
 unsafe extern "C-unwind" fn release_pixels(owner: *mut c_void, _base: *const c_void) {
     // SAFETY: `owner` is the box leaked in `wrap`, released exactly once.
-    drop(unsafe { Box::from_raw(owner.cast::<Pixels>()) });
+    drop(unsafe { Box::from_raw(owner.cast::<Frame>()) });
 }
 
 unsafe extern "C-unwind" fn encoded(
@@ -273,30 +294,23 @@ unsafe extern "C-unwind" fn encoded(
     sample: *mut CMSampleBuffer,
 ) {
     if status != 0 {
-        warn!("encoder: status {status}");
         return;
     }
     // SAFETY: VideoToolbox passes null for a dropped frame, else a live sample.
     let Some(sample) = (unsafe { sample.as_ref() }) else { return };
-    match packet(sample) {
-        Ok(p) => {
-            // SAFETY: `context` is the `OnPacket` box, freed only after the
-            // session is invalidated.
-            let on_packet = unsafe { &*context.cast::<OnPacket>() };
-            if let Ok(mut f) = on_packet.lock() {
-                f(p);
-            }
-        }
-        Err(e) => warn!("encoder output: {e}"),
+    if let Ok((time, keyframe, data)) = packet(sample) {
+        // SAFETY: `context` is the `Packets` box, freed only after the session
+        // is invalidated.
+        unsafe { &*context.cast::<Packets>() }.send(time, keyframe, &data);
     }
 }
 
 /// Length-prefixed sample → Annex B with in-band parameter sets.
-fn packet(sample: &CMSampleBuffer) -> Result<Packet, VideoError> {
+fn packet(sample: &CMSampleBuffer) -> Result<(u64, bool, Vec<u8>), String> {
     // SAFETY: getters on a live sample buffer; copies stay within the length
     // reported by the block buffer.
     unsafe {
-        let block = sample.data_buffer().ok_or(VideoError::BadFrame("no data"))?;
+        let block = sample.data_buffer().ok_or("no data")?;
         let length = block.data_length();
         let mut body = vec![0u8; length];
         if let Some(dst) = NonNull::new(body.as_mut_ptr())
@@ -315,12 +329,12 @@ fn packet(sample: &CMSampleBuffer) -> Result<Packet, VideoError> {
             at += 4 + size;
         }
         if at != length {
-            return Err(VideoError::BadFrame("NAL lengths"));
+            return Err("NAL lengths".into());
         }
 
         let mut data = vec![];
         if keyframe {
-            let format = sample.format_description().ok_or(VideoError::BadFrame("no format"))?;
+            let format = sample.format_description().ok_or("no format")?;
             for index in 0..2 {
                 let (mut set, mut size) = (ptr::null(), 0);
                 let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
@@ -338,89 +352,11 @@ fn packet(sample: &CMSampleBuffer) -> Result<Packet, VideoError> {
         }
         data.extend_from_slice(&body);
         let time = sample.presentation_time_stamp().value.max(0) as u64;
-        Ok(Packet { time, keyframe, data: data.into() })
+        Ok((time, keyframe, data))
     }
 }
 
 // ---- decoder ----
-
-/// A picture in GPU-shareable memory: a decoded one, in NV12, or a captured one.
-#[derive(Clone)]
-pub struct Picture(CFRetained<CVPixelBuffer>);
-
-// SAFETY: CVPixelBuffers are reference counted atomically, and nobody writes
-// to a picture once it is made.
-unsafe impl Send for Picture {}
-unsafe impl Sync for Picture {}
-
-impl Picture {
-    pub fn width(&self) -> u32 {
-        CVPixelBufferGetWidth(&self.0) as u32
-    }
-    pub fn height(&self) -> u32 {
-        CVPixelBufferGetHeight(&self.0) as u32
-    }
-    /// Shares a `CVPixelBufferRef`; `None` if it is something else.
-    ///
-    /// # Safety
-    /// `buffer` must be a live Core Foundation object, and nobody may write to
-    /// the pixels while the picture exists.
-    pub unsafe fn retain(buffer: *const c_void) -> Option<Self> {
-        let object = NonNull::new(buffer.cast_mut())?.cast::<CFType>();
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            (CFGetTypeID(Some(object.as_ref())) == CVPixelBufferGetTypeID())
-                .then(|| Self(CFRetained::retain(object.cast())))
-        }
-    }
-
-    /// Whether an encoder can take it as it is.
-    pub(crate) fn is_ready_for(&self, config: &EncoderConfig) -> bool {
-        // SAFETY: a getter on a live buffer, and constant symbols.
-        let (matrix, wanted): (_, &CFType) = unsafe {
-            let matrix = self.0.attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut());
-            (matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4.as_ref())
-        };
-        CVPixelBufferGetPixelFormatType(&self.0) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            && (self.width(), self.height()) == (config.width, config.height)
-            && matrix.is_some_and(|m| *m == *wanted)
-    }
-
-    /// NV12 with the BT.601 matrix, like a captured picture.
-    #[cfg(test)]
-    pub fn from_bgra(frame: &BgraFrame, width: u32, height: u32) -> Result<Self, VideoError> {
-        let encoder = Encoder::new(EncoderConfig { width, height, fps: 30, bitrate: 1_000_000 }, |_| {})?;
-        let buffer = wrap(frame.clone())?;
-        Ok(Self(encoder.convert(&buffer)?))
-    }
-
-    /// For GPUI's `surface` element.
-    pub fn pixel_buffer(&self) -> CFRetained<CVPixelBuffer> {
-        self.0.clone()
-    }
-
-    /// The colour GPUI's shader would produce.
-    #[cfg(test)]
-    pub fn rgb_at(&self, x: u32, y: u32) -> [u8; 3] {
-        use objc2_core_video::*;
-        let (x, y) = (x as usize, y as usize);
-        // SAFETY: the buffer is locked while its two planes are read in bounds.
-        let (l, cb, cr) = unsafe {
-            CVPixelBufferLockBaseAddress(&self.0, CVPixelBufferLockFlags::ReadOnly);
-            let at = |plane: usize, row: usize, column: usize| {
-                let base = CVPixelBufferGetBaseAddressOfPlane(&self.0, plane).cast::<u8>();
-                f32::from(*base.add(row * CVPixelBufferGetBytesPerRowOfPlane(&self.0, plane) + column))
-            };
-            let v = (at(0, y, x), at(1, y / 2, x / 2 * 2), at(1, y / 2, x / 2 * 2 + 1));
-            CVPixelBufferUnlockBaseAddress(&self.0, CVPixelBufferLockFlags::ReadOnly);
-            v
-        };
-        let (cb, cr) = (cb - 128.0, cr - 128.0);
-        [l + 1.402 * cr, l - 0.3441 * cb - 0.7141 * cr, l + 1.772 * cb].map(|v| v.clamp(0.0, 255.0) as u8)
-    }
-}
-
-type OnPicture = Mutex<Box<dyn FnMut(Picture) + Send>>;
 
 struct Session {
     inner: CFRetained<VTDecompressionSession>,
@@ -441,20 +377,78 @@ impl Drop for Session {
 
 pub struct Decoder {
     session: Option<Session>,
-    on_picture: *mut OnPicture,
+    /// Shared with the C callback; freed in `drop` after invalidation.
+    output: *mut Mutex<Output>,
 }
 
 // SAFETY: as for `Encoder`.
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-    /// `on_picture` runs on a VideoToolbox thread.
-    pub fn new(on_picture: impl FnMut(Picture) + Send + 'static) -> Self {
-        Self { session: None, on_picture: Box::into_raw(Box::new(Mutex::new(Box::new(on_picture)))) }
+    /// Draws in the view, or else sends pictures in memory.
+    pub fn new(view: Option<&dyn codec::View>, pictures: Pictures) -> Result<Self, String> {
+        let target = match view {
+            Some(view) => Target::View(View::of(view)?, (0, 0)),
+            None => Target::Memory(converter()?),
+        };
+        Ok(Self { session: None, output: Box::into_raw(Box::new(Mutex::new(Output { pictures, target }))) })
     }
 
-    /// Decodes one access unit. After an error, resume with a keyframe.
-    pub fn decode(&mut self, data: &[u8], time: u64) -> Result<(), VideoError> {
+    fn open(&self, sps: &[u8], pps: &[u8]) -> Result<Session, String> {
+        if sps.len() < 4 || pps.is_empty() {
+            return Err("parameter sets".into());
+        }
+        // SAFETY: plain FFI with pointers valid for each call; `output`
+        // outlives the session (see `Drop for Decoder`).
+        unsafe {
+            let mut sets = [NonNull::from(&sps[0]), NonNull::from(&pps[0])];
+            let mut sizes = [sps.len(), pps.len()];
+            let mut raw: *const CMFormatDescription = ptr::null();
+            let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                None,
+                2,
+                NonNull::from(&mut sets[0]),
+                NonNull::from(&mut sizes[0]),
+                4,
+                NonNull::from(&mut raw),
+            );
+            check("FormatDescriptionCreateFromH264ParameterSets", status)?;
+            let format = created("FormatDescriptionCreate", raw.cast_mut())?;
+
+            let pixel_format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
+            let surface = CFDictionary::<CFString, CFType>::empty();
+            // IOSurface backing: the screen shows the decoder's own memory.
+            let attributes = CFDictionary::<CFString, CFType>::from_slices(
+                &[kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey],
+                &[pixel_format.as_ref(), surface.as_ref()],
+            );
+            let callback = VTDecompressionOutputCallbackRecord {
+                decompressionOutputCallback: Some(decoded),
+                decompressionOutputRefCon: self.output.cast(),
+            };
+            let mut raw = ptr::null_mut();
+            let status = VTDecompressionSession::create(
+                None,
+                &format,
+                None,
+                Some(attributes.as_opaque()),
+                &callback,
+                NonNull::from(&mut raw),
+            );
+            check("VTDecompressionSessionCreate", status)?;
+            let inner = created("VTDecompressionSessionCreate", raw)?;
+            VTSessionSetProperty(
+                inner.as_ref(),
+                kVTDecompressionPropertyKey_RealTime,
+                Some(CFBoolean::new(true).as_ref()),
+            );
+            Ok(Session { inner, format, sps: sps.into(), pps: pps.into() })
+        }
+    }
+}
+
+impl codec::Decoder for Decoder {
+    fn decode(&mut self, data: &[u8], time: u64) -> Result<(), String> {
         let (mut sps, mut pps) = (None, None);
         let mut body = Vec::with_capacity(data.len() + 16);
         for nal in nals(data) {
@@ -478,69 +472,12 @@ impl Decoder {
         if body.is_empty() {
             return Ok(());
         }
-        let session = self.session.as_ref().ok_or(VideoError::BadFrame("no keyframe yet"))?;
+        let session = self.session.as_ref().ok_or("no keyframe yet")?;
         let result = submit(session, &body, time);
         if result.is_err() {
             self.session = None;
         }
         result
-    }
-
-    fn open(&self, sps: &[u8], pps: &[u8]) -> Result<Session, VideoError> {
-        if sps.len() < 4 || pps.is_empty() {
-            return Err(VideoError::BadFrame("parameter sets"));
-        }
-        // SAFETY: plain FFI with pointers valid for each call; `on_picture`
-        // outlives the session (see `Drop for Decoder`).
-        unsafe {
-            let mut sets = [NonNull::from(&sps[0]), NonNull::from(&pps[0])];
-            let mut sizes = [sps.len(), pps.len()];
-            let mut raw: *const CMFormatDescription = ptr::null();
-            let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                None,
-                2,
-                NonNull::from(&mut sets[0]),
-                NonNull::from(&mut sizes[0]),
-                4,
-                NonNull::from(&mut raw),
-            );
-            check("FormatDescriptionCreateFromH264ParameterSets", status)?;
-            let format = created("FormatDescriptionCreate", raw.cast_mut())?;
-
-            let pixel_format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
-            let surface = CFDictionary::<CFString, CFType>::empty();
-            // IOSurface backing + Metal compatibility = GPUI samples the
-            // decoder's own memory.
-            let attributes = CFDictionary::<CFString, CFType>::from_slices(
-                &[
-                    kCVPixelBufferPixelFormatTypeKey,
-                    kCVPixelBufferIOSurfacePropertiesKey,
-                    kCVPixelBufferMetalCompatibilityKey,
-                ],
-                &[pixel_format.as_ref(), surface.as_ref(), CFBoolean::new(true).as_ref()],
-            );
-            let callback = VTDecompressionOutputCallbackRecord {
-                decompressionOutputCallback: Some(decoded),
-                decompressionOutputRefCon: self.on_picture.cast(),
-            };
-            let mut raw = ptr::null_mut();
-            let status = VTDecompressionSession::create(
-                None,
-                &format,
-                None,
-                Some(attributes.as_opaque()),
-                &callback,
-                NonNull::from(&mut raw),
-            );
-            check("VTDecompressionSessionCreate", status)?;
-            let inner = created("VTDecompressionSessionCreate", raw)?;
-            VTSessionSetProperty(
-                inner.as_ref(),
-                kVTDecompressionPropertyKey_RealTime,
-                Some(CFBoolean::new(true).as_ref()),
-            );
-            Ok(Session { inner, format, sps: sps.into(), pps: pps.into() })
-        }
     }
 }
 
@@ -548,11 +485,11 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         self.session = None;
         // SAFETY: the session is gone, so no callback can use the pointer.
-        drop(unsafe { Box::from_raw(self.on_picture) });
+        drop(unsafe { Box::from_raw(self.output) });
     }
 }
 
-fn submit(session: &Session, body: &[u8], time: u64) -> Result<(), VideoError> {
+fn submit(session: &Session, body: &[u8], time: u64) -> Result<(), String> {
     // SAFETY: the block buffer allocates its own memory and the frame is copied
     // into it, so nothing refers to `body` after the call.
     unsafe {
@@ -606,22 +543,112 @@ fn submit(session: &Session, body: &[u8], time: u64) -> Result<(), VideoError> {
 unsafe extern "C-unwind" fn decoded(
     context: *mut c_void,
     _frame: *mut c_void,
-    status: i32,
+    _status: i32,
     _flags: VTDecodeInfoFlags,
     image: *mut CVImageBuffer,
-    _time: CMTime,
+    time: CMTime,
     _duration: CMTime,
 ) {
-    let Some(image) = NonNull::new(image) else {
-        debug!("decoder: status {status}");
-        return;
-    };
+    // Null after an error; the next frames tell whether it lasts.
+    let Some(image) = NonNull::new(image) else { return };
     // SAFETY: the image is live during the callback and retained for later;
     // `context` outlives the session.
-    unsafe {
-        let picture = Picture(CFRetained::retain(image));
-        if let Ok(mut f) = (*context.cast::<OnPicture>()).lock() {
-            f(picture);
+    let (output, picture) = unsafe { (&*context.cast::<Mutex<Output>>(), CFRetained::retain(image)) };
+    // SAFETY: a pure function.
+    let time = unsafe { time.convert_scale(1_000_000_000, CMTimeRoundingMethod::Default) };
+    output.lock().unwrap_or_else(PoisonError::into_inner).show(&picture, time.value);
+}
+
+/// Where decoded pictures go.
+struct Output {
+    pictures: Pictures,
+    target: Target,
+}
+
+enum Target {
+    /// The size is that of the last picture.
+    View(Layer, (u32, u32)),
+    Memory(CFRetained<VTPixelTransferSession>),
+}
+
+// SAFETY: a transfer session may be used from any thread, one at a time.
+unsafe impl Send for Output {}
+
+impl Output {
+    fn show(&mut self, picture: &CVPixelBuffer, time: i64) {
+        describe(picture);
+        // What fails now may work with the next picture.
+        match &mut self.target {
+            Target::View(layer, shown) => {
+                if layer.show(picture, time).is_ok() {
+                    let size = (CVPixelBufferGetWidth(picture) as u32, CVPixelBufferGetHeight(picture) as u32);
+                    if std::mem::replace(shown, size) != size {
+                        self.pictures.drawn(size.0, size.1);
+                    }
+                }
+            }
+            Target::Memory(converter) => {
+                if let Some(frame) = to_bgra(converter, picture) {
+                    self.pictures.send(frame);
+                }
+            }
         }
     }
+}
+
+/// Says what the interface promises about the colours: the stream itself may
+/// not, and the system would guess. Those of a screen are sRGB. The decoder's
+/// guess, a whole colour space, would count for more than the rest.
+fn describe(picture: &CVPixelBuffer) {
+    // SAFETY: constant symbols and a live buffer that is ours.
+    unsafe {
+        picture.remove_attachment(kCVImageBufferCGColorSpaceKey);
+        for (key, value) in [
+            (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4),
+            (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+            (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB),
+        ] {
+            picture.set_attachment(key, value.as_ref(), CVAttachmentMode::ShouldPropagate);
+        }
+    }
+}
+
+fn to_bgra(converter: &VTPixelTransferSession, picture: &CVPixelBuffer) -> Option<Frame> {
+    let (width, height) = (CVPixelBufferGetWidth(picture), CVPixelBufferGetHeight(picture));
+    // SAFETY: plain FFI; a successful create returns a +1 reference.
+    let pixels = unsafe {
+        let surface = CFDictionary::<CFString, CFType>::empty();
+        let attributes =
+            CFDictionary::<CFString, CFType>::from_slices(&[kCVPixelBufferIOSurfacePropertiesKey], &[surface.as_ref()]);
+        let mut raw = ptr::null_mut();
+        let attributes = Some(attributes.as_opaque());
+        CVPixelBufferCreate(None, width, height, kCVPixelFormatType_32BGRA, attributes, NonNull::from(&mut raw));
+        let pixels = CFRetained::from_raw(NonNull::new(raw)?);
+        if converter.transfer_image(picture, &pixels) != 0 {
+            return None;
+        }
+        pixels
+    };
+    mapped(pixels)
+}
+
+/// The pixels of a BGRA picture, which stays locked until it is released.
+fn mapped(picture: CFRetained<CVPixelBuffer>) -> Option<Frame> {
+    unsafe extern "C" fn release(owner: *mut c_void) {
+        if let Some(owner) = NonNull::new(owner) {
+            // SAFETY: the reference given away below, released and unlocked once.
+            unsafe {
+                let picture = CFRetained::<CVPixelBuffer>::from_raw(owner.cast());
+                CVPixelBufferUnlockBaseAddress(&picture, CVPixelBufferLockFlags::ReadOnly);
+            }
+        }
+    }
+    // SAFETY: a live buffer; unlocked on release.
+    if unsafe { CVPixelBufferLockBaseAddress(&picture, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+        return None;
+    }
+    let (width, height) = (CVPixelBufferGetWidth(&picture) as u32, CVPixelBufferGetHeight(&picture) as u32);
+    let (data, stride) = (CVPixelBufferGetBaseAddress(&picture), CVPixelBufferGetBytesPerRow(&picture) as u32);
+    let owner = CFRetained::into_raw(picture).as_ptr().cast();
+    Some(Frame { kind: BGRA, width, height, stride, data, owner, release: Some(release) })
 }

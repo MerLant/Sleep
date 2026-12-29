@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{Extension, Track};
 use sleep_media_capture::{Source, Target};
 use sleep_media_core::{PeerEvent, local_ip_towards};
+use sleep_media_video::{Codec, View};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -65,7 +67,8 @@ pub enum Command {
     ListSources,
     ListDevices,
     Share(Option<Target>),
-    Watch(Option<UserId>),
+    /// With a view for the codec to draw in, if the window can show one.
+    Watch(Option<(UserId, Option<Arc<View>>)>),
     Configure(Settings),
     ListFiles(&'static Extension),
     AddFiles(&'static Extension, Vec<PathBuf>),
@@ -103,8 +106,12 @@ pub enum Update {
     Files(&'static Extension, Vec<String>),
     Sharing(bool),
     ShareEnded(String),
+    /// Somebody's screen can no longer be shown.
+    WatchEnded(String),
     /// A new picture is waiting in the [`Screen`].
     Picture,
+    /// The view shows this user's screen, in this size.
+    Drawn(UserId, (u32, u32)),
     Invite(String),
     Notice(String),
 }
@@ -422,16 +429,19 @@ impl Actor {
                 });
             }
             Command::Share(target) => self.share(target.as_ref()),
-            Command::Watch(user) => {
-                if let Some(v) = &mut self.voice {
-                    v.watch(user);
-                }
-                self.to_server(ClientCommand::VoiceWatch { user_id: user });
+            Command::Watch(screen) => {
+                self.watch(screen);
             }
             Command::Configure(settings) => {
                 self.settings = settings;
-                let capturing = self.voice.as_ref().and_then(Voice::capture_plugin);
-                if capturing.is_some_and(|p| !self.settings.plugins.iter().any(|allowed| allowed == p)) {
+                let forbidden = |p: &str| !self.settings.plugins.iter().any(|allowed| allowed == p);
+                let sharing = self.voice.as_ref().is_some_and(|v| v.share_plugins().into_iter().any(forbidden));
+                let watching = self.voice.as_ref().and_then(Voice::watch_plugin).is_some_and(forbidden);
+                if watching {
+                    self.watch(None);
+                    self.update(Update::WatchEnded("плагин с кодеком выключен".into()));
+                }
+                if sharing {
                     self.share(None);
                 }
                 self.apply_audio();
@@ -632,7 +642,7 @@ impl Actor {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();
-        Marker::Running.set(&plugins::in_use(&self.settings, None));
+        Marker::Running.set(&plugins::in_use(&self.settings, &[]));
         let started = server.and_then(|server| {
             Voice::start(
                 server,
@@ -734,8 +744,16 @@ impl Actor {
 
     fn apply_audio(&self) {
         if let Some(v) = &self.voice {
-            Marker::Running.set(&plugins::in_use(&self.settings, v.capture_plugin()));
+            self.mark_plugins();
             v.configure_audio(self.audio_settings());
+        }
+    }
+
+    /// Notes which plugins the voice session uses now.
+    fn mark_plugins(&self) {
+        if let Some(v) = &self.voice {
+            let video: Vec<_> = v.share_plugins().into_iter().chain(v.watch_plugin()).collect();
+            Marker::Running.set(&plugins::in_use(&self.settings, &video));
         }
     }
 
@@ -749,20 +767,45 @@ impl Actor {
         }
     }
 
-    fn share(&mut self, target: Option<&Target>) {
-        if let Some(t) = target {
-            Marker::Running.set(&plugins::in_use(&self.settings, Some(t.plugin())));
-        }
+    fn watch(&mut self, screen: Option<(UserId, Option<Arc<View>>)>) {
         let Some(voice) = &mut self.voice else { return };
-        let result = match target {
-            Some(t) => voice.share(t, self.settings.stream_quality.limits(), self.settings.stream_fps),
-            None => {
+        let mut watched = screen.as_ref().map(|(user, _)| *user);
+        if let Some((user, view)) = screen {
+            let codec = Codec::for_decoding(&self.settings.plugins);
+            let result = codec.context("нет плагина, который декодирует видео").and_then(|codec| {
+                let video: Vec<_> = voice.share_plugins().into_iter().chain([codec.plugin()]).collect();
+                Marker::Running.set(&plugins::in_use(&self.settings, &video));
+                voice.watch(user, codec, view)
+            });
+            if let Err(e) = result {
+                voice.stop_watching();
+                watched = None;
+                self.update(Update::WatchEnded(format!("{e:#}")));
+            }
+        } else {
+            voice.stop_watching();
+        }
+        self.mark_plugins();
+        self.to_server(ClientCommand::VoiceWatch { user_id: watched });
+    }
+
+    fn share(&mut self, target: Option<&Target>) {
+        let Some(voice) = &mut self.voice else { return };
+        let codec = Codec::for_encoding(&self.settings.plugins);
+        let result = match (target, codec) {
+            (Some(t), Some(codec)) => {
+                let video: Vec<_> = [t.plugin(), codec.plugin()].into_iter().chain(voice.watch_plugin()).collect();
+                Marker::Running.set(&plugins::in_use(&self.settings, &video));
+                voice.share(t, codec, self.settings.stream_quality.limits(), self.settings.stream_fps)
+            }
+            (Some(_), None) => Err(anyhow!("нет плагина, который кодирует видео")),
+            (None, _) => {
                 voice.stop_share();
                 Ok(())
             }
         };
         let sharing = voice.sharing();
-        Marker::Running.set(&plugins::in_use(&self.settings, voice.capture_plugin()));
+        self.mark_plugins();
         if let Err(e) = result {
             self.notice(format!("Демонстрация не запущена: {e:#}"));
         }

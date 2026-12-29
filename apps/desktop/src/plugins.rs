@@ -52,6 +52,15 @@ fn read(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
 }
 
+/// The plugin with the best video codec for this system.
+pub const CODEC: &str = if cfg!(target_os = "macos") { "videotoolbox" } else { "openh264" };
+
+/// Tells how to get these plugins.
+pub fn install_hint(names: &[&str]) -> String {
+    let commands: Vec<_> = names.iter().map(|n| format!("scripts/install-plugin.sh {n}")).collect();
+    format!("Установите командой {} и включите в настройках", commands.join(" и "))
+}
+
 pub fn directory() -> Result<PathBuf> {
     Ok(dirs::config_dir().context("no config directory")?.join("sleep").join("plugins"))
 }
@@ -74,7 +83,8 @@ pub fn load(name: &str) -> Result<()> {
     let folder = directory()?.join(name);
     Marker::Loading.set(&[name.to_owned()]);
     let loaded = sleep_media_audio::load_plugin(&folder)
-        .and_then(|nodes| Ok(nodes | sleep_media_capture::load_plugin(&folder)?));
+        .and_then(|found| Ok(found | sleep_media_capture::load_plugin(&folder)?))
+        .and_then(|found| Ok(found | sleep_media_video::load_plugin(&folder)?));
     Marker::Loading.set(&[]);
     match loaded {
         Ok(true) => Ok(()),
@@ -107,12 +117,11 @@ pub fn start(settings: &mut Settings) -> Vec<String> {
     notices
 }
 
-/// The plugins whose nodes these settings run, and the one that captures the
-/// screen.
-pub fn in_use(settings: &Settings, sharing: Option<&str>) -> Vec<String> {
+/// The plugins whose nodes these settings run, and those that work on `video`.
+pub fn in_use(settings: &Settings, video: &[&str]) -> Vec<String> {
     let active = [Track::Microphone, Track::Voices].into_iter().flat_map(|t| settings.active_extensions(t));
     let mut names: Vec<_> =
-        active.filter_map(|a| Extension::find(&a.id)?.plugin).chain(sharing).map(str::to_owned).collect();
+        active.filter_map(|a| Extension::find(&a.id)?.plugin).chain(video.iter().copied()).map(str::to_owned).collect();
     names.sort();
     names.dedup();
     names

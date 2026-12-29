@@ -6,13 +6,17 @@ mod script;
 mod view;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext, Context, Entity, ListAlignment, ListState, PathPromptOptions, Subscription, Task, Window, px};
+use gpui::{
+    AppContext, Context, Entity, ListAlignment, ListState, NativeView, PathPromptOptions, Subscription, Task, Window,
+    px,
+};
 use gpui_component::input::{InputEvent, InputState};
 use sleep_media_audio::{Extension, Param, Track};
 use sleep_media_capture::{Source, Target};
-use sleep_media_video::Picture;
+use sleep_media_video::{Codec, Frame, View};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -86,9 +90,12 @@ pub struct AppView {
     deafened: bool,
     sources: Option<Vec<Source>>,
     watching: Option<UserId>,
-    picture: Option<Picture>,
-    #[cfg(not(target_os = "macos"))]
-    image: Option<std::sync::Arc<gpui::RenderImage>>,
+    /// Size of the picture that is shown.
+    picture: Option<(u32, u32)>,
+    /// Where the codec draws the watched screen, if it does so itself.
+    native: Option<NativeView>,
+    /// The texture of the picture, if we draw it.
+    image: Option<Arc<gpui::RenderImage>>,
     devices: (Vec<String>, Vec<String>),
     files: Vec<String>,
     /// First click on a sound's bin; the second one deletes.
@@ -198,7 +205,7 @@ impl AppView {
             sources: None,
             watching: None,
             picture: None,
-            #[cfg(not(target_os = "macos"))]
+            native: None,
             image: None,
             devices: (vec![], vec![]),
             files: vec![],
@@ -284,11 +291,20 @@ impl AppView {
                 self.backend.send(Command::Share(None));
                 self.notify(format!("Демонстрация остановлена: {reason}"), cx);
             }
+            Update::WatchEnded(reason) => {
+                self.stop_watching(cx);
+                self.notify(format!("Просмотр остановлен: {reason}"), cx);
+            }
             Update::Picture => {
                 if self.watching.is_some()
                     && let Some(picture) = self.backend.screen.take()
                 {
                     self.show(picture, cx);
+                }
+            }
+            Update::Drawn(user, size) => {
+                if self.watching == Some(user) && self.native.is_some() {
+                    self.picture = Some(size);
                 }
             }
             Update::Invite(code) => self.invite = Some(code),
@@ -340,20 +356,15 @@ impl AppView {
         }));
     }
 
-    #[cfg(target_os = "macos")]
-    fn show(&mut self, picture: Picture, _: &mut Context<Self>) {
-        self.picture = Some(picture);
-    }
-
-    /// Uploads the picture as a texture and frees the previous one.
-    #[cfg(not(target_os = "macos"))]
-    fn show(&mut self, picture: Picture, cx: &mut Context<Self>) {
-        let buffer = image::RgbaImage::from_raw(picture.width(), picture.height(), picture.bgra.to_vec());
-        let image = buffer.map(|b| std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(b)])));
+    /// Uploads the picture as a texture, and frees the previous one.
+    fn show(&mut self, picture: Frame, cx: &mut Context<Self>) {
+        let pixels = picture.packed();
+        let buffer = pixels.and_then(|p| image::RgbaImage::from_raw(picture.width(), picture.height(), p));
+        let image = buffer.map(|b| Arc::new(gpui::RenderImage::new(vec![image::Frame::new(b)])));
         if let Some(old) = std::mem::replace(&mut self.image, image) {
             cx.drop_image(old, None);
         }
-        self.picture = Some(picture);
+        self.picture = Some(picture.size());
     }
 
     // ---- messages ----
@@ -521,10 +532,17 @@ impl AppView {
         } else {
             self.sources = None;
             self.center = Center::SharePicker;
-            if sleep_media_capture::available(&self.settings.plugins) {
+            if self.missing_for_sharing().is_empty() {
                 self.backend.send(Command::ListSources);
             }
         }
+    }
+
+    /// The plugins to install before the screen can be shown.
+    fn missing_for_sharing(&self) -> Vec<&'static str> {
+        let allowed = &self.settings.plugins;
+        let capture = (!sleep_media_capture::available(allowed)).then_some("screen");
+        capture.into_iter().chain(Codec::for_encoding(allowed).is_none().then_some(plugins::CODEC)).collect()
     }
 
     fn start_share(&mut self, target: Target) {
@@ -532,18 +550,45 @@ impl AppView {
         self.backend.send(Command::Share(Some(target)));
     }
 
-    fn watch(&mut self, user: UserId, cx: &mut Context<Self>) {
+    fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(codec) = Codec::for_decoding(&self.settings.plugins) else {
+            let install = plugins::install_hint(&[plugins::CODEC]);
+            return self.notify(format!("Чтобы смотреть экран, нужен плагин с видеокодеком. {install}"), cx);
+        };
         self.stop_watching(cx);
         self.center = Center::Chat;
         self.watching = Some(user);
-        self.backend.send(Command::Watch(Some(user)));
+        let view = self.open_view(codec, window, cx);
+        self.backend.send(Command::Watch(Some((user, view))));
     }
 
-    fn stop_watching(&mut self, _cx: &mut Context<Self>) {
+    /// Puts the codec's view into the window. Without one, because the codec or
+    /// the system has no such thing, we draw the pictures.
+    fn open_view(&mut self, codec: Codec, window: &mut Window, cx: &mut Context<Self>) -> Option<Arc<View>> {
+        plugins::Marker::Loading.set(&[codec.plugin().to_owned()]);
+        let view = codec.open_view();
+        plugins::Marker::Loading.set(&[]);
+        let view = view.inspect_err(|e| tracing::warn!("no view: {e}")).ok()??;
+        // SAFETY: we are on the main thread, and the plugin promises a new view
+        // of the system's kind.
+        match unsafe { NativeView::new(view.platform_view()?, window, cx) } {
+            Ok(native) => {
+                native.set_background(gpui::black(), cx);
+                self.native = Some(native);
+                Some(Arc::new(view))
+            }
+            Err(e) => {
+                tracing::info!("the codec cannot draw in this window: {e:#}");
+                None
+            }
+        }
+    }
+
+    fn stop_watching(&mut self, cx: &mut Context<Self>) {
         self.picture = None;
-        #[cfg(not(target_os = "macos"))]
+        self.native = None;
         if let Some(old) = self.image.take() {
-            _cx.drop_image(old, None);
+            cx.drop_image(old, None);
         }
         if self.watching.take().is_some() {
             self.backend.send(Command::Watch(None));

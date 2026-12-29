@@ -11,7 +11,7 @@ use pinray::{
     CaptureEvent, CaptureSession, CaptureSource, CursorMode, FrameData, PinrayError, PixelFormat, SourceId,
     VideoCaptureTarget,
 };
-use sleep_plugin::screen::{Frame, Request, Sink, Source};
+use sleep_plugin::screen::{BGRA, Frame, Request, Sink, Source};
 
 pub fn sources() -> Result<Vec<Source>, String> {
     let (mut displays, mut windows) = (vec![], vec![]);
@@ -52,6 +52,7 @@ impl Drop for Capture {
 }
 
 pub fn start(request: Request, sink: Sink) -> Result<Box<dyn Any + Send>, String> {
+    request.choose(&[BGRA])?;
     let target = match request.source.split_once(':') {
         Some(("display", id)) => VideoCaptureTarget::Display(SourceId::new(id)),
         Some(("window", id)) => VideoCaptureTarget::Window(SourceId::new(id)),

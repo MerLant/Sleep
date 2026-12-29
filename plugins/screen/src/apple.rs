@@ -1,9 +1,11 @@
-//! ScreenCaptureKit. Frames are IOSurfaces in NV12 with the BT.601 matrix, at
-//! the size that will be sent: the encoder reads them as they are, and neither
-//! the CPU nor a second GPU pass touches the pixels.
+//! ScreenCaptureKit. Frames are IOSurfaces at the size that will be sent. An
+//! encoder that takes pixel buffers gets them in NV12 with the BT.601 matrix,
+//! and reads them as they are: neither the CPU nor a second GPU pass touches the
+//! pixels. For a software encoder they are BGRA, and mapped into memory.
 
 use std::any::Any;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -20,8 +22,9 @@ use objc2_core_graphics::{
 };
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
-    CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSString};
 use objc2_screen_capture_kit::{
@@ -29,7 +32,7 @@ use objc2_screen_capture_kit::{
     SCStreamDelegate, SCStreamFrameInfoContentRect, SCStreamFrameInfoContentScale, SCStreamFrameInfoScaleFactor,
     SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
-use sleep_plugin::screen::{Frame, PIXEL_BUFFER, Request, Sink, Source, fit};
+use sleep_plugin::screen::{BGRA, Frame, PIXEL_BUFFER, Request, Sink, Source, fit};
 
 /// The permission prompt may be on the screen meanwhile.
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -125,7 +128,7 @@ fn find(id: &str) -> Result<(Retained<SCContentFilter>, (f64, f64)), String> {
     }
 }
 
-fn configuration((width, height): (u32, u32), fps: u32) -> Retained<SCStreamConfiguration> {
+fn configuration((width, height): (u32, u32), fps: u32, format: u32) -> Retained<SCStreamConfiguration> {
     // SAFETY: setters with valid values; the last one exists since macOS 14.
     unsafe {
         let c = SCStreamConfiguration::new();
@@ -135,8 +138,12 @@ fn configuration((width, height): (u32, u32), fps: u32) -> Retained<SCStreamConf
         // A little less than a frame: at exactly one, a refresh of the screen
         // that comes a moment early is skipped.
         c.setMinimumFrameInterval(CMTime::new(10, fps.clamp(1, 240) as i32 * 11));
-        c.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-        c.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+        if format == PIXEL_BUFFER {
+            c.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            c.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+        } else {
+            c.setPixelFormat(kCVPixelFormatType_32BGRA);
+        }
         // Viewers take the picture for sRGB, while most Macs have P3 screens.
         c.setColorSpaceName(kCGColorSpaceSRGB);
         c.setShowsCursor(true);
@@ -151,6 +158,8 @@ fn configuration((width, height): (u32, u32), fps: u32) -> Retained<SCStreamConf
 struct Output {
     request: Request,
     sink: Sink,
+    /// The kind of frames the client gets.
+    format: u32,
     /// The size the stream is set to.
     size: Mutex<(u32, u32)>,
 }
@@ -219,6 +228,39 @@ fn info(sample: &CMSampleBuffer) -> Option<Info> {
     }
 }
 
+fn native(picture: CFRetained<CVPixelBuffer>) -> Frame {
+    unsafe extern "C" fn release(owner: *mut c_void) {
+        if let Some(owner) = NonNull::new(owner) {
+            // SAFETY: the reference given away below, released once.
+            drop(unsafe { CFRetained::<CVPixelBuffer>::from_raw(owner.cast()) });
+        }
+    }
+    let (width, height) = (CVPixelBufferGetWidth(&picture) as u32, CVPixelBufferGetHeight(&picture) as u32);
+    let owner: *mut c_void = CFRetained::into_raw(picture).as_ptr().cast();
+    Frame { kind: PIXEL_BUFFER, width, height, stride: 0, data: owner, owner, release: Some(release) }
+}
+
+/// The pixels of a BGRA picture, which stays locked until it is released.
+fn mapped(picture: CFRetained<CVPixelBuffer>) -> Option<Frame> {
+    unsafe extern "C" fn release(owner: *mut c_void) {
+        if let Some(owner) = NonNull::new(owner) {
+            // SAFETY: the reference given away below, released and unlocked once.
+            unsafe {
+                let picture = CFRetained::<CVPixelBuffer>::from_raw(owner.cast());
+                CVPixelBufferUnlockBaseAddress(&picture, CVPixelBufferLockFlags::ReadOnly);
+            }
+        }
+    }
+    // SAFETY: a live buffer; unlocked on release.
+    if unsafe { CVPixelBufferLockBaseAddress(&picture, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+        return None;
+    }
+    let (width, height) = (CVPixelBufferGetWidth(&picture) as u32, CVPixelBufferGetHeight(&picture) as u32);
+    let (data, stride) = (CVPixelBufferGetBaseAddress(&picture), CVPixelBufferGetBytesPerRow(&picture) as u32);
+    let owner = CFRetained::into_raw(picture).as_ptr().cast();
+    Some(Frame { kind: BGRA, width, height, stride, data, owner, release: Some(release) })
+}
+
 impl Output {
     fn fit(&self, (width, height): (f64, f64)) -> (u32, u32) {
         fit(width.round() as u32, height.round() as u32, self.request.max_width, self.request.max_height)
@@ -232,23 +274,10 @@ impl Output {
         if let Some(content) = info.content {
             self.follow(stream, content);
         }
-        unsafe extern "C" fn release(owner: *mut c_void) {
-            if let Some(owner) = std::ptr::NonNull::new(owner) {
-                // SAFETY: the reference given away below, released once.
-                drop(unsafe { CFRetained::<objc2_core_video::CVPixelBuffer>::from_raw(owner.cast()) });
-            }
+        let frame = if self.format == PIXEL_BUFFER { Some(native(picture)) } else { mapped(picture) };
+        if let Some(frame) = frame {
+            self.sink.frame(frame);
         }
-        let (width, height) = (CVPixelBufferGetWidth(&picture) as u32, CVPixelBufferGetHeight(&picture) as u32);
-        let owner: *mut c_void = CFRetained::into_raw(picture).as_ptr().cast();
-        self.sink.frame(Frame {
-            kind: PIXEL_BUFFER,
-            width,
-            height,
-            stride: 0,
-            data: owner,
-            owner,
-            release: Some(release),
-        });
     }
 
     /// Adapts the stream to a window that was resized or moved to a screen
@@ -262,7 +291,9 @@ impl Output {
         }
         *size = wanted;
         // SAFETY: a live stream and a valid configuration.
-        unsafe { stream.updateConfiguration_completionHandler(&configuration(wanted, self.request.fps), None) }
+        unsafe {
+            stream.updateConfiguration_completionHandler(&configuration(wanted, self.request.fps, self.format), None)
+        }
     }
 }
 
@@ -283,10 +314,11 @@ fn completion(done: Sender<Result<(), String>>) -> RcBlock<dyn Fn(*mut NSError)>
 }
 
 pub fn start(request: Request, sink: Sink) -> Result<Box<dyn Any + Send>, String> {
+    let format = request.choose(&[PIXEL_BUFFER, BGRA])?;
     let (filter, content) = find(&request.source)?;
-    let output = Output { request, sink, size: Mutex::default() };
+    let output = Output { request, sink, format, size: Mutex::default() };
     let size = output.fit(content);
-    let configuration = configuration(size, output.request.fps);
+    let configuration = configuration(size, output.request.fps, format);
     *output.size.lock().unwrap_or_else(PoisonError::into_inner) = size;
     let receiver = Receiver::new(output);
     let queue = DispatchQueue::new("sleep.capture", None);

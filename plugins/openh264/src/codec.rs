@@ -1,40 +1,46 @@
-//! OpenH264 fallback. Works everywhere; realistic up to about 1080p30.
-
 use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Encoder as H264Encoder, EncoderConfig as H264Config, FrameRate, FrameType, RateControlMode, UsageType,
 };
 use openh264::formats::{YUVBuffer, YUVSource};
 
-use crate::{BgraFrame, EncoderConfig, Frame, Packet, VideoError};
+use sleep_plugin::codec::{self, Codec, EncoderConfig, Packets, Pictures};
+use sleep_plugin::screen::{BGRA, Frame};
 
-fn codec(e: openh264::Error) -> VideoError {
-    VideoError::Codec(e.to_string())
+pub const CODEC: Codec = Codec {
+    formats: &[BGRA],
+    encoder: Some(|config, packets| Ok(Box::new(Encoder { inner: open(&config)?, config, packets }))),
+    decoder: Some(|_, pictures| {
+        let inner = openh264::decoder::Decoder::new().map_err(text)?;
+        Ok(Box::new(Decoder { inner, pictures }))
+    }),
+    // The client shows the pictures.
+    view: None,
+};
+
+fn text(e: openh264::Error) -> String {
+    e.to_string()
 }
 
-pub struct Encoder {
+struct Encoder {
     inner: H264Encoder,
     config: EncoderConfig,
-    on_packet: Box<dyn FnMut(Packet) + Send>,
+    packets: Packets,
 }
 
-fn open(config: &EncoderConfig) -> Result<H264Encoder, VideoError> {
+fn open(config: &EncoderConfig) -> Result<H264Encoder, String> {
     let settings = H264Config::new()
         .bitrate(BitRate::from_bps(config.bitrate))
         .max_frame_rate(FrameRate::from_hz(config.fps as f32))
         .rate_control_mode(RateControlMode::Bitrate)
         .usage_type(UsageType::ScreenContentRealTime);
-    H264Encoder::with_api_config(OpenH264API::from_source(), settings).map_err(codec)
+    H264Encoder::with_api_config(OpenH264API::from_source(), settings).map_err(text)
 }
 
-impl Encoder {
-    pub fn new(config: EncoderConfig, on_packet: impl FnMut(Packet) + Send + 'static) -> Result<Self, VideoError> {
-        Ok(Self { inner: open(&config)?, config, on_packet: Box::new(on_packet) })
-    }
-
+impl codec::Encoder for Encoder {
     /// Reopens the encoder, so the next frame is a keyframe. Callers should
     /// change the rate in noticeable steps only.
-    pub fn set_bitrate(&mut self, bitrate: u32) {
+    fn set_bitrate(&mut self, bitrate: u32) {
         let config = EncoderConfig { bitrate, ..self.config };
         if let Ok(inner) = open(&config) {
             self.inner = inner;
@@ -42,33 +48,28 @@ impl Encoder {
         }
     }
 
-    pub fn encode(&mut self, frame: impl Into<Frame>, time: u64, keyframe: bool) -> Result<(), VideoError> {
-        let frame = match frame.into() {
-            Frame::Bgra(frame) => frame,
-            #[cfg(target_os = "macos")]
-            Frame::Native(_) => return Err(VideoError::BadFrame("not in memory")),
-        };
-        frame.check()?;
-        let yuv = to_i420(&frame, self.config.width as usize, self.config.height as usize);
+    fn encode(&mut self, frame: Frame, time: u64, keyframe: bool) -> Result<(), String> {
+        // SAFETY: the client hands over frames as the interface requires.
+        let pixels = unsafe { frame.pixels() }.ok_or("not in memory")?;
+        let yuv = to_i420(&frame, pixels, self.config.width as usize, self.config.height as usize);
         if keyframe {
             self.inner.force_intra_frame();
         }
-        let stream = self.inner.encode(&yuv).map_err(codec)?;
+        let stream = self.inner.encode(&yuv).map_err(text)?;
         let data = stream.to_vec();
         // Rate control may skip a frame entirely.
         if !data.is_empty() {
             let keyframe = matches!(stream.frame_type(), FrameType::IDR | FrameType::I);
-            (self.on_packet)(Packet { time, keyframe, data: data.into() });
+            self.packets.send(time, keyframe, &data);
         }
         Ok(())
     }
 }
 
 /// Bilinear scaling and BT.601 limited-range conversion in one pass.
-fn to_i420(f: &BgraFrame, width: usize, height: usize) -> YUVBuffer {
+fn to_i420(f: &Frame, data: &[u8], width: usize, height: usize) -> YUVBuffer {
     let (sw, sh, stride) = (f.width as usize, f.height as usize, f.stride as usize);
     // 16.16 fixed-point source position of each destination pixel centre.
-    let data = (*f.data).as_ref();
     let map = |d: usize, dst: usize, src: usize| -> (usize, usize, u32) {
         let pos = (((2 * d + 1) * src * 32768) / dst).saturating_sub(32768);
         let i = (pos >> 16).min(src - 1);
@@ -103,52 +104,21 @@ fn to_i420(f: &BgraFrame, width: usize, height: usize) -> YUVBuffer {
     YUVBuffer::from_vec(out, width, height)
 }
 
-/// A decoded picture in CPU memory.
-#[derive(Clone)]
-pub struct Picture {
-    width: u32,
-    height: u32,
-    /// Tightly packed BGRA, the layout GPUI images use.
-    pub bgra: std::sync::Arc<Vec<u8>>,
+struct Decoder {
+    inner: openh264::decoder::Decoder,
+    pictures: Pictures,
 }
 
-impl Picture {
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-    #[cfg(test)]
-    pub fn rgb_at(&self, x: u32, y: u32) -> [u8; 3] {
-        let i = ((y * self.width + x) * 4) as usize;
-        [self.bgra[i + 2], self.bgra[i + 1], self.bgra[i]]
-    }
-}
-
-pub struct Decoder {
-    inner: Option<openh264::decoder::Decoder>,
-    on_picture: Box<dyn FnMut(Picture) + Send>,
-}
-
-impl Decoder {
-    pub fn new(on_picture: impl FnMut(Picture) + Send + 'static) -> Self {
-        Self { inner: None, on_picture: Box::new(on_picture) }
-    }
-
-    pub fn decode(&mut self, data: &[u8], _time: u64) -> Result<(), VideoError> {
-        let decoder = match &mut self.inner {
-            Some(d) => d,
-            slot => slot.insert(openh264::decoder::Decoder::new().map_err(codec)?),
-        };
-        let Some(yuv) = decoder.decode(data).map_err(codec)? else { return Ok(()) };
+impl codec::Decoder for Decoder {
+    fn decode(&mut self, data: &[u8], _time: u64) -> Result<(), String> {
+        let Some(yuv) = self.inner.decode(data).map_err(text)? else { return Ok(()) };
         let (width, height) = yuv.dimensions();
         let mut pixels = vec![0; width * height * 4];
         yuv.write_rgba8(&mut pixels);
         for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
-        (self.on_picture)(Picture { width: width as u32, height: height as u32, bgra: pixels.into() });
+        self.pictures.send(Frame::bgra(width as u32, height as u32, width as u32 * 4, pixels));
         Ok(())
     }
 }

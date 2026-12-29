@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use sleep_media_audio::{AudioEngine, AudioEvent, Player};
 use sleep_media_capture::{Capture, Event as CaptureEvent, Target, fit};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_media_video::{Decoder, Encoder, EncoderConfig, Frame, Picture, suggested_bitrate};
+use sleep_media_video::{Codec, Decoder, Encoder, EncoderConfig, Frame, Output, VideoError, View, suggested_bitrate};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, Turn, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::{info, warn};
@@ -27,12 +27,13 @@ const DECODE_QUEUE: usize = 30;
 /// sent this many times more, and the encoder adds the missing detail.
 const REFINEMENTS: u32 = 10;
 
-/// The newest decoded picture. The UI takes it; older ones are dropped.
+/// The newest decoded picture, unless the codec draws in a view of its own. The
+/// UI takes it; older ones are dropped.
 #[derive(Clone, Default)]
-pub struct Screen(Arc<Mutex<Option<Picture>>>);
+pub struct Screen(Arc<Mutex<Option<Frame>>>);
 
 impl Screen {
-    pub fn take(&self) -> Option<Picture> {
+    pub fn take(&self) -> Option<Frame> {
         self.0.lock().take()
     }
 }
@@ -45,9 +46,15 @@ pub struct Voice {
     audio: Option<AudioEngine>,
     tracks: HashMap<String, TrackInfo>,
     share: Option<Share>,
-    watching: Option<(UserId, SyncSender<Unit>)>,
+    watching: Option<Watching>,
     screen: Screen,
     updates: UnboundedSender<Update>,
+}
+
+struct Watching {
+    user: UserId,
+    codec: Codec,
+    units: SyncSender<Unit>,
 }
 
 struct Unit {
@@ -137,9 +144,9 @@ impl Voice {
                 }
             }
             TrackKind::Screen => {
-                if let Some((user, decoder)) = &self.watching
-                    && *user == track.user_id
-                    && decoder.try_send(Unit { frame, keyframe, contiguous }).is_err()
+                if let Some(watching) = &self.watching
+                    && watching.user == track.user_id
+                    && watching.units.try_send(Unit { frame, keyframe, contiguous }).is_err()
                 {
                     // Too slow to keep up; the decoder resumes at a keyframe.
                     let _ = self.peer.send(PeerCommand::RequestKeyframe(mid.to_owned()));
@@ -158,30 +165,44 @@ impl Voice {
         }
     }
 
-    /// Starts decoding `user`'s screen; `None` stops.
-    pub fn watch(&mut self, user: Option<UserId>) {
-        self.watching = None;
-        self.screen.take();
-        let Some(user) = user else { return };
+    /// Starts decoding `user`'s screen, into the view if there is one.
+    pub fn watch(&mut self, user: UserId, codec: Codec, view: Option<Arc<View>>) -> Result<()> {
+        self.stop_watching();
         let mid =
             self.tracks.values().find(|t| t.user_id == user && t.kind == TrackKind::Screen).map(|t| t.mid.clone());
         let (tx, rx) = sync_channel(DECODE_QUEUE);
-        let (peer, screen, updates) = (self.peer.clone(), self.screen.clone(), self.updates.clone());
-        let spawned = std::thread::Builder::new().name("video-decode".into()).spawn(move || {
-            decode(&rx, &screen, &updates, || {
+        let (slot, notify) = (self.screen.clone(), self.updates.clone());
+        let decoder = Decoder::new(codec, view, move |output| match output {
+            Output::Picture(picture) => {
+                // Notify only when the UI has consumed the previous picture.
+                if slot.0.lock().replace(picture).is_none() {
+                    let _ = notify.send(Update::Picture);
+                }
+            }
+            Output::Drawn { width, height } => {
+                let _ = notify.send(Update::Drawn(user, (width, height)));
+            }
+        })?;
+        let peer = self.peer.clone();
+        std::thread::Builder::new().name("video-decode".into()).spawn(move || {
+            decode(&rx, decoder, || {
                 if let Some(mid) = &mid {
                     let _ = peer.send(PeerCommand::RequestKeyframe(mid.clone()));
                 }
             });
-        });
-        if spawned.is_ok() {
-            self.watching = Some((user, tx));
-        }
+        })?;
+        self.watching = Some(Watching { user, codec, units: tx });
+        Ok(())
     }
 
-    pub fn share(&mut self, target: &Target, limits: (u32, u32), fps: u32) -> Result<()> {
+    pub fn stop_watching(&mut self) {
+        self.watching = None;
+        self.screen.take();
+    }
+
+    pub fn share(&mut self, target: &Target, codec: Codec, limits: (u32, u32), fps: u32) -> Result<()> {
         self.stop_share();
-        self.share = Some(Share::start(target, limits, fps, self.peer.clone(), self.updates.clone())?);
+        self.share = Some(Share::start(target, codec, limits, fps, self.peer.clone(), self.updates.clone())?);
         Ok(())
     }
 
@@ -197,9 +218,14 @@ impl Voice {
         self.share.is_some()
     }
 
-    /// The plugin that captures the screen.
-    pub fn capture_plugin(&self) -> Option<&'static str> {
-        self.share.as_ref().map(|s| s.plugin)
+    /// The plugins that capture and encode the screen.
+    pub fn share_plugins(&self) -> Vec<&'static str> {
+        self.share.iter().flat_map(|s| [s.plugin, s.codec.plugin()]).collect()
+    }
+
+    /// The plugin that decodes somebody's screen.
+    pub fn watch_plugin(&self) -> Option<&'static str> {
+        self.watching.as_ref().map(|w| w.codec.plugin())
     }
 
     pub fn keyframe_requested(&self) {
@@ -228,14 +254,7 @@ impl Drop for Voice {
     }
 }
 
-fn decode(units: &Receiver<Unit>, screen: &Screen, updates: &UnboundedSender<Update>, request_keyframe: impl Fn()) {
-    let (slot, notify) = (screen.clone(), updates.clone());
-    let mut decoder = Decoder::new(move |picture| {
-        // Notify only when the UI has consumed the previous picture.
-        if slot.0.lock().replace(picture).is_none() {
-            let _ = notify.send(Update::Picture);
-        }
-    });
+fn decode(units: &Receiver<Unit>, mut decoder: Decoder, request_keyframe: impl Fn()) {
     let mut synced = false;
     let mut asked: Option<Instant> = None;
     while let Ok(unit) = units.recv() {
@@ -264,6 +283,7 @@ struct ShareControl {
 struct Share {
     control: Arc<ShareControl>,
     plugin: &'static str,
+    codec: Codec,
     /// Dropping it ends the frame channel and with it the encoder thread.
     _capture: Capture,
 }
@@ -271,6 +291,7 @@ struct Share {
 impl Share {
     fn start(
         target: &Target,
+        codec: Codec,
         limits: (u32, u32),
         fps: u32,
         peer: UnboundedSender<PeerCommand>,
@@ -279,11 +300,14 @@ impl Share {
         let control = Arc::new(ShareControl { keyframe: AtomicBool::new(true), bandwidth: AtomicU32::new(2_000_000) });
         // One frame in flight: a busy encoder skips frames, never lags.
         let (tx, frames) = sync_channel::<Frame>(1);
-        let shared = control.clone();
-        std::thread::Builder::new()
-            .name("video-encode".into())
-            .spawn(move || encode(&frames, &shared, limits, fps, &peer))?;
-        let capture = Capture::start(target, limits, fps, move |e| match e {
+        let (shared, failed) = (control.clone(), updates.clone());
+        std::thread::Builder::new().name("video-encode".into()).spawn(move || {
+            if let Err(e) = encode(&frames, codec, &shared, limits, fps, &peer) {
+                warn!("cannot encode video: {e}");
+                let _ = failed.send(Update::ShareEnded(e.to_string()));
+            }
+        })?;
+        let capture = Capture::start(target, limits, fps, codec.formats(), move |e| match e {
             CaptureEvent::Frame(frame) => {
                 let _ = tx.try_send(frame);
             }
@@ -292,17 +316,19 @@ impl Share {
             }
         })
         .map_err(|e| anyhow!(e))?;
-        Ok(Self { control, plugin: target.plugin(), _capture: capture })
+        Ok(Self { control, plugin: target.plugin(), codec, _capture: capture })
     }
 }
 
+/// Returns when the capture is over, or if no encoder can be opened.
 fn encode(
     frames: &Receiver<Frame>,
+    codec: Codec,
     control: &ShareControl,
     limits: (u32, u32),
     fps: u32,
     peer: &UnboundedSender<PeerCommand>,
-) {
+) -> Result<(), VideoError> {
     let start = Instant::now();
     let mut encoder: Option<(Encoder, EncoderConfig, (u32, u32))> = None;
     // Kept so a viewer who joins while the screen is still gets a picture.
@@ -312,7 +338,7 @@ fn encode(
         let fresh = match frames.recv_timeout(Duration::from_millis(50)) {
             Ok(f) => Some(f),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let is_fresh = fresh.is_some();
         let Some(frame) = fresh.or_else(|| last.clone()) else { continue };
@@ -324,22 +350,18 @@ fn encode(
             let bitrate = control.bandwidth.load(Ordering::Relaxed).clamp(MIN_VIDEO_BITRATE, wanted);
             let config = EncoderConfig { width, height, fps, bitrate };
             let to_peer = peer.clone();
-            let opened = Encoder::new(config, move |p| {
+            let opened = Encoder::new(codec, config, move |p| {
                 let _ = to_peer.send(PeerCommand::Video(EncodedFrame { time: p.time, data: p.data }));
             });
-            match opened {
-                Ok(e) => {
-                    info!(
-                        "sharing {}x{} as {width}x{height}@{fps}, up to {} kbit/s",
-                        source.0,
-                        source.1,
-                        wanted / 1000
-                    );
-                    encoder = Some((e, config, source));
-                    let _ = peer.send(PeerCommand::DesiredVideoBitrate(u64::from(wanted)));
-                }
-                Err(e) => return warn!("cannot encode video: {e}"),
-            }
+            encoder = Some((opened?, config, source));
+            info!(
+                "sharing {}x{} as {width}x{height}@{fps}, up to {} kbit/s, encoded by {}",
+                source.0,
+                source.1,
+                wanted / 1000,
+                codec.plugin()
+            );
+            let _ = peer.send(PeerCommand::DesiredVideoBitrate(u64::from(wanted)));
         }
         let Some((encoder, config, _)) = &mut encoder else { continue };
 
@@ -358,7 +380,7 @@ fn encode(
             refinements -= u32::from(!is_fresh && refinements > 0);
             last = Some(frame.clone());
             let time = start.elapsed().as_micros() as u64 * 9 / 100;
-            if let Err(e) = encoder.encode(frame, time, keyframe) {
+            if let Err(e) = encoder.encode(&frame, time, keyframe) {
                 warn!("video encode: {e}");
             }
         }

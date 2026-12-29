@@ -25,6 +25,8 @@ gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets.workspace = true
+# GPUI images are built from `image` frames.
+image = { version = "0.25", default-features = false }
 keyring.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
@@ -35,10 +37,6 @@ tokio-tungstenite.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-
-# GPUI images are built from `image` frames; macOS draws pixel buffers instead.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-image = { version = "0.25", default-features = false }
 
 [dev-dependencies]
 opus.workspace = true
