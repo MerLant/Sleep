@@ -15,10 +15,10 @@ pub mod color {
         )+};
     }
     palette! {
-        /// Main content.
+        /// Messages, and tiles in the house.
         ground = 0x171a24;
-        /// Side panels.
-        panel = 0x11131b;
+        /// The house: the night around its windows.
+        panel = 0x0f1118;
         /// Inputs, selected rows.
         raised = 0x232838;
         line = 0x262b3b;
@@ -62,9 +62,18 @@ pub fn icon_button(id: impl Into<gpui::ElementId>, name: &str, tooltip: &'static
     Button::new(id).ghost().icon(icon(name)).tooltip(tooltip).accessibility_label(tooltip)
 }
 
-/// Initial on a hue derived from the user id. A green ring means "speaking".
+/// The hue of somebody, derived from the user id.
+fn hue(seed: i64) -> f32 {
+    (seed.rem_euclid(360) as f32 * 137.508).rem_euclid(360.0) / 360.0
+}
+
+/// Somebody's colour where it has to be read as text or a line.
+pub fn person(seed: i64) -> Hsla {
+    gpui::hsla(hue(seed), 0.55, 0.74, 1.0)
+}
+
+/// Initial on somebody's hue. A green ring means "speaking".
 pub fn avatar(name: &str, seed: i64, size: f32, speaking: bool) -> Div {
-    let hue = (seed.rem_euclid(360) as f32 * 137.508).rem_euclid(360.0) / 360.0;
     let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
     div()
         .flex_none()
@@ -72,7 +81,7 @@ pub fn avatar(name: &str, seed: i64, size: f32, speaking: bool) -> Div {
         .rounded_full()
         .border_2()
         .border_color(if speaking { color::voice() } else { gpui::transparent_black() })
-        .bg(gpui::hsla(hue, 0.35, 0.36, 1.0))
+        .bg(gpui::hsla(hue(seed), 0.35, 0.36, 1.0))
         .flex()
         .items_center()
         .justify_center()

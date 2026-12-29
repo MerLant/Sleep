@@ -28,6 +28,7 @@ icons!(
     "monitor-off",
     "monitor-up",
     "moon",
+    "mouse-right",
     "music",
     "phone-off",
     "plus",
@@ -36,6 +37,7 @@ icons!(
     "square",
     "trash",
     "user-plus",
+    "users",
     "volume-2",
     "x"
 );

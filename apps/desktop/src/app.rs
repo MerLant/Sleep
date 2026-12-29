@@ -34,9 +34,13 @@ enum Stage {
     Main,
 }
 
+/// What is in the middle. Messages are beside it, unless they are the content themselves.
 #[derive(PartialEq, Clone, Copy)]
 enum Center {
-    Chat,
+    /// The screen we watch, or messages.
+    Content,
+    /// Everybody on the server.
+    People,
     Settings,
     SharePicker,
     /// The files of the extension with this id.
@@ -71,8 +75,12 @@ pub struct AppView {
 
     online: bool,
     selected: Option<ChannelId>,
+    /// Its name in the hint of the message field.
+    topic: Option<String>,
     center: Center,
-    /// `Some` while the "new channel" field is open.
+    /// The row with everything that can be added is open.
+    adding: bool,
+    /// `Some` while the field for the name of a new room or topic is open.
     creating: Option<ChannelKind>,
     /// First click on a channel's bin; the second one deletes.
     deleting: Option<ChannelId>,
@@ -87,9 +95,15 @@ pub struct AppView {
     typing_sent: Option<Instant>,
 
     voice: Option<VoiceUi>,
-    /// The volumes are shown in place of the members.
-    mixer: bool,
-    /// Their sliders, made when they are first shown.
+    /// Participant menu and its horizontal anchor in the window.
+    tuned: Option<UserId>,
+    menu_x: gpui::Pixels,
+    menu_focus: gpui::FocusHandle,
+    drafts: HashMap<ChannelId, String>,
+    collapsed: Option<ChannelKind>,
+    /// Only while watching: the screen takes the place of messages, too.
+    chat_hidden: bool,
+    /// The sliders of volumes, made when they are first shown.
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
     muted: bool,
     deafened: bool,
@@ -220,7 +234,9 @@ impl AppView {
             sign_in_error: None,
             online: false,
             selected: None,
-            center: Center::Chat,
+            topic: None,
+            center: Center::Content,
+            adding: false,
             creating: None,
             deleting: None,
             invite: None,
@@ -231,7 +247,12 @@ impl AppView {
             typing: HashMap::new(),
             typing_sent: None,
             voice: None,
-            mixer: false,
+            tuned: None,
+            menu_x: px(200.0),
+            menu_focus: cx.focus_handle(),
+            drafts: HashMap::new(),
+            collapsed: None,
+            chat_hidden: false,
             faders: HashMap::new(),
             muted: false,
             deafened: false,
@@ -280,8 +301,12 @@ impl AppView {
                 self.sign_in_error = reason;
                 self.model = Model::default();
                 self.selected = None;
-                self.center = Center::Chat;
+                self.drafts.clear();
+                self.chat_hidden = false;
+                self.collapsed = None;
+                self.center = Center::Content;
                 self.invite = None;
+                self.tuned = None;
                 self.voice = None;
                 self.stop_watching(cx);
                 self.sync_list();
@@ -298,12 +323,13 @@ impl AppView {
                 }
             }
             Update::Voice(channel) => {
+                self.tuned = None;
                 self.voice = channel.map(|channel| VoiceUi { channel, connected: false, sharing: false });
                 self.model.speaking.clear();
                 if channel.is_none() {
                     self.stop_watching(cx);
                     if self.center == Center::SharePicker {
-                        self.center = Center::Chat;
+                        self.center = Center::Content;
                     }
                 }
             }
@@ -388,11 +414,19 @@ impl AppView {
         }
         let edited = matches!(event, ServerEvent::MessageUpdated { .. });
         self.model.apply(event);
+        if self.tuned.is_some_and(|id| {
+            self.model
+                .voice
+                .get(&id)
+                .is_none_or(|v| Some(v.channel_id) != self.voice.as_ref().map(|voice| voice.channel))
+        }) {
+            self.tuned = None;
+        }
         if edited {
             self.list.remeasure();
         }
-        if self.selected.is_none_or(|id| self.model.channel(id).is_none()) {
-            self.selected = self.model.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id);
+        if self.selected.is_some_and(|id| self.model.channel(id).is_none()) {
+            self.selected = None;
         }
         self.open_history();
         self.sync_list();
@@ -425,7 +459,9 @@ impl AppView {
     /// Loads the first page of the selected channel and marks it as read.
     fn open_history(&mut self) {
         let Some(channel) = self.selected else { return };
-        self.model.unread.remove(&channel);
+        if !self.panel_hidden() {
+            self.model.unread.remove(&channel);
+        }
         let h = self.model.histories.entry(channel).or_default();
         if !h.loaded && !h.loading {
             h.loading = true;
@@ -463,17 +499,45 @@ impl AppView {
         self.listed = now;
     }
 
-    fn select(&mut self, channel: ChannelId, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = Some(channel);
-        self.center = Center::Chat;
+    fn panel_hidden(&self) -> bool {
+        self.chat_hidden && self.watching.is_some() && self.center == Center::Content
+    }
+
+    fn show_channels(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected.take() {
+            let text = self.fields.message.read(cx).value().to_string();
+            if !text.is_empty() {
+                self.drafts.insert(id, text);
+            }
+        }
+        self.chat_hidden = false;
         self.deleting = None;
-        self.stop_watching(cx);
+        self.typing_sent = None;
+        cx.notify();
+    }
+
+    fn select(&mut self, channel: ChannelId, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_channels(cx);
+        let draft = self.drafts.remove(&channel).unwrap_or_default();
+        self.fields.message.update(cx, |s, cx| s.set_value(draft, window, cx));
+        self.selected = Some(channel);
+        self.deleting = None;
         self.open_history();
         self.listed.clear();
         self.list.reset(0);
         self.sync_list();
         self.fields.message.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    /// The field says where the message goes.
+    fn name_topic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let topic = self.selected.and_then(|id| self.model.channel(id)).map(|c| c.name.clone());
+        if self.topic != topic {
+            let hint = topic.as_ref().map_or("Сообщение".into(), |t| format!("Сообщение в «{t}»"));
+            self.fields.message.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+            self.topic = topic;
+        }
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -543,6 +607,7 @@ impl AppView {
         {
             self.backend.send(Command::CreateChannel { name, kind });
         }
+        self.adding = false;
         self.fields.channel.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
@@ -614,7 +679,7 @@ impl AppView {
 
     fn start_share(&mut self) {
         let Some(source) = self.chosen.and_then(|i| self.sources.as_ref()?.get(i)).cloned() else { return };
-        self.center = Center::Chat;
+        self.center = Center::Content;
         self.backend.send(Command::Share(Some((source, self.listen.clone()))));
     }
 
@@ -651,7 +716,7 @@ impl AppView {
             return self.notify(format!("Чтобы смотреть экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx);
         };
         self.stop_watching(cx);
-        self.center = Center::Chat;
+        self.center = Center::Content;
         match self.open_viewer(watcher, user, window, cx) {
             Ok(viewer) => {
                 self.watching = Some(user);
@@ -692,6 +757,7 @@ impl AppView {
     }
 
     fn stop_watching(&mut self, cx: &mut Context<Self>) {
+        self.chat_hidden = false;
         self.picture = None;
         self.native = None;
         if let Some(old) = self.image.take() {
@@ -840,7 +906,7 @@ impl AppView {
     fn toggle_files(&mut self, extension: &'static Extension) {
         self.removing = None;
         if self.center == Center::Files(extension.id) {
-            self.center = Center::Chat;
+            self.center = Center::Content;
         } else {
             self.center = Center::Files(extension.id);
             self.files.clear();

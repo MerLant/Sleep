@@ -20,6 +20,8 @@ pub struct Model {
     pub channels: Vec<Channel>,
     pub online: HashSet<UserId>,
     pub voice: HashMap<UserId, VoiceState>,
+    /// Those in voice, in the order they came to their rooms.
+    arrived: Vec<UserId>,
     pub histories: HashMap<ChannelId, History>,
     pub speaking: HashSet<UserId>,
     pub unread: HashSet<ChannelId>,
@@ -38,11 +40,9 @@ impl Model {
         self.channels.iter().find(|c| c.id == id)
     }
 
-    /// Participants of a voice channel in a stable order.
+    /// Participants of a voice channel, the latest to come at the end.
     pub fn participants(&self, id: ChannelId) -> Vec<VoiceState> {
-        let mut list: Vec<_> = self.voice.values().filter(|v| v.channel_id == id).copied().collect();
-        list.sort_by_key(|v| v.user_id);
-        list
+        self.arrived.iter().filter_map(|u| self.voice.get(u)).filter(|v| v.channel_id == id).copied().collect()
     }
 
     /// Online members first, then alphabetical.
@@ -67,6 +67,9 @@ impl Model {
                 self.users = users.into_iter().map(|u| (u.id, u)).collect();
                 self.channels = channels;
                 self.online = online.into_iter().collect();
+                self.arrived = voice.iter().map(|v| v.user_id).collect();
+                // The server does not say who came first.
+                self.arrived.sort();
                 self.voice = voice.into_iter().map(|v| (v.user_id, v)).collect();
                 self.speaking.clear();
                 // Messages may have been missed while offline: load anew.
@@ -113,10 +116,15 @@ impl Model {
                 }
             }
             ServerEvent::VoiceUpdated { state } => {
-                self.voice.insert(state.user_id, state);
+                let before = self.voice.insert(state.user_id, state);
+                if before.is_none_or(|b| b.channel_id != state.channel_id) {
+                    self.arrived.retain(|u| *u != state.user_id);
+                    self.arrived.push(state.user_id);
+                }
             }
             ServerEvent::VoiceLeft { user_id } => {
                 self.voice.remove(&user_id);
+                self.arrived.retain(|u| *u != user_id);
                 self.speaking.remove(&user_id);
             }
             // Handled by the backend, or transient.
@@ -169,5 +177,25 @@ mod tests {
         assert!(h.complete && m.unread.contains(&ChannelId(1)));
         m.apply(ServerEvent::MessageDeleted { channel_id: ChannelId(1), message_id: MessageId(2) });
         assert_eq!(m.histories[&ChannelId(1)].messages.len(), 2);
+    }
+
+    #[test]
+    fn newcomers_stand_at_the_end() {
+        let state = |user, channel, muted| VoiceState {
+            user_id: UserId(user),
+            channel_id: ChannelId(channel),
+            muted,
+            deafened: false,
+            sharing: false,
+        };
+        let mut m = Model::default();
+        for (user, channel, muted) in [(3, 1, false), (1, 1, false), (3, 1, true), (2, 2, false), (2, 1, false)] {
+            m.apply(ServerEvent::VoiceUpdated { state: state(user, channel, muted) });
+        }
+        let ids = |m: &Model| m.participants(ChannelId(1)).iter().map(|v| v.user_id.0).collect::<Vec<_>>();
+        assert_eq!(ids(&m), [3, 1, 2]);
+        m.apply(ServerEvent::VoiceUpdated { state: state(3, 2, false) });
+        m.apply(ServerEvent::VoiceUpdated { state: state(3, 1, false) });
+        assert_eq!(ids(&m), [1, 2, 3]);
     }
 }
