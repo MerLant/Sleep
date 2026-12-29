@@ -15,7 +15,7 @@ use openh264_plugin::{Encoder, Frame};
 use sleep_media_audio::ScreenEncoder;
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
 use sleep_media_video::{Shown, Watcher};
-use sleep_plugin::sharing::{Encoder as _, EncoderConfig};
+use sleep_plugin_kit::sharing::{Encoder as _, EncoderConfig};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};

@@ -15,6 +15,7 @@ cpal.workspace = true
 nnnoiseless.workspace = true
 opus.workspace = true
 sleep-plugin = { workspace = true, features = ["loader"] }
+sleep-plugin-kit.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 thiserror.workspace = true

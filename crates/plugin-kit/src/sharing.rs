@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::video::{Request, Share, Sink};
+use sleep_plugin::video::{Request, Share, Sink};
 
 const MIN_BITRATE: u32 = 500_000;
 /// A frame in motion gets few bits. Once the screen is still, the last one is

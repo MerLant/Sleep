@@ -16,6 +16,7 @@ sleep-protocol = { path = "crates/protocol" }
 sleep-storage = { path = "crates/storage" }
 sleep-auth = { path = "crates/auth" }
 sleep-plugin = { path = "crates/plugin" }
+sleep-plugin-kit = { path = "crates/plugin-kit" }
 sleep-plugin-package = { path = "crates/plugin-package" }
 sleep-media-core = { path = "crates/media-core" }
 sleep-media-sfu = { path = "crates/media-sfu" }

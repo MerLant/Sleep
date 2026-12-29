@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 sleep-plugin = { workspace = true, features = ["loader"] }
+sleep-plugin-kit.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

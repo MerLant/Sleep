@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use sleep_media_audio::{AudioEngine, AudioEvent, Nodes, ScreenEncoder};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
 use sleep_media_video::{Listen, Listener, Listening, Share, ShareEvent, Sounds, Stream, Viewer};
-use sleep_plugin::sharing::least_bitrate;
+use sleep_plugin_kit::sharing::least_bitrate;
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::{info, warn};

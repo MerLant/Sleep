@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use sleep_plugin::SAMPLE_RATE;
 use sleep_plugin::loader::{InUse, Plugin};
 pub use sleep_plugin::sound::{App, Listen, Sounds};
 use sleep_plugin::sound::{Sink, Sound, SoundEvent};
-use sleep_plugin::{SAMPLE_RATE, soft_clip};
+use sleep_plugin_kit::soft_clip;
 
 use crate::Running;
 

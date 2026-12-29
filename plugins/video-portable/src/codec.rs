@@ -8,8 +8,8 @@ use openh264::encoder::{
 };
 use openh264::formats::{YUVBuffer, YUVSource};
 
-use sleep_plugin::sharing::{self, EncoderConfig, OnPacket};
 use sleep_plugin::video::{self, Pictures};
+use sleep_plugin_kit::sharing::{self, EncoderConfig, OnPacket};
 
 /// Rows of `stride` bytes, 8-bit BGRA. Clones share them.
 #[derive(Clone)]

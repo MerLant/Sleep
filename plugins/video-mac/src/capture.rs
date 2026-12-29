@@ -27,10 +27,10 @@ use objc2_screen_capture_kit::{
     SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoContentRect, SCStreamFrameInfoContentScale,
     SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
-use sleep_plugin::panel::add_pictures;
-use sleep_plugin::sharing::{Encoding, Frames, fit};
 use sleep_plugin::ui::Image;
 use sleep_plugin::video::{Kind, PREVIEW, Request, Share, Sink, Source};
+use sleep_plugin_kit::panel::add_pictures;
+use sleep_plugin_kit::sharing::{Encoding, Frames, fit};
 
 use crate::codec::{Encoder, Frame};
 use crate::panel;

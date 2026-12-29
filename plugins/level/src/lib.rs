@@ -1,7 +1,7 @@
 //! Brings all voices to the same loudness.
 
-use sleep_plugin::filter::Biquad;
 use sleep_plugin::{Block, CHUNK, Control, Node, Param, Place, Plugin, Track};
+use sleep_plugin_kit::filter::Biquad;
 
 sleep_plugin::export! {
     nodes: &[Plugin {

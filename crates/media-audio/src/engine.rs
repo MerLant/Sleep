@@ -8,7 +8,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
-use sleep_plugin::{Block, MAX_CHANNELS, soft_clip};
+use sleep_plugin::{Block, MAX_CHANNELS};
+use sleep_plugin_kit::soft_clip;
 use tracing::{debug, error, warn};
 
 use crate::device::{Input, Output, open_input, open_output};

@@ -16,6 +16,7 @@ crate-type = ["cdylib"]
 openh264.workspace = true
 pinray.workspace = true
 sleep-plugin.workspace = true
+sleep-plugin-kit.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true

@@ -6,16 +6,16 @@
 //! are described in [`video`], what the user can set for that in [`panel`], and the
 //! sound of programs that goes with it in [`sound`]. What plugins draw in the window
 //! is described in [`ui`].
+//!
+//! Only what both sides have to agree on belongs here: any change in this crate makes
+//! all plugins that exist useless until they are rebuilt. What merely helps to write
+//! one is in `sleep-plugin-kit`.
 
-pub mod annexb;
-pub mod clock;
 pub mod events;
 pub mod export;
-pub mod filter;
 #[cfg(feature = "loader")]
 pub mod loader;
 pub mod panel;
-pub mod sharing;
 pub mod sound;
 pub mod ui;
 pub mod video;
@@ -174,27 +174,4 @@ pub struct Plugin {
     pub params: &'static [Param],
     /// Gets the plugin's folder. Runs on a thread of its own, may be slow.
     pub create: fn(&Path) -> Result<Box<dyn Node>, String>,
-}
-
-/// Transparent below 0.8, then bends smoothly towards 1.0, so several loud
-/// sounds do not produce hard clipping.
-pub fn soft_clip(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
-    let a = x.abs();
-    if a <= KNEE {
-        return x;
-    }
-    x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn soft_clip_is_transparent_then_bounded() {
-        assert_eq!(soft_clip(0.5), 0.5);
-        assert!(soft_clip(4.0) <= 1.0 && soft_clip(-4.0) >= -1.0);
-        assert!(soft_clip(0.9) < soft_clip(1.2));
-    }
 }

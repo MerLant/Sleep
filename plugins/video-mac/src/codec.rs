@@ -20,11 +20,11 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::*;
-use sleep_plugin::sharing::{self, EncoderConfig, OnPacket};
 use sleep_plugin::video::{self, Pictures};
+use sleep_plugin_kit::sharing::{self, EncoderConfig, OnPacket};
 
 use crate::view::{Layer, View};
-use sleep_plugin::annexb::{NAL_IDR, NAL_PPS, NAL_SPS, START_CODE, nal_type, nals};
+use sleep_plugin_kit::annexb::{NAL_IDR, NAL_PPS, NAL_SPS, START_CODE, nal_type, nals};
 
 const CLOCK: i32 = 90_000;
 

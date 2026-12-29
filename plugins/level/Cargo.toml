@@ -14,3 +14,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 sleep-plugin.workspace = true
+sleep-plugin-kit.workspace = true

@@ -3,7 +3,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
-use crate::SAMPLE_RATE;
+use sleep_plugin::SAMPLE_RATE;
 
 #[derive(Clone)]
 pub struct Biquad {

@@ -15,9 +15,9 @@ mod sound;
 mod tests;
 mod view;
 
-use sleep_plugin::panel::{Basics, Offer, RATES, SIZES};
 use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
+use sleep_plugin_kit::panel::{Basics, Offer, RATES, SIZES};
 
 const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: sound::within, start: sound::start });
 const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES };

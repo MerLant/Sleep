@@ -173,9 +173,9 @@ mod tests {
     use sleep_plugin::export::Exports;
     use sleep_plugin::loader;
     use sleep_plugin::panel::{self, Panel as _};
-    use sleep_plugin::sharing::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
     use sleep_plugin::ui::{Input, View, text};
     use sleep_plugin::video::{Sharing, Video};
+    use sleep_plugin_kit::sharing::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
 
     use super::*;
 

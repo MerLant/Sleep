@@ -7313,6 +7313,7 @@ dependencies = [
  "sleep-media-core",
  "sleep-media-video",
  "sleep-plugin",
+ "sleep-plugin-kit",
  "sleep-plugin-package",
  "sleep-protocol",
  "sleep-ui",
@@ -7335,6 +7336,7 @@ dependencies = [
  "rubato",
  "sleep-media-core",
  "sleep-plugin",
+ "sleep-plugin-kit",
  "thiserror 2.0.27",
  "tracing",
  "webrtc-audio-processing",
@@ -7374,6 +7376,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "sleep-plugin",
+ "sleep-plugin-kit",
 ]
 
 [[package]]
@@ -7393,10 +7396,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sleep-plugin-kit"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
+]
+
+[[package]]
 name = "sleep-plugin-level"
 version = "0.1.0"
 dependencies = [
  "sleep-plugin",
+ "sleep-plugin-kit",
 ]
 
 [[package]]
@@ -7450,6 +7461,7 @@ dependencies = [
  "openh264",
  "sleep-media-video",
  "sleep-plugin",
+ "sleep-plugin-kit",
 ]
 
 [[package]]
@@ -7461,6 +7473,7 @@ dependencies = [
  "pipewire",
  "sleep-media-video",
  "sleep-plugin",
+ "sleep-plugin-kit",
 ]
 
 [[package]]
@@ -7470,6 +7483,7 @@ dependencies = [
  "openh264",
  "sleep-media-video",
  "sleep-plugin",
+ "sleep-plugin-kit",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]

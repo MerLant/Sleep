@@ -6,9 +6,9 @@ use openh264_plugin::Frame;
 use sleep_media_video::{Picture, Shown, Viewer, Watcher};
 use sleep_plugin::export::Exports;
 use sleep_plugin::loader::Plugin;
-use sleep_plugin::sharing::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
 use sleep_plugin::ui::Image;
 use sleep_plugin::video::Video;
+use sleep_plugin_kit::sharing::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use super::gpu::{Gpu, Usage};

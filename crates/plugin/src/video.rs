@@ -130,8 +130,8 @@ impl Pictures {
 }
 
 /// A screen that is being shown, starting with a keyframe. Several may exist at
-/// once. Dropping it stops that. [`Encoding`](crate::sharing::Encoding) does most
-/// of the work.
+/// once. Dropping it stops that. `Encoding` of
+/// `sleep-plugin-kit` does most of the work.
 ///
 /// While the picture stands still, it sends nothing, or a few packets that make it
 /// sharper.

@@ -27,7 +27,7 @@ use gpui::{
 };
 use openh264_plugin::{Encoder, Frame};
 use sleep_media_video::{Picture, Shown, Viewer, Watcher};
-use sleep_plugin::sharing::{Encoder as _, EncoderConfig, suggested_bitrate};
+use sleep_plugin_kit::sharing::{Encoder as _, EncoderConfig, suggested_bitrate};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// The examples have to encode pictures of their own, not a screen.

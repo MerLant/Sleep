@@ -1,10 +1,11 @@
 //! What the user can set: the usual, and what only this plugin has.
 
-use sleep_plugin::panel::{self, Basics, Offer, RATES, SIZES, Values};
+use sleep_plugin::panel::{self, Values};
 use sleep_plugin::sound::Sounds;
 use sleep_plugin::ui::{Input, View, param, section};
 use sleep_plugin::video::Request;
 use sleep_plugin::{Control, Param};
+use sleep_plugin_kit::panel::{Basics, Offer, RATES, SIZES};
 
 const CURSOR: &str = "cursor";
 const SHOW_CURSOR: Param =

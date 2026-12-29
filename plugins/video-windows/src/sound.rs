@@ -7,8 +7,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use sleep_plugin::SAMPLE_RATE;
 use sleep_plugin::sound::{App, Listen, Sink};
-use sleep_plugin::{SAMPLE_RATE, soft_clip};
+use sleep_plugin_kit::soft_clip;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,

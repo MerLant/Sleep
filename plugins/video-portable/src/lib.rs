@@ -7,9 +7,9 @@ mod codec;
 #[cfg(target_os = "linux")]
 mod sound;
 
-use sleep_plugin::panel::{Basics, Offer, RATES, SIZES};
 use sleep_plugin::sound::Sound;
 use sleep_plugin::video::{Sharing, Video};
+use sleep_plugin_kit::panel::{Basics, Offer, RATES, SIZES};
 
 #[cfg(target_os = "linux")]
 const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: |_| vec![], start: sound::start });
@@ -34,7 +34,7 @@ mod tests {
 
     use sleep_media_video::{Shown, Watcher};
     use sleep_plugin::loader::Plugin;
-    use sleep_plugin::sharing::{Encoder as _, EncoderConfig};
+    use sleep_plugin_kit::sharing::{Encoder as _, EncoderConfig};
 
     use super::codec::{Encoder, Frame};
 

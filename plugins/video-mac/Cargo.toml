@@ -26,6 +26,7 @@ objc2-foundation.workspace = true
 objc2-screen-capture-kit.workspace = true
 objc2-video-toolbox.workspace = true
 sleep-plugin.workspace = true
+sleep-plugin-kit.workspace = true
 
 # The tests go through the client's side of the interface.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
