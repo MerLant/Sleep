@@ -7,7 +7,7 @@ use std::path::Path;
 
 use libloading::{Library, Symbol};
 use sleep_plugin::raw::{self, RawEvent, RawPlugin};
-use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Param, Place};
+use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Param, Place, Track};
 
 /// File name of the library in a plugin's folder.
 pub const PLUGIN_FILE: &str = if cfg!(target_os = "macos") {
@@ -25,7 +25,7 @@ pub struct Described {
     pub about: &'static str,
     pub place: Place,
     pub max_channels: u32,
-    pub on_by_default: bool,
+    pub on_by_default: Option<Track>,
     pub params: &'static [Param],
     pub file_types: &'static [&'static str],
     pub raw: &'static RawPlugin,
@@ -122,13 +122,18 @@ unsafe fn describe(raw: &'static RawPlugin) -> Result<Described, String> {
             raw::AFTER_GATE => Place::AfterGate,
             _ => Place::Anywhere,
         };
+        let on_by_default = match raw.on_by_default {
+            raw::MICROPHONE => Some(Track::Microphone),
+            raw::VOICES => Some(Track::Voices),
+            _ => None,
+        };
         Ok(Described {
             id,
             name: text(raw.name)?,
             about: text(raw.about)?,
             place,
             max_channels: raw.max_channels,
-            on_by_default: raw.on_by_default != 0,
+            on_by_default,
             params: params.leak(),
             file_types: file_types.leak(),
             raw,
@@ -293,7 +298,7 @@ mod tests {
         about: "",
         place: Place::BeforeGate,
         max_channels: 1,
-        on_by_default: false,
+        on_by_default: Some(Track::Voices),
         files: None,
         params: &[Param {
             id: "how",
@@ -311,7 +316,8 @@ mod tests {
         let library = raw::export(BAD);
         // SAFETY: made by `export`, which leaks.
         let raw = unsafe { &slice(library.plugins, library.plugin_count)[0] };
-        assert_eq!(unsafe { describe(raw) }.unwrap().place, Place::BeforeGate);
+        let described = unsafe { describe(raw) }.unwrap();
+        assert_eq!((described.place, described.on_by_default), (Place::BeforeGate, Some(Track::Voices)));
         assert_eq!(External::create(raw, Path::new("/refuse")).err().unwrap(), "не хочу");
         for (how, expected) in [(0.0, "неверный звук"), (1.0, "ошибка"), (2.0, "паника")] {
             let mut node = External::create(raw, Path::new("/")).unwrap();
@@ -327,7 +333,7 @@ mod tests {
         crate::testing::install();
         let beeper = Extension::find(crate::testing::BEEPER).unwrap();
         assert_eq!(beeper.file_types, ["beep", "boop"]);
-        assert!(beeper.on_by_default);
+        assert_eq!(beeper.on_by_default, Some(Track::Microphone));
         assert_eq!(beeper.check_file(Path::new("/good")), Ok(()));
         assert_eq!(beeper.check_file(Path::new("/bad")), Err("плохой файл".into()));
     }

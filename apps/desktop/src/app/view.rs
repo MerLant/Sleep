@@ -7,7 +7,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Sizable};
-use sleep_media_audio::{Control, Extension, Place};
+use sleep_media_audio::{Control, Extension, Place, Track};
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, section};
 
@@ -625,7 +625,8 @@ impl AppView {
                 .gap_6()
                 .child(self.device_group("Микрофон", true, cx))
                 .child(self.device_group("Динамики", false, cx))
-                .child(self.pipeline_group(cx))
+                .child(self.pipeline_group(Track::Microphone, cx))
+                .child(self.pipeline_group(Track::Voices, cx))
                 .child(self.plugins_group(cx))
                 .child(
                     div()
@@ -648,10 +649,20 @@ impl AppView {
         )
     }
 
-    /// Everything between the microphone and the channel, in order.
-    fn pipeline_group(&self, cx: &mut Cx) -> impl IntoElement {
-        let slots = &self.settings.extensions;
-        let shown: Vec<_> = slots.iter().enumerate().filter_map(|(i, s)| Some((i, self.settings.usable(s)?))).collect();
+    /// The nodes of a track, in order.
+    fn pipeline_group(&self, track: Track, cx: &mut Cx) -> impl IntoElement + use<> {
+        let (title, about) = match track {
+            Track::Microphone => {
+                ("От микрофона до канала", "Выполняется сверху вниз, меняется сразу. Выключенный микрофон глушит всё")
+            }
+            Track::Voices => (
+                "От канала до динамиков",
+                "Обрабатывает каждого собеседника отдельно. Слышите только вы, остальным ничего не меняет",
+            ),
+        };
+        let slots = self.settings.slots(track);
+        let usable = |(i, s)| Some((i, self.settings.usable(track, s)?));
+        let shown: Vec<_> = slots.iter().enumerate().filter_map(usable).collect();
         let rows: Vec<_> = shown
             .iter()
             .enumerate()
@@ -659,16 +670,16 @@ impl AppView {
                 let on = slots[i].on;
                 let arrow = |id, name, tooltip, row: Option<usize>| {
                     let to = row.and_then(|r| shown.get(r)).map(|(i, _)| *i);
-                    icon_button((id, i), name, tooltip).small().disabled(to.is_none()).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    icon_button((id, control_id(track, i, 0)), name, tooltip).small().disabled(to.is_none()).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             if let Some(to) = to {
-                                this.move_extension(i, to);
+                                this.move_extension(track, i, to);
                                 cx.notify();
                             }
-                        },
-                    ))
+                        }),
+                    )
                 };
-                let warning = self.settings.misplaced(i).then(|| {
+                let warning = self.settings.misplaced(track, i).then(|| {
                     let text = match extension.place {
                         Place::AfterGate => "Стоит до «Только голос»: слышно, только пока вы говорите",
                         _ => "Стоит после «Только голос»: обычно это место раньше",
@@ -688,12 +699,12 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(Switch::new(("extension", i)).checked(on).on_click(cx.listener(
-                                move |this, on: &bool, _, cx| {
-                                    this.switch_extension(i, *on);
+                            .child(Switch::new(("extension", control_id(track, i, 0))).checked(on).on_click(
+                                cx.listener(move |this, on: &bool, _, cx| {
+                                    this.switch_extension(track, i, *on);
                                     cx.notify();
-                                },
-                            )))
+                                }),
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -705,15 +716,16 @@ impl AppView {
                             .child(arrow("extension-up", "arrow-up", "Раньше", row.checked_sub(1)))
                             .child(arrow("extension-down", "arrow-down", "Позже", Some(row + 1))),
                     )
-                    .children((on && !extension.params.is_empty()).then(|| self.params(i, extension, cx)))
+                    .children((on && !extension.params.is_empty()).then(|| self.params(track, i, extension, cx)))
             })
             .collect();
-        div().flex().flex_col().gap_2().child(section("От микрофона до канала")).children(rows).child(
-            div()
-                .text_xs()
-                .text_color(color::muted())
-                .child("Выполняется сверху вниз, меняется сразу. Выключенный микрофон глушит всё"),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section(title))
+            .children(rows)
+            .child(div().text_xs().text_color(color::muted()).child(about))
     }
 
     fn plugins_group(&self, cx: &mut Cx) -> impl IntoElement {
@@ -788,21 +800,21 @@ impl AppView {
     }
 
     /// Controls for the parameters an extension declares.
-    fn params(&self, index: usize, extension: &'static Extension, cx: &mut Cx) -> Div {
-        let values = &self.settings.extensions[index].values;
+    fn params(&self, track: Track, index: usize, extension: &'static Extension, cx: &mut Cx) -> Div {
+        let values = &self.settings.slots(track)[index].values;
         let rows: Vec<_> = extension
             .params
             .iter()
             .enumerate()
             .map(|(n, param)| {
                 let value = param.repair(values.get(param.id).copied());
-                let id = index * 100 + n;
+                let id = control_id(track, index, n);
                 let control = match param.control {
                     Control::Switch => Switch::new(("param", id))
                         .small()
                         .checked(value != 0.0)
                         .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                            this.set_value(index, param, f32::from(*on));
+                            this.set_value(track, index, param, f32::from(*on));
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -810,7 +822,7 @@ impl AppView {
                         let button = |name, label, to: f32, usable| {
                             Button::new((name, id)).xsmall().outline().label(label).disabled(!usable).on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.set_value(index, param, to);
+                                    this.set_value(track, index, param, to);
                                     cx.notify();
                                 }),
                             )
@@ -898,7 +910,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .children(params.map(|i| self.params(i, extension, cx)))
+                    .children(params.map(|i| self.params(Track::Microphone, i, extension, cx)))
                     .child(
                         div()
                             .flex()
@@ -989,6 +1001,11 @@ impl AppView {
             )
             .child(div().id("members").flex_1().min_h_0().overflow_y_scroll().px_3().py_2().children(rows))
     }
+}
+
+/// Tells the same control of different tracks, nodes and parameters apart.
+fn control_id(track: Track, node: usize, param: usize) -> usize {
+    (track as usize * 1000 + node) * 100 + param
 }
 
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {

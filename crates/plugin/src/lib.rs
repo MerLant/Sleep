@@ -1,10 +1,11 @@
-//! The one interface for everything between a source of sound, such as the
-//! microphone, and its encoder.
+//! The one interface for everything that changes sound: between the microphone
+//! and its encoder, and between a received voice and the speakers.
 //!
 //! The client's own nodes implement [`Node`] directly. A plugin written in
 //! Rust implements the same trait and calls [`export_plugins!`], which wraps
 //! it in the C interface of `include/sleep_plugin.h`.
 
+pub mod filter;
 pub mod raw;
 
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHUNK: usize = 480;
 pub const MAX_CHANNELS: usize = 2;
 
-/// 10 ms of a track on its way to the encoder. Channels are kept apart, not
+/// 10 ms of a track, the microphone or a received voice. Channels are kept apart, not
 /// interleaved; beyond `channels` they mean nothing.
 #[repr(C)]
 #[derive(Clone)]
@@ -25,8 +26,9 @@ pub struct Block {
     /// 1 or 2, never more than the plugin's `max_channels`. Not for nodes to
     /// change.
     pub channels: u32,
-    /// Probability that the user speaks.
+    /// Probability that somebody speaks in this track.
     pub speech: f32,
+    /// They matter for the microphone only; a received voice is just played.
     pub flags: u32,
 }
 
@@ -75,11 +77,23 @@ pub trait Node: Send {
     fn process(&mut self, block: &mut Block) -> Result<(), String>;
 }
 
+/// The kinds of sound that have a chain of nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    /// The user's microphone, on its way to the others.
+    Microphone,
+    /// The others, on their way to the speakers. One list for all, but every
+    /// voice has nodes of its own.
+    Voices,
+}
+
 /// Where a node usually belongs. The user may still move it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
     Anywhere,
     BeforeGate,
+    /// For nodes that bring sounds of their own. They are offered for the
+    /// microphone only, not for received voices.
     AfterGate,
 }
 
@@ -134,8 +148,8 @@ pub struct Plugin {
     pub place: Place,
     /// 1 or 2. The node is left out of tracks with more channels.
     pub max_channels: u32,
-    /// Whether the node runs as soon as the user allows the plugin.
-    pub on_by_default: bool,
+    /// Where the node runs as soon as the user allows the plugin.
+    pub on_by_default: Option<Track>,
     pub params: &'static [Param],
     pub files: Option<Files>,
     /// Gets the plugin's folder. Runs on a thread of its own, may be slow.

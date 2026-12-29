@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use sleep_media_audio::{Extension, PLUGIN_FILE, load_plugin};
+use sleep_media_audio::{Extension, PLUGIN_FILE, Track, load_plugin};
 use tracing::warn;
 
 use crate::settings::Settings;
@@ -103,8 +103,8 @@ pub fn start(settings: &mut Settings) -> Vec<String> {
 
 /// The plugins whose nodes these settings run.
 pub fn in_use(settings: &Settings) -> Vec<String> {
-    let mut names: Vec<_> =
-        settings.active_extensions().iter().filter_map(|a| Extension::find(&a.id)?.plugin).map(str::to_owned).collect();
+    let active = [Track::Microphone, Track::Voices].into_iter().flat_map(|t| settings.active_extensions(t));
+    let mut names: Vec<_> = active.filter_map(|a| Extension::find(&a.id)?.plugin).map(str::to_owned).collect();
     names.sort();
     names.dedup();
     names

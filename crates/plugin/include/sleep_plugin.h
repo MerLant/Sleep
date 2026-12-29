@@ -5,9 +5,9 @@
  * sleep_plugin_library(). It is loaded into the client's process, with all of
  * the client's rights, and never unloaded.
  *
- * A node handles one track, such as a microphone, in blocks of 10 ms at 48 kHz,
- * one node after another in the order the user chose. Every track gets a node
- * of its own from create(), and several may exist and run at once, on different
+ * A node handles one track, the microphone or a received voice, in blocks of
+ * 10 ms at 48 kHz, one node after another in the order the user chose. Every
+ * track gets a node of its own from create(), and several may exist and run at once, on different
  * threads: keep signal state in the node, never in globals. Text is UTF-8.
  */
 #ifndef SLEEP_PLUGIN_H
@@ -23,7 +23,9 @@ extern "C" {
 #define SLEEP_CHUNK 480
 #define SLEEP_MAX_CHANNELS 2
 
-/* The block will be sent. The gate clears it while nobody speaks. A node that
+/* The flags matter for the microphone only; a received voice is just played.
+ *
+ * The block will be sent. The gate clears it while nobody speaks. A node that
  * sets it on a block where it was clear must overwrite `samples`: they still
  * hold what the gate stopped. */
 #define SLEEP_ACTIVE 1u
@@ -37,7 +39,7 @@ typedef struct sleep_block {
   float samples[SLEEP_MAX_CHANNELS][SLEEP_CHUNK]; /* in place, nominally -1..1 */
   float monitor[SLEEP_MAX_CHANNELS][SLEEP_CHUNK]; /* add to it, and set SLEEP_MONITOR */
   uint32_t channels; /* 1 or 2, at most max_channels; do not change it */
-  float speech;      /* probability that the user speaks, 0..1 */
+  float speech;      /* probability that somebody speaks in this track, 0..1 */
   uint32_t flags;
 } sleep_block;
 
@@ -52,8 +54,13 @@ typedef struct sleep_param {
   float initial;
 } sleep_param;
 
-/* Where the node usually belongs. The user may still move it. */
+/* Where the node usually belongs. The user may still move it. After the gate is
+ * for nodes that bring sounds of their own: they are offered for the microphone
+ * only, not for received voices. */
 enum { SLEEP_ANYWHERE = 0, SLEEP_BEFORE_GATE = 1, SLEEP_AFTER_GATE = 2 };
+
+/* The microphone, or the received voices: each of those has its own node. */
+enum { SLEEP_OFF = 0, SLEEP_MICROPHONE = 1, SLEEP_VOICES = 2 };
 
 enum { SLEEP_EVENT_FILE = 0, SLEEP_EVENT_STOP = 1 };
 
@@ -74,7 +81,7 @@ typedef struct sleep_plugin {
   uint32_t max_channels; /* 1 or 2; left out of tracks with more channels */
   uint32_t param_count;
   const sleep_param *params;
-  uint32_t on_by_default; /* run as soon as the user allows the plugin */
+  uint32_t on_by_default; /* SLEEP_OFF, ... : runs there once the user allows the plugin */
   /* File name extensions separated by spaces, such as "wav mp3", or NULL. If
    * given, the user can add files; the client keeps copies of them and shows
    * a button for each. */

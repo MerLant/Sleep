@@ -4,7 +4,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-use crate::{Block, Control, Event, Node, Place, Plugin};
+use crate::{Block, Control, Event, Node, Place, Plugin, Track};
 
 pub const ABI_VERSION: u32 = 1;
 pub const ENTRY: &str = "sleep_plugin_library";
@@ -15,6 +15,9 @@ pub const RANGE: u32 = 1;
 pub const ANYWHERE: u32 = 0;
 pub const BEFORE_GATE: u32 = 1;
 pub const AFTER_GATE: u32 = 2;
+pub const OFF: u32 = 0;
+pub const MICROPHONE: u32 = 1;
+pub const VOICES: u32 = 2;
 pub const FILE: u32 = 0;
 pub const STOP: u32 = 1;
 
@@ -109,7 +112,11 @@ pub fn export(plugins: &'static [Plugin]) -> &'static Library {
                 max_channels: p.max_channels,
                 param_count: params.len() as u32,
                 params: params.leak().as_ptr(),
-                on_by_default: p.on_by_default.into(),
+                on_by_default: match p.on_by_default {
+                    None => OFF,
+                    Some(Track::Microphone) => MICROPHONE,
+                    Some(Track::Voices) => VOICES,
+                },
                 file_types: p.files.as_ref().map_or(std::ptr::null(), |f| text(&f.types.join(" "))),
                 user_data: std::ptr::from_ref(p).cast_mut().cast(),
                 check_file: Some(check_file),

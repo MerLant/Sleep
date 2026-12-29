@@ -1,6 +1,6 @@
 //! Voice pipeline: microphone → echo cancellation → nodes → Opus, and
-//! Opus → jitter buffer → mix → speakers. The nodes are the user's choice,
-//! see [`extensions`].
+//! Opus → jitter buffer → nodes → mix → speakers. The nodes are the user's
+//! choice, see [`extensions`]; every received voice has its own.
 //!
 //! Device callbacks only move samples through lock-free rings. All processing
 //! happens on one worker thread, which owns every codec and buffer.
@@ -18,9 +18,9 @@ mod testing;
 
 pub use device::{input_devices, output_devices};
 pub use engine::{AudioEngine, AudioEvent, Player, Settings};
-pub use extension::{Active, Extension, GATE, RNNOISE, Values, extensions, load_plugin};
+pub use extension::{Active, CLARITY, Extension, GATE, RNNOISE, Values, extensions, load_plugin};
 pub use plugin::PLUGIN_FILE;
-pub use sleep_plugin::{Control, Param, Place};
+pub use sleep_plugin::{Control, Param, Place, Track};
 
 /// Everything between the device layer and the codec is 48 kHz mono.
 pub const SAMPLE_RATE: u32 = sleep_plugin::SAMPLE_RATE;

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, Entity, ListAlignment, ListState, PathPromptOptions, Subscription, Task, Window, px};
 use gpui_component::input::{InputEvent, InputState};
-use sleep_media_audio::{Extension, Param};
+use sleep_media_audio::{Extension, Param, Track};
 use sleep_media_capture::{Source, Target};
 use sleep_media_video::Picture;
 use sleep_protocol::*;
@@ -548,18 +548,18 @@ impl AppView {
         }
     }
 
-    fn switch_extension(&mut self, index: usize, on: bool) {
-        self.settings.extensions[index].on = on;
+    fn switch_extension(&mut self, track: Track, index: usize, on: bool) {
+        self.settings.slots_mut(track)[index].on = on;
         self.save_settings();
     }
 
-    fn move_extension(&mut self, from: usize, to: usize) {
-        self.settings.extensions.swap(from, to);
+    fn move_extension(&mut self, track: Track, from: usize, to: usize) {
+        self.settings.slots_mut(track).swap(from, to);
         self.save_settings();
     }
 
-    fn set_value(&mut self, index: usize, param: &Param, value: f32) {
-        let values = &mut self.settings.extensions[index].values;
+    fn set_value(&mut self, track: Track, index: usize, param: &Param, value: f32) {
+        let values = &mut self.settings.slots_mut(track)[index].values;
         values.insert(param.id.into(), param.repair(Some(value)));
         self.save_settings();
     }

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use sleep_plugin::{Block, CHUNK, Control, Event, Files, Node, Param, Place, Plugin, export_plugins, soft_clip};
+use sleep_plugin::{Block, CHUNK, Control, Event, Files, Node, Param, Place, Plugin, Track, export_plugins, soft_clip};
 
 export_plugins!(&[Plugin {
     id: "soundpad",
@@ -15,7 +15,7 @@ export_plugins!(&[Plugin {
     about: "Включает звуки в голосовой канал",
     place: Place::AfterGate,
     max_channels: 2,
-    on_by_default: true,
+    on_by_default: Some(Track::Microphone),
     params: &[
         Param {
             id: "volume",

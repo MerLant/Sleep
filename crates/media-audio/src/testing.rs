@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Once;
 
-use sleep_plugin::{Block, Control, Event, Files, Node, Param, Place, Plugin, raw};
+use sleep_plugin::{Block, Control, Event, Files, Node, Param, Place, Plugin, Track, raw};
 
 use crate::CHUNK;
 use crate::extension::{Active, register_for_test};
@@ -61,7 +61,7 @@ static PLUGINS: &[Plugin] = &[Plugin {
     about: "",
     place: Place::AfterGate,
     max_channels: 1,
-    on_by_default: true,
+    on_by_default: Some(Track::Microphone),
     params: &[
         Param {
             id: "level",

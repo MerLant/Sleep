@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::Extension;
+use sleep_media_audio::{Extension, Track};
 use sleep_media_capture::{Source, Target};
 use sleep_media_core::{PeerEvent, local_ip_towards};
 use sleep_protocol::*;
@@ -721,7 +721,8 @@ impl Actor {
         sleep_media_audio::Settings {
             input: self.settings.input_device.clone(),
             output: self.settings.output_device.clone(),
-            extensions: self.settings.active_extensions(),
+            extensions: self.settings.active_extensions(Track::Microphone),
+            voices: self.settings.active_extensions(Track::Voices),
             muted: self.muted || self.deafened,
             deafened: self.deafened,
         }

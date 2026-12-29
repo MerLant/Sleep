@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use sleep_plugin::raw::RawPlugin;
-use sleep_plugin::{Node, Param, Place};
+use sleep_plugin::{Control, Node, Param, Place, Track};
 
-use crate::nodes::{Gate, RnNoise};
+use crate::nodes::{Clarity, Gate, RnNoise};
 use crate::plugin::{self, Described, External};
 
 /// Parameter values by id. Missing ones take their defaults; a switch is 0 or 1.
@@ -34,7 +34,7 @@ pub struct Extension {
     pub params: &'static [Param],
     /// Extensions of the files the user can add; empty if it takes none.
     pub file_types: &'static [&'static str],
-    pub on_by_default: bool,
+    pub on_by_default: Option<Track>,
     /// Folder name of the plugin it came from.
     pub plugin: Option<&'static str>,
     make: Make,
@@ -49,8 +49,9 @@ pub struct Active {
 
 pub const RNNOISE: &str = "rn_noise";
 pub const GATE: &str = "gate";
+pub const CLARITY: &str = "clarity";
 
-static BUILT_IN: [Extension; 2] = [
+static BUILT_IN: [Extension; 3] = [
     Extension {
         id: RNNOISE,
         name: "RNNoise",
@@ -59,7 +60,7 @@ static BUILT_IN: [Extension; 2] = [
         max_channels: 1,
         params: &[],
         file_types: &[],
-        on_by_default: true,
+        on_by_default: Some(Track::Microphone),
         plugin: None,
         make: Make::BuiltIn(|| Box::new(RnNoise::new())),
     },
@@ -71,9 +72,26 @@ static BUILT_IN: [Extension; 2] = [
         max_channels: 2,
         params: &[],
         file_types: &[],
-        on_by_default: true,
+        on_by_default: Some(Track::Microphone),
         plugin: None,
         make: Make::BuiltIn(|| Box::new(Gate::default())),
+    },
+    Extension {
+        id: CLARITY,
+        name: "Разборчивость",
+        about: "Убирает гул и бубнёж, подчёркивает согласные",
+        place: Place::BeforeGate,
+        max_channels: 1,
+        params: &[Param {
+            id: "strength",
+            name: "Сила",
+            initial: 50.0,
+            control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
+        }],
+        file_types: &[],
+        on_by_default: Some(Track::Voices),
+        plugin: None,
+        make: Make::BuiltIn(|| Box::new(Clarity::new())),
     },
 ];
 
@@ -138,6 +156,12 @@ pub fn register_for_test(described: Vec<Described>) {
 impl Extension {
     pub fn find(id: &str) -> Option<&'static Self> {
         extensions().into_iter().find(|e| e.id == id)
+    }
+
+    /// Received voices have been through the gate of their sender, and what
+    /// belongs after a gate brings sounds of its own: neither is for them.
+    pub fn fits(&self, track: Track) -> bool {
+        track == Track::Microphone || (self.id != GATE && self.place != Place::AfterGate)
     }
 
     /// Every parameter's value in declared order.

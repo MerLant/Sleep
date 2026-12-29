@@ -7204,6 +7204,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sleep-plugin-level"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
+]
+
+[[package]]
 name = "sleep-plugin-soundpad"
 version = "0.1.0"
 dependencies = [

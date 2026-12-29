@@ -1,4 +1,4 @@
-//! The user's chain of nodes from the microphone to the encoder.
+//! The user's chain of nodes for one track: the microphone or a received voice.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -92,19 +92,18 @@ impl Slot {
     }
 }
 
-/// The nodes of one track, which are not shared with any other. So far the
-/// only track is the microphone, in mono.
+/// The nodes of one track, which are not shared with any other. So far every
+/// track is mono.
 pub struct Pipeline {
-    /// Hears the microphone before any node can change it, and tells all of
-    /// them whether the user speaks.
+    /// Hears the track before any node can change it, and tells all of them
+    /// whether somebody speaks.
     detector: RnNoise,
     slots: Vec<Slot>,
-    monitor: Monitor,
 }
 
 impl Pipeline {
     pub fn new(extensions: &[Active]) -> Self {
-        let mut new = Self { detector: RnNoise::new(), slots: vec![], monitor: Monitor::default() };
+        let mut new = Self { detector: RnNoise::new(), slots: vec![] };
         new.configure(extensions);
         new
     }
@@ -134,7 +133,6 @@ impl Pipeline {
 
     pub fn stop(&mut self) {
         self.slots.iter_mut().for_each(|s| s.event(Event::Stop));
-        self.monitor = Monitor::default();
     }
 
     /// Waits for the nodes that load in the background.
@@ -150,25 +148,21 @@ impl Pipeline {
 
     /// `failed` is called once for every node that stops working.
     pub fn process(&mut self, samples: &[f32; CHUNK], mut failed: impl FnMut(String)) -> Block {
-        let mut block = Block::mono(*samples, self.detector.run(samples));
+        // Nobody would ask for it: many voices, one thread.
+        let speech = if self.slots.is_empty() { 0.0 } else { self.detector.run(samples) };
+        let mut block = Block::mono(*samples, speech);
         for slot in &mut self.slots {
             if let Err(e) = slot.process(&mut block) {
                 failed(format!("{}: {e}", slot.extension.name));
             }
         }
-        self.monitor.push(&block);
         block
-    }
-
-    /// Adds what the user should hear to 10 ms for the speakers.
-    pub fn monitor(&mut self, out: &mut [f32; CHUNK]) {
-        self.monitor.mix(out);
     }
 }
 
 /// Carries sound from the microphone's clock to the speakers' clock.
 #[derive(Default)]
-struct Monitor {
+pub struct Monitor {
     queue: VecDeque<f32>,
     started: bool,
     ending: bool,
@@ -178,14 +172,15 @@ impl Monitor {
     /// 60 ms absorb the microphone delivering its samples in bursts.
     const PREFILL: usize = 6 * CHUNK;
 
-    fn push(&mut self, block: &Block) {
+    pub fn push(&mut self, block: &Block) {
         self.ending = !block.has(Block::MONITOR);
         if !self.ending {
             self.queue.extend(block.monitor[0]);
         }
     }
 
-    fn mix(&mut self, out: &mut [f32; CHUNK]) {
+    /// Adds what the user should hear to 10 ms for the speakers.
+    pub fn mix(&mut self, out: &mut [f32; CHUNK]) {
         self.started |= self.ending || self.queue.len() >= Self::PREFILL;
         if !self.started {
             return;
@@ -244,11 +239,11 @@ mod tests {
         for monitor in [0.0, 1.0] {
             let mut p = Pipeline::new(&[beeper(50.0, monitor)]).ready();
             p.open_file(BEEPER, "/0-20".into());
-            let mut heard = 0.0;
+            let (mut queue, mut heard) = (Monitor::default(), 0.0);
             for _ in 0..40 {
-                p.process(&[0.0; CHUNK], |e| panic!("{e}"));
+                queue.push(&p.process(&[0.0; CHUNK], |e| panic!("{e}")));
                 let mut out = [0.0; CHUNK];
-                p.monitor(&mut out);
+                queue.mix(&mut out);
                 heard += out.iter().sum::<f32>();
             }
             assert_eq!(heard, monitor * 0.5 * 20.0 * CHUNK as f32);

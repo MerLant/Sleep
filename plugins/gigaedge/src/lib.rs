@@ -29,7 +29,7 @@ export_plugins!(&[
         about: "Нейросетевое подавление шума, задержка 36 мс",
         place: Place::BeforeGate,
         max_channels: 1,
-        on_by_default: false,
+        on_by_default: None,
         files: None,
         params: &[],
         create: |directory| Ok(Box::new(Denoiser::new(directory)?)),
@@ -40,7 +40,7 @@ export_plugins!(&[
         about: "Выравнивает громкость голоса",
         place: Place::Anywhere,
         max_channels: 1,
-        on_by_default: false,
+        on_by_default: None,
         files: None,
         params: &[Param {
             id: "target",

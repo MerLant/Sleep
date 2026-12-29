@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gpui::{Context, Window};
-use sleep_media_audio::Extension;
+use sleep_media_audio::{Extension, Track};
 use sleep_protocol::ChannelKind;
 
 use super::{AppView, Center};
@@ -52,12 +52,12 @@ impl AppView {
             // `extension:1` switches the second row, `extension-up:1` moves it up.
             ("extension", i) => {
                 if let Some(i) = i.parse().ok().filter(|i| *i < self.settings.extensions.len()) {
-                    self.switch_extension(i, !self.settings.extensions[i].on);
+                    self.switch_extension(Track::Microphone, i, !self.settings.extensions[i].on);
                 }
             }
             ("extension-up", i) => {
                 if let Some(i) = i.parse().ok().filter(|i| (1..self.settings.extensions.len()).contains(i)) {
-                    self.move_extension(i, i - 1);
+                    self.move_extension(Track::Microphone, i, i - 1);
                 }
             }
             // Twice in a row, like the button: the first click shows the warning.
