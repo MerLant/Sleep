@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use sleep_plugin::host::{self, c_path, slice, text};
+use sleep_plugin::loader::InUse;
 use sleep_plugin::raw::{self, RawEvent, RawPlugin};
 use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Param, Place, Track};
 
@@ -92,19 +93,32 @@ unsafe fn describe(raw: &'static RawPlugin) -> Result<Described, String> {
 pub struct External {
     plugin: &'static RawPlugin,
     node: *mut c_void,
+    /// `None` only while it is dropped.
+    owned: Option<Owned>,
 }
+
+/// Destroys the node when it is dropped.
+struct Owned {
+    plugin: &'static RawPlugin,
+    node: *mut c_void,
+    /// Goes after `drop` has destroyed the node.
+    _in_use: Option<InUse>,
+}
+
+// SAFETY: as for `External`.
+unsafe impl Send for Owned {}
 
 // SAFETY: the interface lets a node move between threads; `&mut self` rules
 // out concurrent calls.
 unsafe impl Send for External {}
 
 impl External {
-    pub fn create(plugin: &'static RawPlugin, directory: &Path) -> Result<Self, String> {
+    pub fn create(plugin: &'static RawPlugin, directory: &Path, in_use: Option<InUse>) -> Result<Self, String> {
         let directory = c_path(directory)?;
         let create = plugin.create.ok_or("нет функции create")?;
         // SAFETY: valid arguments; `describe` accepted the plugin.
         let node = host::open(|error, size| unsafe { create(plugin, directory.as_ptr(), error, size) })?;
-        Ok(Self { plugin, node })
+        Ok(Self { plugin, node, owned: Some(Owned { plugin, node, _in_use: in_use }) })
     }
 }
 
@@ -152,6 +166,15 @@ impl Node for External {
 
 impl Drop for External {
     fn drop(&mut self) {
+        // Often dropped by the audio thread, while a plugin may take its time to
+        // free a model. If the thread does not start, it happens here.
+        let owned = self.owned.take();
+        let _ = std::thread::Builder::new().name("audio-plugin".into()).spawn(move || drop(owned));
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
         if let Some(destroy) = self.plugin.destroy {
             // SAFETY: the node is alive and not used again.
             unsafe { destroy(self.node) }
@@ -161,6 +184,10 @@ impl Drop for External {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, mpsc};
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
     use sleep_plugin::host::PLUGIN_FILE;
     use sleep_plugin::{CHUNK, Plugin, loader};
 
@@ -272,14 +299,53 @@ mod tests {
         let raw = unsafe { &slice(library.plugins, library.plugin_count)[0] };
         let described = unsafe { describe(raw) }.unwrap();
         assert_eq!((described.place, described.on_by_default), (Place::BeforeGate, Some(Track::Voices)));
-        assert_eq!(External::create(raw, Path::new("/refuse")).err().unwrap(), "не хочу");
+        assert_eq!(External::create(raw, Path::new("/refuse"), None).err().unwrap(), "не хочу");
         for (how, expected) in [(0.0, "неверный звук"), (1.0, "ошибка"), (2.0, "паника")] {
-            let mut node = External::create(raw, Path::new("/")).unwrap();
+            let mut node = External::create(raw, Path::new("/"), None).unwrap();
             node.configure(&[how]);
             let mut block = Block::mono([0.5; CHUNK], 0.0);
             assert!(node.process(&mut block).unwrap_err().contains(expected));
             assert_eq!(block.samples[0], [0.5; CHUNK]);
         }
+    }
+
+    /// Reports the thread that destroys it.
+    struct Slow(mpsc::Sender<ThreadId>);
+    impl Node for Slow {
+        fn process(&mut self, _: &mut Block) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            let _ = self.0.send(std::thread::current().id());
+        }
+    }
+
+    static DESTROYED: Mutex<Option<mpsc::Sender<ThreadId>>> = Mutex::new(None);
+    static SLOW: &[Plugin] = &[Plugin {
+        id: "slow",
+        name: "",
+        about: "",
+        place: Place::Anywhere,
+        max_channels: 1,
+        on_by_default: None,
+        files: None,
+        params: &[],
+        create: |_| Ok(Box::new(Slow(DESTROYED.lock().unwrap().clone().unwrap()))),
+    }];
+
+    #[test]
+    fn a_node_is_destroyed_on_another_thread() {
+        let (tx, destroyed) = mpsc::channel();
+        *DESTROYED.lock().unwrap() = Some(tx);
+        let library = raw::export(SLOW);
+        // SAFETY: made by `export`, which leaks.
+        let raw = unsafe { &slice(library.plugins, library.plugin_count)[0] };
+        drop(External::create(raw, Path::new("/"), None).unwrap());
+        let thread = destroyed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(thread, std::thread::current().id());
+        assert!(destroyed.try_recv().is_err());
     }
 
     #[test]

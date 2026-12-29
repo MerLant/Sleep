@@ -579,10 +579,7 @@ impl AppView {
         };
         self.stop_watching(cx);
         self.center = Center::Chat;
-        plugins::Marker::Loading.set(&[watcher.plugin().to_owned()]);
-        let viewer = self.open_viewer(watcher, user, window, cx);
-        plugins::Marker::Loading.set(&[]);
-        match viewer {
+        match self.open_viewer(watcher, user, window, cx) {
             Ok(viewer) => {
                 self.watching = Some(user);
                 self.backend.send(Command::Watch(Some((user, viewer))));

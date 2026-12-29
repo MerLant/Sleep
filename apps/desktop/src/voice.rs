@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+use parking_lot::Mutex;
 use sleep_media_audio::{AudioEngine, AudioEvent, Player};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
 use sleep_media_video::{Request, Share, ShareEvent, Source, Viewer};
@@ -28,9 +30,25 @@ pub struct Voice {
     peer: UnboundedSender<PeerCommand>,
     audio: Option<AudioEngine>,
     tracks: HashMap<String, TrackInfo>,
-    share: Option<Share>,
+    share: Option<Sharing>,
     watching: Option<Watching>,
     updates: UnboundedSender<Update>,
+}
+
+/// Our screen. The plugin works on a thread of its own, which stops it once
+/// `wishes` is dropped: a system may take long to start or stop a capture.
+struct Sharing {
+    number: u64,
+    plugin: &'static str,
+    wishes: Sender<Wish>,
+    started: bool,
+    /// Cleared when it is stopped. What the plugin still sends is dropped then.
+    live: Arc<Mutex<bool>>,
+}
+
+enum Wish {
+    Bitrate(u32),
+    Keyframe,
 }
 
 struct Watching {
@@ -167,42 +185,85 @@ impl Voice {
         self.watching = None;
     }
 
-    pub fn share(&mut self, source: &Source, limits: (u32, u32), fps: u32) -> Result<()> {
+    /// Returns at once; `on_started` is called when the plugin has started, or has
+    /// failed to. `number` tells this share from others.
+    pub fn share(
+        &mut self,
+        number: u64,
+        source: &Source,
+        limits: (u32, u32),
+        fps: u32,
+        on_started: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) -> Result<()> {
         self.stop_share();
         let (peer, updates) = (self.peer.clone(), self.updates.clone());
         let request = Request { limits, fps, bitrate: FIRST_VIDEO_BITRATE };
-        let share = Share::start(source, request, move |event| match event {
-            ShareEvent::Format { width, height, bitrate } => {
-                info!("sharing {width}x{height}@{fps}, up to {} kbit/s", bitrate / 1000);
-                let _ = peer.send(PeerCommand::DesiredVideoBitrate(bitrate.into()));
+        let live = Arc::new(Mutex::new(true));
+        let (wishes, inbox) = channel();
+        let sharing = Sharing { number, plugin: source.plugin(), wishes, started: false, live: live.clone() };
+        let on_event = move |event| {
+            // Held while sending, so that nothing comes after `stop_share`.
+            let live = live.lock();
+            if !*live {
+                return;
             }
-            ShareEvent::Packet { time, data, .. } => {
-                let _ = peer.send(PeerCommand::Video(EncodedFrame { time, data }));
+            match event {
+                ShareEvent::Format { width, height, bitrate } => {
+                    info!("sharing {width}x{height}@{fps}, up to {} kbit/s", bitrate / 1000);
+                    let _ = peer.send(PeerCommand::DesiredVideoBitrate(bitrate.into()));
+                }
+                ShareEvent::Packet { time, data, .. } => {
+                    let _ = peer.send(PeerCommand::Video(EncodedFrame { time, data }));
+                }
+                ShareEvent::Ended(reason) => {
+                    warn!("sharing ended: {reason}");
+                    let _ = updates.send(Update::ShareEnded(reason));
+                }
             }
-            ShareEvent::Ended(reason) => {
-                warn!("sharing ended: {reason}");
-                let _ = updates.send(Update::ShareEnded(reason));
+        };
+        let source = source.clone();
+        std::thread::Builder::new().name("video-share".into()).spawn(move || {
+            let mut share = match Share::start(&source, request, on_event) {
+                Ok(share) => share,
+                Err(e) => return on_started(Err(e)),
+            };
+            on_started(Ok(()));
+            for wish in inbox {
+                match wish {
+                    Wish::Bitrate(bitrate) => share.set_bitrate(bitrate),
+                    Wish::Keyframe => share.request_keyframe(),
+                }
             }
-        });
-        self.share = Some(share.map_err(|e| anyhow!(e))?);
+        })?;
+        self.share = Some(sharing);
         Ok(())
     }
 
     pub fn stop_share(&mut self) {
         if let Some(share) = self.share.take() {
+            *share.live.lock() = false;
             let _ = self.peer.send(PeerCommand::DesiredVideoBitrate(0));
-            // Waits for the capture, which may be inside a system call.
-            std::thread::spawn(move || drop(share));
         }
     }
 
-    pub fn sharing(&self) -> bool {
-        self.share.is_some()
+    pub fn share_number(&self) -> Option<u64> {
+        self.share.as_ref().map(|s| s.number)
     }
 
-    /// The plugin that shows our screen.
+    pub fn share_started(&mut self) {
+        if let Some(s) = &mut self.share {
+            s.started = true;
+        }
+    }
+
+    /// Whether there is something for the others to watch.
+    pub fn sharing(&self) -> bool {
+        self.share.as_ref().is_some_and(|s| s.started)
+    }
+
+    /// The plugin that shows our screen, or is about to.
     pub fn share_plugin(&self) -> Option<&'static str> {
-        self.share.as_ref().map(Share::plugin)
+        self.share.as_ref().map(|s| s.plugin)
     }
 
     /// The plugin that shows somebody's screen.
@@ -211,16 +272,16 @@ impl Voice {
     }
 
     pub fn keyframe_requested(&mut self) {
-        if let Some(s) = &mut self.share {
-            s.request_keyframe();
+        if let Some(s) = &self.share {
+            let _ = s.wishes.send(Wish::Keyframe);
         }
     }
 
     pub fn bandwidth(&mut self, bps: u64) {
-        if let Some(s) = &mut self.share {
+        if let Some(s) = &self.share {
             // Leave room for voice, retransmissions and packet headers.
             let usable = (bps * 85 / 100).saturating_sub(64_000).min(u64::from(u32::MAX));
-            s.set_bitrate(usable as u32);
+            let _ = s.wishes.send(Wish::Bitrate(usable as u32));
         }
     }
 }
@@ -252,5 +313,100 @@ fn decode(units: &Receiver<Unit>, mut viewer: Viewer, request_keyframe: impl Fn(
             asked = Some(Instant::now());
             request_keyframe();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use sleep_plugin::loader::{self, Exports, Plugin};
+    use sleep_plugin::video::{self, Describe, RawVideo, Sharing, Sink, Video, export};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Starts when the test lets it, like a system that asks for permission.
+    struct Slow;
+    impl Describe for Slow {
+        const VIDEO: Video = Video {
+            sharing: Some(Sharing {
+                sources: || Ok(vec![video::Source { id: "screen".into(), title: String::new() }]),
+                start,
+            }),
+            watch: None,
+        };
+    }
+    static SLOW: RawVideo = export::<Slow>();
+    static GO: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+    static STOPPED: Mutex<Option<Sender<()>>> = Mutex::new(None);
+
+    struct Running;
+    impl video::Share for Running {
+        fn set_bitrate(&mut self, _: u32) {}
+        fn request_keyframe(&mut self) {}
+    }
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = STOPPED.lock().as_ref().unwrap().send(());
+        }
+    }
+
+    fn start(_: video::Request, sink: Sink) -> Result<Box<dyn video::Share>, String> {
+        GO.lock().as_ref().unwrap().recv_timeout(WAIT).map_err(|e| e.to_string())?;
+        sink.format(640, 360, 1_000_000);
+        sink.packet(0, true, &[1]);
+        Ok(Box::new(Running))
+    }
+
+    fn packets(sent: &mut UnboundedReceiver<PeerCommand>) -> usize {
+        std::iter::from_fn(|| sent.try_recv().ok()).filter(|c| matches!(c, PeerCommand::Video(_))).count()
+    }
+
+    #[test]
+    fn a_slow_start_holds_nothing_up_and_can_be_stopped() {
+        let exports = Exports { video: Some(&SLOW), ..Exports::default() };
+        loader::add(Plugin::new(Path::new("slow"), exports).unwrap());
+        let source = sleep_media_video::sources(&["slow".to_owned()]).0.remove(0);
+        let ((go, waits), (gone, stopped)) = (channel(), channel());
+        (*GO.lock(), *STOPPED.lock()) = (Some(waits), Some(gone));
+
+        let (peer, mut sent) = unbounded_channel();
+        let (updates, _updates) = unbounded_channel();
+        let mut voice = Voice {
+            channel: ChannelId(1),
+            session: None,
+            peer,
+            audio: None,
+            tracks: HashMap::new(),
+            share: None,
+            watching: None,
+            updates,
+        };
+        let (tx, started) = channel();
+        let share = |voice: &mut Voice, number| {
+            let tx = tx.clone();
+            voice.share(number, &source, (640, 360), 30, move |r| drop(tx.send(r))).unwrap();
+        };
+
+        // Stopped before the plugin was ready: nothing is sent, and it stops, too.
+        share(&mut voice, 1);
+        assert_eq!((voice.share_number(), voice.sharing(), voice.share_plugin()), (Some(1), false, Some("slow")));
+        voice.stop_share();
+        go.send(()).unwrap();
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), Ok(()));
+        stopped.recv_timeout(WAIT).unwrap();
+        assert_eq!((packets(&mut sent), voice.share_number()), (0, None));
+
+        share(&mut voice, 2);
+        go.send(()).unwrap();
+        assert_eq!(started.recv_timeout(WAIT).unwrap(), Ok(()));
+        voice.share_started();
+        assert!(voice.sharing() && stopped.try_recv().is_err());
+        assert_eq!(packets(&mut sent), 1);
+        voice.stop_share();
+        stopped.recv_timeout(WAIT).unwrap();
     }
 }

@@ -23,7 +23,6 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::files;
-use crate::plugins::{self, Marker};
 use crate::settings::{self, Settings};
 use crate::voice::Voice;
 
@@ -272,6 +271,11 @@ enum Internal {
         generation: u64,
         event: PeerEvent,
     },
+    /// The plugin has begun to show our screen, or could not.
+    ShareStarted {
+        number: u64,
+        result: Result<(), String>,
+    },
     /// The pause after a lost connection is over.
     Rejoin(ChannelId),
 }
@@ -439,10 +443,12 @@ impl Actor {
                 let (updates, plugins) = (self.updates.clone(), self.settings.plugins.clone());
                 // Slow on macOS, and may show the permission prompt.
                 tokio::task::spawn_blocking(move || {
-                    let _ = updates.send(match sleep_media_video::sources(&plugins) {
-                        Ok(list) => Update::Sources(list),
-                        Err(e) => Update::Notice(format!("Нет доступа к захвату экрана: {e}")),
-                    });
+                    let (list, failed) = sleep_media_video::sources(&plugins);
+                    let _ = updates.send(Update::Sources(list));
+                    if !failed.is_empty() {
+                        let _ = updates
+                            .send(Update::Notice(format!("Нет доступа к захвату экрана: {}", failed.join("; "))));
+                    }
                 });
             }
             Command::ListDevices => {
@@ -591,6 +597,7 @@ impl Actor {
             Internal::Resolved { channel, result } => self.start_voice(channel, result),
             Internal::Peer { generation, event } if generation == self.generation => self.peer_event(event),
             Internal::Peer { .. } => {}
+            Internal::ShareStarted { number, result } => self.share_started(number, result),
             // Unless the user has left or something else has rejoined.
             Internal::Rejoin(channel) if self.wanted == Some(channel) && self.voice.is_none() => self.join(),
             Internal::Rejoin(_) => {}
@@ -664,7 +671,6 @@ impl Actor {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();
-        Marker::Running.set(&plugins::in_use(&self.settings, &[]));
         let started = server.and_then(|server| {
             Voice::start(server, channel, self.audio_settings(), self.updates.clone(), me, move |event| {
                 drop(internal.send(Internal::Peer { generation, event }))
@@ -678,7 +684,6 @@ impl Actor {
                 self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer });
             }
             Err(e) => {
-                Marker::Running.set(&[]);
                 self.wanted = None;
                 self.update(Update::Voice(None));
                 self.notice(format!("Не удалось войти в канал: {e:#}"));
@@ -689,7 +694,6 @@ impl Actor {
     fn end_voice(&mut self) {
         self.generation = 0;
         if self.voice.take().is_some() {
-            Marker::Running.set(&[]);
             self.update(Update::Sharing(false));
         }
         self.update(Update::Voice(None));
@@ -760,16 +764,7 @@ impl Actor {
 
     fn apply_audio(&self) {
         if let Some(v) = &self.voice {
-            self.mark_plugins();
             v.configure_audio(self.audio_settings());
-        }
-    }
-
-    /// Notes which plugins the voice session uses now.
-    fn mark_plugins(&self) {
-        if let Some(v) = &self.voice {
-            let video: Vec<_> = v.share_plugin().into_iter().chain(v.watch_plugin()).collect();
-            Marker::Running.set(&plugins::in_use(&self.settings, &video));
         }
     }
 
@@ -787,8 +782,6 @@ impl Actor {
         let Some(voice) = &mut self.voice else { return };
         let mut watched = None;
         if let Some((user, viewer)) = viewer {
-            let video: Vec<_> = voice.share_plugin().into_iter().chain([viewer.plugin()]).collect();
-            Marker::Running.set(&plugins::in_use(&self.settings, &video));
             match voice.watch(user, viewer) {
                 Ok(()) => watched = Some(user),
                 Err(e) => self.update(Update::WatchEnded(format!("{e:#}"))),
@@ -796,26 +789,42 @@ impl Actor {
         } else {
             voice.stop_watching();
         }
-        self.mark_plugins();
         self.to_server(ClientCommand::VoiceWatch { user_id: watched });
     }
 
     fn share(&mut self, source: Option<&Source>) {
         let Some(voice) = &mut self.voice else { return };
-        let result = if let Some(source) = source {
-            let video: Vec<_> = [source.plugin()].into_iter().chain(voice.watch_plugin()).collect();
-            Marker::Running.set(&plugins::in_use(&self.settings, &video));
-            voice.share(source, self.settings.stream_quality.limits(), self.settings.stream_fps)
-        } else {
+        let Some(source) = source else {
             voice.stop_share();
-            Ok(())
+            self.update(Update::Sharing(false));
+            return self.announce();
         };
-        let sharing = voice.sharing();
-        self.mark_plugins();
-        if let Err(e) = result {
-            self.notice(format!("Демонстрация не запущена: {e:#}"));
+        static NUMBER: AtomicU64 = AtomicU64::new(1);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let internal = self.internal.clone();
+        let (limits, fps) = (self.settings.stream_quality.limits(), self.settings.stream_fps);
+        let started = voice.share(number, source, limits, fps, move |result| {
+            drop(internal.send(Internal::ShareStarted { number, result }));
+        });
+        // Before it has started, so that the user can change their mind. The
+        // others hear of it when there is something to watch.
+        self.update(Update::Sharing(true));
+        if let Err(e) = started {
+            self.share_started(number, Err(e.to_string()));
         }
-        self.update(Update::Sharing(sharing));
+    }
+
+    fn share_started(&mut self, number: u64, result: Result<(), String>) {
+        // Unless it has been stopped in the meantime.
+        let Some(voice) = self.voice.as_mut().filter(|v| v.share_number() == Some(number)) else { return };
+        match result {
+            Ok(()) => voice.share_started(),
+            Err(e) => {
+                voice.stop_share();
+                self.update(Update::Sharing(false));
+                self.notice(format!("Демонстрация не запущена: {e}"));
+            }
+        }
         self.announce();
     }
 }

@@ -2,7 +2,7 @@
 //! export is run by the crates for sound and video.
 
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use crate::host::{PLUGIN_FILE, check_version};
 use crate::raw;
@@ -67,6 +67,63 @@ pub fn loaded(folders: &[String]) -> Vec<&'static Plugin> {
 /// Whether the library in this folder must not be replaced any more.
 pub fn is_in_memory(folder: &str) -> bool {
     LOADED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|l| l.folder == folder)
+}
+
+/// Gets the folders of all plugins whose code may be running.
+pub type Observer = fn(&[String]);
+
+struct Uses {
+    /// A folder is here once for every use.
+    folders: Vec<String>,
+    observer: Option<Observer>,
+}
+
+static USES: Mutex<Uses> = Mutex::new(Uses { folders: vec![], observer: None });
+
+impl Uses {
+    fn report(&self) {
+        if let Some(observer) = self.observer {
+            let mut folders = self.folders.clone();
+            folders.sort();
+            folders.dedup();
+            observer(&folders);
+        }
+    }
+}
+
+/// Calls `observer` whenever a plugin starts or stops being used, one call at a
+/// time and before any code of the plugin runs. It must not use plugins itself.
+/// Once this returns, the previous observer is not called any more.
+pub fn observe(observer: Option<Observer>) {
+    USES.lock().unwrap_or_else(PoisonError::into_inner).observer = observer;
+}
+
+/// Held by everything that calls a plugin, for as long as the plugin may have
+/// something running: from before the first call until after the last.
+pub struct InUse(String);
+
+impl InUse {
+    pub fn new(folder: &str) -> Self {
+        let mut uses = USES.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = !uses.folders.iter().any(|f| f == folder);
+        uses.folders.push(folder.to_owned());
+        if first {
+            uses.report();
+        }
+        Self(folder.to_owned())
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let mut uses = USES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = uses.folders.iter().position(|f| *f == self.0) {
+            uses.folders.swap_remove(i);
+        }
+        if !uses.folders.contains(&self.0) {
+            uses.report();
+        }
+    }
 }
 
 fn folder_of(directory: &Path) -> Result<String, String> {
@@ -136,6 +193,19 @@ mod tests {
             plugins: std::ptr::null(),
         }));
         assert_eq!(new(Exports { nodes: Some(nodes), ..Exports::default() }), Ok("one"));
+    }
+
+    #[test]
+    fn a_plugin_is_in_use_until_its_last_user_is_gone() {
+        static SEEN: Mutex<Vec<Vec<String>>> = Mutex::new(vec![]);
+        observe(Some(|folders| SEEN.lock().unwrap().push(folders.to_vec())));
+        let (b, a) = (InUse::new("b"), InUse::new("a"));
+        let again = InUse::new("a");
+        drop(a);
+        drop(again);
+        observe(None);
+        drop(b);
+        assert_eq!(*SEEN.lock().unwrap(), [vec!["b"], vec!["a", "b"], vec!["b"]]);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use sleep_plugin::loader::Plugin;
+use sleep_plugin::loader::{InUse, Plugin};
 use sleep_plugin::raw::RawPlugin;
 use sleep_plugin::{Control, Node, Param, Place, Track};
 
@@ -169,6 +169,7 @@ impl Extension {
 
     /// Asks the plugin whether a file is of use to it. May be slow.
     pub fn check_file(&self, path: &Path) -> Result<(), String> {
+        let _in_use = self.plugin.map(InUse::new);
         match &self.make {
             Make::BuiltIn(_) => Ok(()),
             Make::Plugin(raw, _) => plugin::check_file(raw, path),
@@ -182,7 +183,9 @@ impl Extension {
     pub(crate) fn create(&self) -> Result<Box<dyn Node>, String> {
         match &self.make {
             Make::BuiltIn(make) => Ok(make()),
-            Make::Plugin(raw, directory) => Ok(Box::new(External::create(raw, directory)?)),
+            Make::Plugin(raw, directory) => {
+                Ok(Box::new(External::create(raw, directory, self.plugin.map(InUse::new))?))
+            }
         }
     }
 }

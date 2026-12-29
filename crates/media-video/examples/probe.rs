@@ -32,7 +32,8 @@ fn main() -> Result<(), String> {
     let wanted = args.get(1).map_or("", String::as_str);
     let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(5);
     let names = [loader::load(Path::new(folder))?.folder.clone()];
-    let list = sources(&names)?;
+    let (list, failed) = sources(&names);
+    failed.iter().for_each(|e| eprintln!("{e}"));
     println!("{} sources", list.len());
     let source = list.iter().find(|s| s.title.contains(wanted)).ok_or("no such source")?;
     println!("{}", source.title);

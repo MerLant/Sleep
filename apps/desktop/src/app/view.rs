@@ -657,6 +657,7 @@ impl AppView {
                 empty("Для демонстрации нужен видеоплагин", crate::plugins::INSTALL_VIDEO).into_any_element()
             }
             None => empty("", "Ищу экраны и окна…").into_any_element(),
+            Some(sources) if sources.is_empty() => empty("", "Показать нечего").into_any_element(),
             Some(sources) => {
                 let rows: Vec<_> = sources
                     .iter()

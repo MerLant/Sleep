@@ -2,9 +2,9 @@
 //! runs its code with all of our rights, so only folders the user has agreed
 //! to are touched.
 //!
-//! A plugin can also take the client down with it. While one loads or runs, a
-//! marker file names it; a marker found at startup means that the client did
-//! not exit properly, and the plugin is switched off.
+//! A plugin can also take the client down with it. While any of its code
+//! may run, a marker file names it; a marker found at startup means that the
+//! client did not exit properly, and the plugin is switched off.
 //!
 //! A package is unpacked into `.incoming` and moved into place when the plugin
 //! is not in memory: at once if it is new, at the next start if an older version
@@ -14,35 +14,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use sleep_media_audio::{Extension, Track};
 use sleep_plugin::host::PLUGIN_FILE;
-use sleep_plugin::loader;
+use sleep_plugin::loader::{self, InUse};
 use sleep_plugin_package::{Manifest, Package};
 use tracing::warn;
 
 use crate::settings::Settings;
 
-#[derive(Clone, Copy)]
-pub enum Marker {
-    Loading,
-    Running,
+fn marker() -> Result<PathBuf> {
+    Ok(Settings::path()?.with_extension("running"))
 }
 
-impl Marker {
-    fn path(self) -> Result<PathBuf> {
-        let name = match self {
-            Self::Loading => "loading",
-            Self::Running => "running",
-        };
-        Ok(Settings::path()?.with_extension(name))
+/// Notes which plugins are at work; none removes the file.
+fn mark(plugins: &[String]) {
+    if let Err(e) = marker().and_then(|p| write(&p, plugins)) {
+        warn!("plugin marker: {e:#}");
     }
+}
 
-    /// Notes which plugins are at work; none removes the file.
-    pub fn set(self, plugins: &[String]) {
-        if let Err(e) = self.path().and_then(|p| write(&p, plugins)) {
-            warn!("plugin marker: {e:#}");
-        }
-    }
+/// A proper exit: whatever plugins ran did no harm.
+pub fn quit() {
+    loader::observe(None);
+    mark(&[]);
 }
 
 fn write(path: &Path, plugins: &[String]) -> Result<()> {
@@ -102,10 +95,8 @@ fn list_in(plugins: &Path) -> Vec<Installed> {
 
 pub fn load(name: &str) -> Result<()> {
     let folder = directory()?.join(name);
-    Marker::Loading.set(&[name.to_owned()]);
-    let loaded = loader::load(&folder).and_then(sleep_media_audio::add_nodes);
-    Marker::Loading.set(&[]);
-    loaded.map_err(|e| anyhow!(e))
+    let _in_use = InUse::new(name);
+    loader::load(&folder).and_then(sleep_media_audio::add_nodes).map_err(|e| anyhow!(e))
 }
 
 /// A package the user is asked about.
@@ -190,16 +181,15 @@ fn finish_installing(plugins: &Path) -> Vec<String> {
 pub fn start(settings: &mut Settings) -> Vec<String> {
     let mut notices = directory().map(|d| finish_installing(&d)).unwrap_or_default();
     let mut crashed = false;
-    for marker in [Marker::Loading, Marker::Running] {
-        for name in marker.path().map(|p| read(&p)).unwrap_or_default() {
-            if settings.plugins.contains(&name) {
-                settings.plugins.retain(|p| *p != name);
-                crashed = true;
-                notices.push(format!("Sleep закрылся аварийно, пока работал плагин «{name}». Плагин выключен"));
-            }
+    for name in marker().map(|p| read(&p)).unwrap_or_default() {
+        if settings.plugins.contains(&name) {
+            settings.plugins.retain(|p| *p != name);
+            crashed = true;
+            notices.push(format!("Sleep закрылся аварийно, пока работал плагин «{name}». Плагин выключен"));
         }
-        marker.set(&[]);
     }
+    mark(&[]);
+    loader::observe(Some(mark));
     if crashed {
         settings.save();
     }
@@ -210,16 +200,6 @@ pub fn start(settings: &mut Settings) -> Vec<String> {
     }
     settings.complete_extensions();
     notices
-}
-
-/// The plugins whose nodes these settings run, and those that work on `video`.
-pub fn in_use(settings: &Settings, video: &[&str]) -> Vec<String> {
-    let active = [Track::Microphone, Track::Voices].into_iter().flat_map(|t| settings.active_extensions(t));
-    let mut names: Vec<_> =
-        active.filter_map(|a| Extension::find(&a.id)?.plugin).chain(video.iter().copied()).map(str::to_owned).collect();
-    names.sort();
-    names.dedup();
-    names
 }
 
 #[cfg(test)]

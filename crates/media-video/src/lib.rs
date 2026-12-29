@@ -11,7 +11,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use sleep_plugin::host::{self, Callback};
-use sleep_plugin::loader::{Plugin, loaded};
+use sleep_plugin::loader::{InUse, Plugin, loaded};
 use sleep_plugin::video::{RawPacket, RawPicture, RawShareEvents, RawShareRequest, RawVideo, RawWatchEvents};
 use tracing::warn;
 
@@ -42,8 +42,9 @@ pub fn can_share(folders: &[String]) -> bool {
     loaded(folders).iter().any(|p| p.exports.video.is_some_and(RawVideo::shares))
 }
 
-/// Everything these plugins can show. Slow, and may ask for permission.
-pub fn sources(folders: &[String]) -> Result<Vec<Source>, String> {
+/// Everything these plugins can show, and what went wrong with those that cannot
+/// tell. Slow, and may ask for permission.
+pub fn sources(folders: &[String]) -> (Vec<Source>, Vec<String>) {
     unsafe extern "C" fn add(context: *mut c_void, id: *const c_char, title: *const c_char) {
         if id.is_null() || title.is_null() {
             return;
@@ -54,16 +55,19 @@ pub fn sources(folders: &[String]) -> Result<Vec<Source>, String> {
             (*context.cast::<Vec<(String, String)>>()).push((text(id), text(title)));
         }
     }
-    let mut sources = vec![];
+    let (mut sources, mut failed) = (vec![], vec![]);
     for plugin in loaded(folders) {
         let Some(raw) = plugin.exports.video else { continue };
         let Some(list) = raw.list else { continue };
         let mut found: Vec<(String, String)> = vec![];
+        let _in_use = InUse::new(&plugin.folder);
         // SAFETY: valid arguments; `add` is used during the call only.
-        host::call(|error, size| unsafe { list(add, (&raw mut found).cast(), error, size) })?;
-        sources.extend(found.into_iter().map(|(id, title)| Source { plugin, raw, id, title }));
+        match host::call(|error, size| unsafe { list(add, (&raw mut found).cast(), error, size) }) {
+            Ok(()) => sources.extend(found.into_iter().map(|(id, title)| Source { plugin, raw, id, title })),
+            Err(e) => failed.push(format!("{}: {e}", plugin.folder)),
+        }
     }
-    Ok(sources)
+    (sources, failed)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,6 +97,7 @@ pub struct Share {
     share: *mut c_void,
     /// Outlives the share, which `drop` stops first.
     _on_event: Callback<ShareEvent>,
+    _in_use: InUse,
 }
 
 // SAFETY: the interface has no thread requirements, and `&mut self` serialises
@@ -109,11 +114,12 @@ impl Share {
         let start = source.raw.share.ok_or_else(missing)?;
         let id = CString::new(source.id.as_str()).map_err(|_| "непонятный источник")?;
         let on_event = Callback::new(on_event);
+        let in_use = InUse::new(source.plugin());
         let events = RawShareEvents { context: on_event.context(), format, packet, ended };
         let request = RawShareRequest { max_width, max_height, fps, bitrate };
         // SAFETY: valid arguments; `on_event` lives until after `stop`.
         let share = host::open(|error, size| unsafe { start(id.as_ptr(), &request, &events, error, size) })?;
-        Ok(Self { source: source.clone(), share, _on_event: on_event })
+        Ok(Self { source: source.clone(), share, _on_event: on_event, _in_use: in_use })
     }
 
     /// Folder name of the plugin.
@@ -218,13 +224,14 @@ impl Watcher {
     pub fn open(self, native: bool, on_shown: impl FnMut(Shown) + Send + 'static) -> Result<Viewer, String> {
         let watch = self.raw.watch.ok_or_else(missing)?;
         let on_shown = Callback::new(on_shown);
+        let in_use = InUse::new(self.plugin());
         let events = RawWatchEvents { context: on_shown.context(), picture, drawn };
         let mut view = std::ptr::null_mut();
         let wanted = if native { &raw mut view } else { std::ptr::null_mut() };
         // SAFETY: valid arguments, on the main thread; `on_shown` lives until the
         // viewer is closed.
         let viewer = host::open(|error, size| unsafe { watch(&events, wanted, error, size) })?;
-        Ok(Viewer { watcher: self, viewer, view, _on_shown: on_shown })
+        Ok(Viewer { watcher: self, viewer, view, _on_shown: on_shown, _in_use: in_use })
     }
 }
 
@@ -235,6 +242,7 @@ pub struct Viewer {
     view: *mut c_void,
     /// Outlives the viewer, which `drop` closes first.
     _on_shown: Callback<Shown>,
+    _in_use: InUse,
 }
 
 // SAFETY: as for `Share`. The view is only handed out, for the main thread.
@@ -327,6 +335,14 @@ mod tests {
     }
     static FASTER: RawVideo = export::<Faster>();
 
+    /// Has no permission to capture.
+    struct Refusing;
+    impl Describe for Refusing {
+        const VIDEO: Video =
+            Video { sharing: Some(Sharing { sources: || Err("нет доступа".into()), start }), watch: None };
+    }
+    static REFUSING: RawVideo = export::<Refusing>();
+
     static STOPPED: AtomicU32 = AtomicU32::new(0);
 
     /// Goes on capturing, but nothing changes.
@@ -405,8 +421,11 @@ mod tests {
         loader::add(plugin("sharing", &BOTH));
         let allowed = ["sharing".to_owned()];
         assert!(can_share(&allowed) && !can_share(&[]));
-        assert!(sources(&[]).unwrap().is_empty());
-        let list = sources(&allowed).unwrap();
+        assert!(sources(&[]).0.is_empty());
+        // One that fails does not hide what the others have.
+        loader::add(plugin("refusing", &REFUSING));
+        let (list, failed) = sources(&["refusing".to_owned(), "sharing".to_owned()]);
+        assert_eq!((list.len(), failed), (4, vec!["refusing: нет доступа".to_owned()]));
         assert_eq!(list[0].title, "Окно good");
 
         let (tx, events) = mpsc::channel();
