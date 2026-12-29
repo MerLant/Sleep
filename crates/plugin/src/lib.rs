@@ -3,10 +3,13 @@
 //!
 //! The client's own nodes implement [`Node`] directly. A plugin written in
 //! Rust implements the same trait and calls [`export_plugins!`], which wraps
-//! it in the C interface of `include/sleep_plugin.h`.
+//! it in the C interface of `include/sleep_plugin.h`. Plugins that capture the
+//! screen are described in [`screen`].
 
 pub mod filter;
+pub mod host;
 pub mod raw;
+pub mod screen;
 
 use std::path::{Path, PathBuf};
 

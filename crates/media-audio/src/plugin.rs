@@ -2,22 +2,13 @@
 //! they create. Trust ends here: what a library returns is checked, though
 //! nothing can stop native code that wants to do harm.
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::c_void;
 use std::path::Path;
 
-use libloading::{Library, Symbol};
+use libloading::Library;
+use sleep_plugin::host::{ErrorBuffer, PLUGIN_FILE, c_path, check_version, slice, text};
 use sleep_plugin::raw::{self, RawEvent, RawPlugin};
 use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Param, Place, Track};
-
-/// File name of the library in a plugin's folder.
-pub const PLUGIN_FILE: &str = if cfg!(target_os = "macos") {
-    "plugin.dylib"
-} else if cfg!(windows) {
-    "plugin.dll"
-} else {
-    "plugin.so"
-};
-const ERROR_SIZE: usize = 512;
 
 pub struct Described {
     pub id: &'static str,
@@ -31,6 +22,7 @@ pub struct Described {
     pub raw: &'static RawPlugin,
 }
 
+/// The nodes in a plugin's library; none if it is a plugin of another kind.
 pub fn open(directory: &Path) -> Result<Vec<Described>, String> {
     // SAFETY: this runs foreign code; the user has agreed to that.
     let library = unsafe { Library::new(directory.join(PLUGIN_FILE)) }.map_err(|e| e.to_string())?;
@@ -39,16 +31,9 @@ pub fn open(directory: &Path) -> Result<Vec<Described>, String> {
     // SAFETY: the types are those of sleep_plugin.h, and the returned
     // descriptions stay valid forever, as it requires.
     unsafe {
-        let entry: Symbol<raw::Entry> =
-            library.get(raw::ENTRY.as_bytes()).map_err(|_| "это не плагин Sleep".to_owned())?;
+        let Ok(entry) = library.get::<raw::Entry>(raw::ENTRY.as_bytes()) else { return Ok(vec![]) };
         let described = entry().as_ref().ok_or("плагин ничего не описал")?;
-        if described.abi_version != raw::ABI_VERSION {
-            return Err(format!(
-                "плагин собран для версии {} интерфейса, а нужна {}",
-                described.abi_version,
-                raw::ABI_VERSION
-            ));
-        }
+        check_version(described.abi_version)?;
         describe_all(described)
     }
 }
@@ -63,29 +48,11 @@ pub unsafe fn describe_all(library: &raw::Library) -> Result<Vec<Described>, Str
 pub fn check_file(plugin: &'static RawPlugin, path: &Path) -> Result<(), String> {
     let Some(check) = plugin.check_file else { return Ok(()) };
     let path = c_path(path)?;
-    let mut error = [0u8; ERROR_SIZE];
+    let mut error = ErrorBuffer::default();
+    let size = error.size();
     // SAFETY: valid arguments; the interface allows any thread.
-    let code = unsafe { check(plugin, path.as_ptr(), error.as_mut_ptr().cast(), ERROR_SIZE as u32) };
-    if code == 0 { Ok(()) } else { Err(message(&error)) }
-}
-
-fn c_path(path: &Path) -> Result<CString, String> {
-    path.to_str().and_then(|p| CString::new(p).ok()).ok_or_else(|| "непонятный путь".into())
-}
-
-/// # Safety
-/// `data` must be null or point to `count` values that live forever.
-unsafe fn slice<T>(data: *const T, count: u32) -> &'static [T] {
-    if data.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(data, count as usize) } }
-}
-
-/// # Safety
-/// `data` must be null or a C string that lives forever.
-unsafe fn text(data: *const c_char) -> Result<&'static str, String> {
-    if data.is_null() {
-        return Ok("");
-    }
-    unsafe { CStr::from_ptr(data) }.to_str().map_err(|_| "описание плагина не в UTF-8".into())
+    let code = unsafe { check(plugin, path.as_ptr(), error.pointer(), size) };
+    if code == 0 { Ok(()) } else { Err(error.message()) }
 }
 
 /// # Safety
@@ -151,19 +118,15 @@ pub struct External {
 // out concurrent calls.
 unsafe impl Send for External {}
 
-fn message(buffer: &[u8; ERROR_SIZE]) -> String {
-    let text = CStr::from_bytes_until_nul(buffer).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-    if text.is_empty() { "ошибка без описания".into() } else { text }
-}
-
 impl External {
     pub fn create(plugin: &'static RawPlugin, directory: &Path) -> Result<Self, String> {
         let directory = c_path(directory)?;
         let create = plugin.create.ok_or("нет функции create")?;
-        let mut error = [0u8; ERROR_SIZE];
+        let mut error = ErrorBuffer::default();
+        let size = error.size();
         // SAFETY: valid arguments; `describe` accepted the plugin.
-        let node = unsafe { create(plugin, directory.as_ptr(), error.as_mut_ptr().cast(), ERROR_SIZE as u32) };
-        if node.is_null() { Err(message(&error)) } else { Ok(Self { plugin, node }) }
+        let node = unsafe { create(plugin, directory.as_ptr(), error.pointer(), size) };
+        if node.is_null() { Err(error.message()) } else { Ok(Self { plugin, node }) }
     }
 }
 
@@ -195,11 +158,12 @@ impl Node for External {
     fn process(&mut self, block: &mut Block) -> Result<(), String> {
         let process = self.plugin.process.ok_or("нет функции process")?;
         let before = block.clone();
-        let mut error = [0u8; ERROR_SIZE];
+        let mut error = ErrorBuffer::default();
+        let size = error.size();
         // SAFETY: the node is alive, the block and the buffer are ours.
-        let code = unsafe { process(self.node, block, error.as_mut_ptr().cast(), ERROR_SIZE as u32) };
+        let code = unsafe { process(self.node, block, error.pointer(), size) };
         let failure = if code != 0 {
-            message(&error)
+            error.message()
         } else if block.channels != before.channels
             || !block.channels().all(|(samples, monitor)| samples.iter().chain(monitor.iter()).all(|s| s.is_finite()))
         {

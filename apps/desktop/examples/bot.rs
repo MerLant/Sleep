@@ -66,9 +66,12 @@ async fn main() -> Result<()> {
                         let voice = channels.iter().find(|c| c.kind == ChannelKind::Voice).context("no voice channel")?;
                         send(&mut socket, ClientCommand::VoiceJoin { channel_id: voice.id, offer: offer.clone() }).await?;
                     }
-                    ServerEvent::VoiceJoined { session: s, answer, .. } => {
+                    ServerEvent::VoiceJoined { session: s, answer, turn, .. } => {
                         session = s;
                         tx.send(PeerCommand::Answer(answer))?;
+                        if let Some(Turn { addresses, username, password }) = turn {
+                            tx.send(PeerCommand::Turn { addresses, username, password })?;
+                        }
                         send(&mut socket, ClientCommand::VoiceUpdate { muted: false, deafened: false, sharing: true }).await?;
                         println!("joined");
                     }
@@ -147,5 +150,5 @@ fn test_picture(width: u32, height: u32, n: u64) -> BgraFrame {
             data.extend(if white { [255; 4] } else { BARS[(x * 4 / width) as usize] });
         }
     }
-    BgraFrame { width, height, stride: width * 4, data: data.into() }
+    BgraFrame { width, height, stride: width * 4, data: Arc::new(data) }
 }

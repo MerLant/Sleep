@@ -12,5 +12,5 @@ USER sleep
 WORKDIR /var/lib/sleep
 RUN mkdir data
 VOLUME /var/lib/sleep/data
-EXPOSE 8080/tcp 8081/udp
+EXPOSE 8080/tcp 8081/udp 8081/tcp
 CMD ["sleep-server", "/etc/sleep/server.toml"]

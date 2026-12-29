@@ -9,7 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use sleep_media_audio::{Extension, PLUGIN_FILE, Track, load_plugin};
+use sleep_media_audio::{Extension, Track};
+use sleep_media_capture::PLUGIN_FILE;
 use tracing::warn;
 
 use crate::settings::Settings;
@@ -72,9 +73,14 @@ pub fn list() -> Vec<String> {
 pub fn load(name: &str) -> Result<()> {
     let folder = directory()?.join(name);
     Marker::Loading.set(&[name.to_owned()]);
-    let loaded = load_plugin(&folder).map_err(|e| anyhow!(e));
+    let loaded = sleep_media_audio::load_plugin(&folder)
+        .and_then(|nodes| Ok(nodes | sleep_media_capture::load_plugin(&folder)?));
     Marker::Loading.set(&[]);
-    loaded
+    match loaded {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(anyhow!("это не плагин Sleep")),
+        Err(e) => Err(anyhow!(e)),
+    }
 }
 
 /// Loads what the user has agreed to. Returns what they should know.
@@ -101,10 +107,12 @@ pub fn start(settings: &mut Settings) -> Vec<String> {
     notices
 }
 
-/// The plugins whose nodes these settings run.
-pub fn in_use(settings: &Settings) -> Vec<String> {
+/// The plugins whose nodes these settings run, and the one that captures the
+/// screen.
+pub fn in_use(settings: &Settings, sharing: Option<&str>) -> Vec<String> {
     let active = [Track::Microphone, Track::Voices].into_iter().flat_map(|t| settings.active_extensions(t));
-    let mut names: Vec<_> = active.filter_map(|a| Extension::find(&a.id)?.plugin).map(str::to_owned).collect();
+    let mut names: Vec<_> =
+        active.filter_map(|a| Extension::find(&a.id)?.plugin).chain(sharing).map(str::to_owned).collect();
     names.sort();
     names.dedup();
     names

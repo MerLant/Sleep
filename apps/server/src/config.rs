@@ -29,6 +29,7 @@ pub struct Tls {
 pub struct Media {
     pub listen: SocketAddr,
     pub public_ips: Vec<IpAddr>,
+    pub turn: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -53,7 +54,7 @@ impl Default for Config {
 
 impl Default for Media {
     fn default() -> Self {
-        Self { listen: (Ipv4Addr::UNSPECIFIED, 8081).into(), public_ips: vec![] }
+        Self { listen: (Ipv4Addr::UNSPECIFIED, 8081).into(), public_ips: vec![], turn: None }
     }
 }
 

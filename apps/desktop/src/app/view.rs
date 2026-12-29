@@ -561,6 +561,11 @@ impl AppView {
 
     fn picker_view(&self, cx: &mut Cx) -> impl IntoElement {
         let body = match &self.sources {
+            None if !sleep_media_capture::available(&self.settings.plugins) => empty(
+                "Нужен плагин для захвата экрана",
+                "Установите его командой scripts/install-plugin.sh screen и включите в настройках",
+            )
+            .into_any_element(),
             None => empty("", "Ищу экраны и окна…").into_any_element(),
             Some(sources) => {
                 let rows: Vec<_> = sources

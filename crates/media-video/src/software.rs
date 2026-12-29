@@ -6,7 +6,7 @@ use openh264::encoder::{
 };
 use openh264::formats::{YUVBuffer, YUVSource};
 
-use crate::{BgraFrame, EncoderConfig, Packet, VideoError};
+use crate::{BgraFrame, EncoderConfig, Frame, Packet, VideoError};
 
 fn codec(e: openh264::Error) -> VideoError {
     VideoError::Codec(e.to_string())
@@ -42,7 +42,12 @@ impl Encoder {
         }
     }
 
-    pub fn encode(&mut self, frame: BgraFrame, time: u64, keyframe: bool) -> Result<(), VideoError> {
+    pub fn encode(&mut self, frame: impl Into<Frame>, time: u64, keyframe: bool) -> Result<(), VideoError> {
+        let frame = match frame.into() {
+            Frame::Bgra(frame) => frame,
+            #[cfg(target_os = "macos")]
+            Frame::Native(_) => return Err(VideoError::BadFrame("not in memory")),
+        };
         frame.check()?;
         let yuv = to_i420(&frame, self.config.width as usize, self.config.height as usize);
         if keyframe {
@@ -63,6 +68,7 @@ impl Encoder {
 fn to_i420(f: &BgraFrame, width: usize, height: usize) -> YUVBuffer {
     let (sw, sh, stride) = (f.width as usize, f.height as usize, f.stride as usize);
     // 16.16 fixed-point source position of each destination pixel centre.
+    let data = (*f.data).as_ref();
     let map = |d: usize, dst: usize, src: usize| -> (usize, usize, u32) {
         let pos = (((2 * d + 1) * src * 32768) / dst).saturating_sub(32768);
         let i = (pos >> 16).min(src - 1);
@@ -75,7 +81,7 @@ fn to_i420(f: &BgraFrame, width: usize, height: usize) -> YUVBuffer {
     let mut row = vec![[0i32; 3]; width];
     for y in 0..height {
         let (y0, y1, fy) = map(y, height, sh);
-        let (r0, r1) = (&f.data[y0 * stride..], &f.data[y1 * stride..]);
+        let (r0, r1) = (&data[y0 * stride..], &data[y1 * stride..]);
         for (px, &(x0, x1, fx)) in row.iter_mut().zip(&columns) {
             for (c, v) in px.iter_mut().enumerate() {
                 let lerp = |r: &[u8]| u32::from(r[x0 * 4 + c]) * (256 - fx) + u32::from(r[x1 * 4 + c]) * fx;

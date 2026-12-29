@@ -10,4 +10,6 @@ str0m.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+turn-client-proto.workspace = true
+turn-server-proto.workspace = true
 socket2.workspace = true

@@ -29,6 +29,7 @@ scripts/bundle-macos.sh
 1. `cp server.example.toml server.toml`, указать `media.public_ips`.
 2. Включить `[tls]` или поставить TLS-прокси. По `http://` клиент подключается только к локальным адресам.
 3. Открыть TCP-порт API и UDP-порт медиа. Или `docker compose up -d`.
+4. Если у кого-то из участников сеть не пропускает UDP, указать `media.turn` и открыть этот TCP-порт (лучше всего 443).
 
 ## Устройство
 
@@ -39,15 +40,16 @@ scripts/bundle-macos.sh
 | `crates/protocol` | Общие типы клиента и сервера |
 | `crates/storage` | Весь SQL; схема в `migrations/` |
 | `crates/auth` | Argon2id, токены |
-| `crates/media-core` | Настройка str0m, UDP, клиентская сторона WebRTC |
+| `crates/media-core` | Настройка str0m, UDP, TURN, клиентская сторона WebRTC |
 | `crates/media-sfu` | Пересылка кадров между участниками |
 | `crates/media-audio` | cpal, узлы (RNNoise, gate, эквалайзер, плагины), Opus, джиттер-буфер |
-| `crates/plugin` | API плагинов: трейт `Node`, заголовок для C |
+| `crates/plugin` | API плагинов: звук (`Node`) и захват экрана (`screen`), заголовки для C |
 | `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
 | `plugins/soundpad` | Плагин: саундпад |
 | `plugins/level` | Плагин: одинаковая громкость собеседников |
+| `plugins/screen` | Плагин: захват экрана через ScreenCaptureKit, на других системах — pinray |
 | `crates/media-video` | H.264: VideoToolbox, OpenH264 |
-| `crates/media-capture` | Захват экрана через pinray |
+| `crates/media-capture` | Загрузка плагинов захвата экрана |
 | `crates/ui` | Палитра и элементы интерфейса |
 
 Решения, которые не видны из кода сразу:
@@ -56,6 +58,8 @@ scripts/bundle-macos.sh
 - **Экран по запросу.** SFU шлёт видео только тем, кто открыл просмотр, и начинает с ключевого кадра.
 - **Медиа в своём потоке** со своим рантаймом: нагрузка на API не задерживает голос.
 - **Матрица BT.601.** Её ждёт шейдер `surface()` в GPUI.
+- **TURN только для своих.** Сервер сам принимает TURN по TCP и пересылает пакеты только на свой медиапорт, поэтому открытым ретранслятором он не станет. Пароль действует, пока участник в канале. Клиент пробует TURN, если за секунду не соединился по UDP.
+- **Неподвижный экран дошлифовывается.** Когда картинка замирает, последний кадр кодируется ещё несколько раз, и текст становится чётким.
 
 ## Состояние стека
 
@@ -63,16 +67,32 @@ scripts/bundle-macos.sh
 | --- | --- | --- |
 | Кодирование и декодирование | VideoToolbox, аппаратно | OpenH264, программно |
 | Показ видео | без копирования (`CVPixelBuffer` → Metal) | через память CPU |
-| Захват экрана | через память CPU | через память CPU |
+| Захват экрана (плагин) | без копирования (ScreenCaptureKit → VideoToolbox) | через память CPU |
 
 - `gpu-video` работает через Vulkan Video и не поддерживает macOS. Место для него — `crates/media-video/src/software.rs`.
 - `pinray` 0.2.9 объявляет нативные GPU-хэндлы, но пока отдаёт кадры только в памяти CPU.
-- AV1, TURN и simulcast не реализованы.
+- AV1 и simulcast не реализованы.
 
 Эхоподавление (WebRTC APM) выключено по умолчанию: его сборке нужны `meson` и `ninja`.
 
 ```bash
 cargo run --release -p sleep-desktop --features aec
+```
+
+### Демонстрация экрана
+
+Экран захватывает плагин, без него кнопка демонстрации подскажет, что установить:
+
+```bash
+scripts/install-plugin.sh screen
+```
+
+После этого плагин нужно включить в настройках. На macOS система сама уменьшает кадр до нужного размера и переводит в NV12, а кодировщик читает его прямо из видеопамяти. Свой плагин можно написать на Rust ([`plugins/screen`](plugins/screen/src/lib.rs)) или на C, C++, Swift: [`sleep_screen.h`](crates/plugin/include/sleep_screen.h).
+
+Частота кадров и нагрузка захвата вместе с кодированием:
+
+```bash
+cargo run --release -p sleep-media-capture --example probe -- "$HOME/Library/Application Support/sleep/plugins/screen"
 ```
 
 ### Звук: узлы и плагины

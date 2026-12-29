@@ -521,7 +521,9 @@ impl AppView {
         } else {
             self.sources = None;
             self.center = Center::SharePicker;
-            self.backend.send(Command::ListSources);
+            if sleep_media_capture::available(&self.settings.plugins) {
+                self.backend.send(Command::ListSources);
+            }
         }
     }
 

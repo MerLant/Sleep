@@ -1,7 +1,9 @@
 //! WebRTC plumbing shared by the SFU and the desktop client: codec setup,
-//! the UDP socket, and the client side of a media session ([`Peer`]).
+//! the UDP socket, and the client side of a media session ([`Peer`]), and
+//! the relay for networks without UDP ([`turn`]).
 
 mod peer;
+pub mod turn;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};

@@ -1,12 +1,14 @@
 //! Runtime state: live connections, presence and voice membership.
 //! Everything here is rebuilt from scratch after a restart.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::ws::Utf8Bytes;
 use dashmap::DashMap;
 use metrics::{counter, gauge};
+use sleep_media_core::turn::{Ticket, Users};
 use sleep_media_sfu::{SessionId, Sfu, SfuEvent};
 use sleep_protocol::*;
 use tokio::sync::mpsc;
@@ -26,14 +28,23 @@ struct Conn {
     outbox: mpsc::Sender<Utf8Bytes>,
 }
 
+/// The TURN server and who may use it.
+pub struct TurnAccess {
+    pub users: Users,
+    pub addresses: Vec<SocketAddr>,
+}
+
 struct Voice {
     session: SessionId,
     conn: ConnId,
     state: VoiceState,
+    /// Valid as long as the session.
+    _ticket: Option<Ticket>,
 }
 
 pub struct Hub {
     sfu: Sfu,
+    turn: Option<TurnAccess>,
     next_id: AtomicU64,
     conns: DashMap<ConnId, Conn>,
     online: DashMap<UserId, usize>,
@@ -46,8 +57,15 @@ fn encode(event: &ServerEvent) -> Option<Utf8Bytes> {
 }
 
 impl Hub {
-    pub fn new(sfu: Sfu) -> Self {
-        Self { sfu, next_id: AtomicU64::new(1), conns: DashMap::new(), online: DashMap::new(), voice: DashMap::new() }
+    pub fn new(sfu: Sfu, turn: Option<TurnAccess>) -> Self {
+        Self {
+            sfu,
+            turn,
+            next_id: AtomicU64::new(1),
+            conns: DashMap::new(),
+            online: DashMap::new(),
+            voice: DashMap::new(),
+        }
     }
 
     pub fn connect(&self, user: UserId, token: [u8; 32]) -> (ConnId, mpsc::Receiver<Utf8Bytes>) {
@@ -126,12 +144,19 @@ impl Hub {
             Err(e) => return self.send(conn, &ServerEvent::Error { message: e.to_string() }),
         };
         let state = VoiceState { user_id: user, channel_id, muted: false, deafened: false, sharing: false };
+        let ticket =
+            self.turn.as_ref().and_then(|t| Some(t.users.admit(session.to_string(), sleep_auth::new_token().ok()?)));
+        let turn = self.turn.as_ref().zip(ticket.as_ref()).map(|(turn, ticket)| Turn {
+            addresses: turn.addresses.clone(),
+            username: ticket.username.clone(),
+            password: ticket.password.clone(),
+        });
         // Another device of this user may have joined during the await.
-        if let Some(old) = self.voice.insert(user, Voice { session, conn, state }) {
+        if let Some(old) = self.voice.insert(user, Voice { session, conn, state, _ticket: ticket }) {
             self.sfu.leave(old.session);
             self.send(old.conn, &ServerEvent::VoiceClosed { session: old.session, reason: "joined elsewhere".into() });
         }
-        self.send(conn, &ServerEvent::VoiceJoined { session, channel_id, answer });
+        self.send(conn, &ServerEvent::VoiceJoined { session, channel_id, answer, turn });
         self.broadcast(&ServerEvent::VoiceUpdated { state });
     }
 

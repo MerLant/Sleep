@@ -6,7 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+libloading.workspace = true
 sleep-media-video.workspace = true
-pinray.workspace = true
-thiserror.workspace = true
+sleep-plugin.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

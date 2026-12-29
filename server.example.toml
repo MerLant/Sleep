@@ -21,6 +21,10 @@ listen = "0.0.0.0:8081"
 # Addresses clients can reach the UDP port at. Empty = detect the LAN address,
 # which is wrong behind NAT or inside Docker: set the public IP there.
 public_ips = []
+# TURN: relays voice and video over TCP for clients whose network lets no UDP
+# through. Reaches nothing but the media port above. Open it in the firewall;
+# 443 gets through most often. (Default: disabled.)
+# turn = "0.0.0.0:8081"
 
 [metrics]
 # Prometheus endpoint; keep it off the public interface. (Default: disabled.)

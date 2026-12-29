@@ -41,24 +41,56 @@ pub struct EncoderConfig {
     pub bitrate: u32,
 }
 
+/// Pixels in memory that somebody else may own.
+pub type Pixels = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// 8-bit BGRA pixels in memory.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BgraFrame {
     pub width: u32,
     pub height: u32,
     /// Bytes per row; may exceed `width * 4`.
     pub stride: u32,
-    pub data: Arc<Vec<u8>>,
+    pub data: Pixels,
 }
 
 impl BgraFrame {
     fn check(&self) -> Result<(), VideoError> {
         let row = u64::from(self.width) * 4;
         let needed = u64::from(self.stride) * u64::from(self.height);
-        if self.width == 0 || self.height == 0 || u64::from(self.stride) < row || (self.data.len() as u64) < needed {
+        if self.width == 0
+            || self.height == 0
+            || u64::from(self.stride) < row
+            || ((*self.data).as_ref().len() as u64) < needed
+        {
             return Err(VideoError::BadFrame("size does not match the pixel data"));
         }
         Ok(())
+    }
+}
+
+/// What an encoder takes.
+#[derive(Clone)]
+pub enum Frame {
+    Bgra(BgraFrame),
+    /// Stays in GPU memory all the way to the encoder.
+    #[cfg(target_os = "macos")]
+    Native(Picture),
+}
+
+impl Frame {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Bgra(f) => (f.width, f.height),
+            #[cfg(target_os = "macos")]
+            Self::Native(p) => (p.width(), p.height()),
+        }
+    }
+}
+
+impl From<BgraFrame> for Frame {
+    fn from(frame: BgraFrame) -> Self {
+        Self::Bgra(frame)
     }
 }
 
@@ -68,15 +100,6 @@ pub struct Packet {
     pub time: u64,
     pub keyframe: bool,
     pub data: Arc<[u8]>,
-}
-
-/// Fits `width`×`height` into the limits, keeping the aspect ratio. H.264
-/// 4:2:0 needs even sizes.
-pub fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
-    let scale =
-        (f64::from(max_width) / f64::from(width.max(1))).min(f64::from(max_height) / f64::from(height.max(1))).min(1.0);
-    let even = |v: u32| (((f64::from(v) * scale) / 2.0).round() as u32 * 2).max(2);
-    (even(width), even(height))
 }
 
 /// Bits per second that keep screen text readable at this size and rate.
@@ -89,13 +112,6 @@ pub fn suggested_bitrate(width: u32, height: u32, fps: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fit_keeps_aspect_and_evenness() {
-        assert_eq!(fit(3024, 1964, 1920, 1080), (1662, 1080));
-        assert_eq!(fit(1280, 720, 1920, 1080), (1280, 720));
-        assert_eq!(fit(1281, 721, 1920, 1080), (1282, 722));
-    }
 
     /// Quadrants of distinct colours, moving slightly with `n`.
     pub fn picture(width: u32, height: u32, n: u32) -> BgraFrame {
@@ -114,7 +130,7 @@ mod tests {
                 data[i + 3] = 255;
             }
         }
-        BgraFrame { width, height, stride: width * 4, data: data.into() }
+        BgraFrame { width, height, stride: width * 4, data: Arc::new(data) }
     }
 
     #[cfg(target_os = "macos")]
@@ -182,6 +198,34 @@ mod tests {
             }
             let p = pictures.recv_timeout(WAIT).unwrap();
             assert!(close(p.rgb_at(100, 80), [220, 30, 30]), "{:?}", p.rgb_at(100, 80));
+        }
+
+        /// What the capture plugin delivers goes in without a conversion.
+        #[test]
+        fn native_frames_are_encoded_as_they_are() {
+            let (width, height) = (640, 360);
+            let native = Picture::from_bgra(&picture(width, height, 0), width, height).unwrap();
+            for (out, direct) in [((width, height), true), ((320, 180), false)] {
+                let config = EncoderConfig { width: out.0, height: out.1, fps: 30, bitrate: 4_000_000 };
+                assert_eq!(native.is_ready_for(&config), direct);
+                let (tx, packets) = mpsc::channel();
+                let mut encoder = Encoder::new(config, move |p| drop(tx.send(p))).unwrap();
+                let (tx, pictures) = mpsc::channel();
+                let mut decoder = Decoder::new(move |p| drop(tx.send(p)));
+                let mut last = None;
+                for n in 0..5 {
+                    encoder.encode(Frame::Native(native.clone()), n * 3000, false).unwrap();
+                    let p = packets.recv_timeout(WAIT).unwrap();
+                    decoder.decode(&p.data, p.time).unwrap();
+                    last = Some(pictures.recv_timeout(WAIT).unwrap());
+                }
+                let last = last.unwrap();
+                assert_eq!((last.width(), last.height()), out);
+                for (x, y, want) in [(1, 1, [220, 30, 30]), (3, 1, [30, 200, 30]), (1, 3, [40, 40, 220])] {
+                    let got = last.rgb_at(out.0 * x / 4, out.1 * y / 4);
+                    assert!(close(got, want), "{out:?}: {got:?} != {want:?}");
+                }
+            }
         }
 
         #[test]

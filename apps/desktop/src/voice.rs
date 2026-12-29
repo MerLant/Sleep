@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use sleep_media_audio::{AudioEngine, AudioEvent, Player};
-use sleep_media_capture::{Capture, Event as CaptureEvent, Target};
+use sleep_media_capture::{Capture, Event as CaptureEvent, Target, fit};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_media_video::{BgraFrame, Decoder, Encoder, EncoderConfig, Picture, fit, suggested_bitrate};
-use sleep_protocol::{ChannelId, TrackInfo, TrackKind, UserId};
+use sleep_media_video::{Decoder, Encoder, EncoderConfig, Frame, Picture, suggested_bitrate};
+use sleep_protocol::{ChannelId, TrackInfo, TrackKind, Turn, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::{info, warn};
 
@@ -23,6 +23,9 @@ use crate::backend::Update;
 const MIN_VIDEO_BITRATE: u32 = 500_000;
 /// Shown pictures and queued access units are bounded: stale video is useless.
 const DECODE_QUEUE: usize = 30;
+/// A frame in motion gets few bits. Once the screen is still, the last one is
+/// sent this many times more, and the encoder adds the missing detail.
+const REFINEMENTS: u32 = 10;
 
 /// The newest decoded picture. The UI takes it; older ones are dropped.
 #[derive(Clone, Default)]
@@ -105,9 +108,12 @@ impl Voice {
         Ok((voice, offer))
     }
 
-    pub fn answered(&mut self, session: u64, sdp: String) {
+    pub fn answered(&mut self, session: u64, sdp: String, turn: Option<Turn>) {
         self.session = Some(session);
         let _ = self.peer.send(PeerCommand::Answer(sdp));
+        if let Some(Turn { addresses, username, password }) = turn {
+            let _ = self.peer.send(PeerCommand::Turn { addresses, username, password });
+        }
     }
 
     pub fn offered(&mut self, sdp: String, tracks: Vec<TrackInfo>) {
@@ -191,6 +197,11 @@ impl Voice {
         self.share.is_some()
     }
 
+    /// The plugin that captures the screen.
+    pub fn capture_plugin(&self) -> Option<&'static str> {
+        self.share.as_ref().map(|s| s.plugin)
+    }
+
     pub fn keyframe_requested(&self) {
         if let Some(s) = &self.share {
             s.control.keyframe.store(true, Ordering::Relaxed);
@@ -252,6 +263,7 @@ struct ShareControl {
 
 struct Share {
     control: Arc<ShareControl>,
+    plugin: &'static str,
     /// Dropping it ends the frame channel and with it the encoder thread.
     _capture: Capture,
 }
@@ -266,25 +278,26 @@ impl Share {
     ) -> Result<Self> {
         let control = Arc::new(ShareControl { keyframe: AtomicBool::new(true), bandwidth: AtomicU32::new(2_000_000) });
         // One frame in flight: a busy encoder skips frames, never lags.
-        let (tx, frames) = sync_channel::<BgraFrame>(1);
+        let (tx, frames) = sync_channel::<Frame>(1);
         let shared = control.clone();
         std::thread::Builder::new()
             .name("video-encode".into())
             .spawn(move || encode(&frames, &shared, limits, fps, &peer))?;
-        let capture = Capture::start(target, fps, move |e| match e {
-            CaptureEvent::Frame { frame, .. } => {
+        let capture = Capture::start(target, limits, fps, move |e| match e {
+            CaptureEvent::Frame(frame) => {
                 let _ = tx.try_send(frame);
             }
             CaptureEvent::Ended(reason) => {
                 let _ = updates.send(Update::ShareEnded(reason));
             }
-        })?;
-        Ok(Self { control, _capture: capture })
+        })
+        .map_err(|e| anyhow!(e))?;
+        Ok(Self { control, plugin: target.plugin(), _capture: capture })
     }
 }
 
 fn encode(
-    frames: &Receiver<BgraFrame>,
+    frames: &Receiver<Frame>,
     control: &ShareControl,
     limits: (u32, u32),
     fps: u32,
@@ -293,7 +306,8 @@ fn encode(
     let start = Instant::now();
     let mut encoder: Option<(Encoder, EncoderConfig, (u32, u32))> = None;
     // Kept so a viewer who joins while the screen is still gets a picture.
-    let mut last: Option<BgraFrame> = None;
+    let mut last: Option<Frame> = None;
+    let mut refinements = 0;
     loop {
         let fresh = match frames.recv_timeout(Duration::from_millis(50)) {
             Ok(f) => Some(f),
@@ -302,7 +316,7 @@ fn encode(
         };
         let is_fresh = fresh.is_some();
         let Some(frame) = fresh.or_else(|| last.clone()) else { continue };
-        let source = (frame.width, frame.height);
+        let source = frame.size();
 
         if encoder.as_ref().is_none_or(|(_, _, s)| *s != source) {
             let (width, height) = fit(source.0, source.1, limits.0, limits.1);
@@ -337,7 +351,11 @@ fn encode(
         }
 
         let keyframe = control.keyframe.swap(false, Ordering::Relaxed);
-        if is_fresh || keyframe {
+        if is_fresh {
+            refinements = REFINEMENTS;
+        }
+        if is_fresh || keyframe || refinements > 0 {
+            refinements -= u32::from(!is_fresh && refinements > 0);
             last = Some(frame.clone());
             let time = start.elapsed().as_micros() as u64 * 9 / 100;
             if let Err(e) = encoder.encode(frame, time, keyframe) {

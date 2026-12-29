@@ -51,14 +51,13 @@ impl Socket {
 
 impl Rig {
     async fn new() -> Self {
+        Self::with_media(Media { listen: "127.0.0.1:0".parse().unwrap(), public_ips: vec![], turn: None }).await
+    }
+
+    async fn with_media(media: Media) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let config = Config {
-            listen: any,
-            database: dir.path().join("t.db"),
-            media: Media { listen: any, public_ips: vec![] },
-            ..Config::default()
-        };
+        let config = Config { listen: any, database: dir.path().join("t.db"), media, ..Config::default() };
         Self { server: Server::start(config).await.unwrap(), http: Client::new(), _dir: dir }
     }
 
@@ -158,15 +157,21 @@ async fn join_voice(
     let mut socket = rig.socket(token).await;
     let (peer, offer) = Peer::connect(rig.server.addr).unwrap();
     socket.send(&ClientCommand::VoiceJoin { channel_id: ChannelId(2), offer }).await;
-    let (session, answer) = socket
-        .until(
-            |e| if let ServerEvent::VoiceJoined { session, answer, .. } = e { Some((session, answer)) } else { None },
-        )
+    let (session, answer, turn) = socket
+        .until(|e| match e {
+            ServerEvent::VoiceJoined { session, answer, turn, .. } => Some((session, answer, turn)),
+            _ => None,
+        })
         .await;
     let (tx, commands) = unbounded_channel();
     let (event_tx, mut events) = unbounded_channel();
     let (out, media) = unbounded_channel();
     tx.send(PeerCommand::Answer(answer)).unwrap();
+    if let Some(Turn { addresses, username, password }) = turn {
+        // The announced address does not exist; this is where it would lead.
+        let addresses = addresses.iter().map(|a| SocketAddr::new([127, 0, 0, 1].into(), a.port())).collect();
+        tx.send(PeerCommand::Turn { addresses, username, password }).unwrap();
+    }
     tokio::spawn(peer.run(commands, event_tx));
     let to_peer = tx.clone();
     tokio::spawn(async move {
@@ -193,7 +198,23 @@ async fn join_voice(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn voice_end_to_end() {
-    let rig = Rig::new().await;
+    hear_each_other(Rig::new().await).await;
+}
+
+/// The media port is announced at an address that leads nowhere, as if a
+/// firewall dropped all UDP: only the relay can reach it.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_without_udp() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let media = Media { listen: any, public_ips: vec![[192, 0, 2, 1].into()], turn: Some(any) };
+    let rig = Rig::with_media(media).await;
+    let start = std::time::Instant::now();
+    hear_each_other(rig).await;
+    // A handshake that has to be repeated takes 4 s and more.
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+}
+
+async fn hear_each_other(rig: Rig) {
     let (ann, bob) = rig.two_users().await;
     let (speaker, _keep) = join_voice(&rig, &ann).await;
     let (_listener, mut heard) = join_voice(&rig, &bob).await;

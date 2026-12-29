@@ -5,7 +5,7 @@ mod config;
 mod hub;
 mod ws;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -14,14 +14,14 @@ use axum::Router;
 use axum::routing::get;
 use axum_server::Handle;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use sleep_media_core::{bind_udp_std, local_ip_towards};
+use sleep_media_core::{bind_udp_std, local_ip_towards, turn};
 use sleep_media_sfu::Sfu;
 use sleep_storage::Storage;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 pub use config::{Config, Media, Metrics, Tls};
-use hub::Hub;
+use hub::{Hub, TurnAccess};
 
 pub(crate) struct App {
     pub storage: Storage,
@@ -54,6 +54,10 @@ impl Server {
         let socket =
             bind_udp_std(config.media.listen).with_context(|| format!("binding UDP {}", config.media.listen))?;
         let candidates = media_candidates(&config.media, socket.local_addr()?.port());
+        let turn = match config.media.turn {
+            Some(listen) => Some(serve_turn(listen, socket.local_addr()?, &candidates).await?),
+            None => None,
+        };
         let (sfu, sfu_events, engine) = Sfu::new(socket, candidates);
         // A dedicated thread: API load must never delay a voice packet.
         std::thread::Builder::new().name("media".into()).spawn(move || {
@@ -68,7 +72,7 @@ impl Server {
 
         let app = Arc::new(App {
             storage,
-            hub: Hub::new(sfu),
+            hub: Hub::new(sfu, turn),
             open_registration: config.open_registration,
             session_ttl: Duration::from_secs(u64::from(config.session_days) * 86_400),
             auth_limiter: api::RateLimiter::new(10, Duration::from_secs(60)),
@@ -122,6 +126,22 @@ fn media_candidates(config: &Media, port: u16) -> Vec<SocketAddr> {
         }
     }
     ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+}
+
+/// `media` is the SFU's socket, and `candidates` are its public addresses.
+async fn serve_turn(listen: SocketAddr, media: SocketAddr, candidates: &[SocketAddr]) -> Result<TurnAccess> {
+    let listener =
+        tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding TURN on TCP {listen}"))?;
+    let port = listener.local_addr()?.port();
+    let target = match media.ip() {
+        ip if !ip.is_unspecified() => media,
+        IpAddr::V4(_) => (Ipv4Addr::LOCALHOST, media.port()).into(),
+        IpAddr::V6(_) => (Ipv6Addr::LOCALHOST, media.port()).into(),
+    };
+    let users = turn::Users::default();
+    tokio::spawn(turn::serve(listener, users.clone(), candidates.to_vec(), target));
+    info!("TURN listening on TCP {port}");
+    Ok(TurnAccess { users, addresses: candidates.iter().map(|c| SocketAddr::new(c.ip(), port)).collect() })
 }
 
 async fn serve_metrics(addr: SocketAddr) -> Result<()> {

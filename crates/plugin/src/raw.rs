@@ -141,7 +141,7 @@ type Handle = Box<dyn Node>;
 ///
 /// # Safety
 /// `error` must be null or have room for `size` bytes.
-unsafe fn report(message: &str, error: *mut c_char, size: u32) {
+pub(crate) unsafe fn report(message: &str, error: *mut c_char, size: u32) {
     if error.is_null() || size == 0 {
         return;
     }
@@ -157,7 +157,7 @@ unsafe fn report(message: &str, error: *mut c_char, size: u32) {
 }
 
 // A panic must not cross the C boundary: it would abort the client.
-const PANIC: &str = "паника в плагине";
+pub(crate) const PANIC: &str = "паника в плагине";
 
 unsafe extern "C" fn create(
     plugin: *const RawPlugin,

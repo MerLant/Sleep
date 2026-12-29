@@ -105,17 +105,20 @@ pub fn extensions() -> Vec<&'static Extension> {
 }
 
 /// Loads the plugin in `directory` into this process, which runs its code
-/// with all of our rights. Loading it again does nothing.
-pub fn load_plugin(directory: &Path) -> Result<(), String> {
+/// with all of our rights. Loading it again does nothing. Returns whether it
+/// has any nodes.
+pub fn load_plugin(directory: &Path) -> Result<bool, String> {
     let folder = directory.file_name().and_then(|n| n.to_str()).ok_or("непонятное имя папки")?;
     let mut loaded = LOADED.write().unwrap_or_else(|e| e.into_inner());
     if loaded.iter().any(|e| e.plugin == Some(folder)) {
-        return Ok(());
+        return Ok(true);
     }
     // Opened once nothing can go wrong with the name, and under the lock, so
     // that no library is loaded twice.
     let described = plugin::open(directory)?;
-    register(&mut loaded, described, folder, directory)
+    let any = !described.is_empty();
+    register(&mut loaded, described, folder, directory)?;
+    Ok(any)
 }
 
 fn register(

@@ -405,10 +405,10 @@ impl Actor {
                 self.announce();
             }
             Command::ListSources => {
-                let updates = self.updates.clone();
+                let (updates, plugins) = (self.updates.clone(), self.settings.plugins.clone());
                 // Slow on macOS, and may show the permission prompt.
                 tokio::task::spawn_blocking(move || {
-                    let _ = updates.send(match sleep_media_capture::sources() {
+                    let _ = updates.send(match sleep_media_capture::sources(&plugins) {
                         Ok(list) => Update::Sources(list),
                         Err(e) => Update::Notice(format!("Нет доступа к захвату экрана: {e}")),
                     });
@@ -430,6 +430,10 @@ impl Actor {
             }
             Command::Configure(settings) => {
                 self.settings = settings;
+                let capturing = self.voice.as_ref().and_then(Voice::capture_plugin);
+                if capturing.is_some_and(|p| !self.settings.plugins.iter().any(|allowed| allowed == p)) {
+                    self.share(None);
+                }
                 self.apply_audio();
             }
             Command::ListFiles(extension) => self.files(extension, |_| Ok(())),
@@ -564,9 +568,9 @@ impl Actor {
     fn server_event(&mut self, event: ServerEvent) {
         let session = self.voice.as_ref().and_then(|v| v.session);
         match event {
-            ServerEvent::VoiceJoined { session, channel_id, answer } => {
+            ServerEvent::VoiceJoined { session, channel_id, answer, turn } => {
                 if let Some(v) = self.voice.as_mut().filter(|v| v.channel == channel_id && v.session.is_none()) {
-                    v.answered(session, answer);
+                    v.answered(session, answer, turn);
                     self.announce();
                 }
             }
@@ -628,7 +632,7 @@ impl Actor {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();
-        Marker::Running.set(&plugins::in_use(&self.settings));
+        Marker::Running.set(&plugins::in_use(&self.settings, None));
         let started = server.and_then(|server| {
             Voice::start(
                 server,
@@ -730,7 +734,7 @@ impl Actor {
 
     fn apply_audio(&self) {
         if let Some(v) = &self.voice {
-            Marker::Running.set(&plugins::in_use(&self.settings));
+            Marker::Running.set(&plugins::in_use(&self.settings, v.capture_plugin()));
             v.configure_audio(self.audio_settings());
         }
     }
@@ -746,6 +750,9 @@ impl Actor {
     }
 
     fn share(&mut self, target: Option<&Target>) {
+        if let Some(t) = target {
+            Marker::Running.set(&plugins::in_use(&self.settings, Some(t.plugin())));
+        }
         let Some(voice) = &mut self.voice else { return };
         let result = match target {
             Some(t) => voice.share(t, self.settings.stream_quality.limits(), self.settings.stream_fps),
@@ -755,6 +762,7 @@ impl Actor {
             }
         };
         let sharing = voice.sharing();
+        Marker::Running.set(&plugins::in_use(&self.settings, voice.capture_plugin()));
         if let Err(e) = result {
             self.notice(format!("Демонстрация не запущена: {e:#}"));
         }

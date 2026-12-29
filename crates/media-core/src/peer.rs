@@ -1,6 +1,6 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -11,6 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, warn};
 
+use crate::turn::{Incoming, Relay};
 use crate::{AUDIO_CLOCK, DATAGRAM, MAX_TICK, VIDEO_CLOCK, bind_udp, local_ip_towards, rtc_config};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,8 +33,20 @@ pub struct EncodedFrame {
     pub data: Arc<[u8]>,
 }
 
+/// A direct connection takes a few round trips. After that, a relay is tried
+/// as well; ICE keeps preferring the direct one. DTLS repeats its first message
+/// after a second, and the repeated handshake then stalls for several more: the
+/// relay has to be ready before that.
+const RELAY_AFTER: Duration = Duration::from_millis(300);
+
 #[derive(Debug)]
 pub enum PeerCommand {
+    /// A TURN server to use if there is no direct connection.
+    Turn {
+        addresses: Vec<SocketAddr>,
+        username: String,
+        password: String,
+    },
     /// The server's answer to our initial offer.
     Answer(String),
     /// A server-side renegotiation; produces [`PeerEvent::Answer`].
@@ -74,6 +87,13 @@ pub struct Peer {
     pending: Option<SdpPendingOffer>,
     audio: Mid,
     video: Mid,
+    /// When to open a relay, and to which server.
+    fallback: Option<(Instant, PeerCommand)>,
+    relay: Option<Relay>,
+    /// Where the server can be reached; a relay needs to know in advance.
+    remote: Vec<IpAddr>,
+    /// Our address at the relay.
+    relayed: Option<SocketAddr>,
 }
 
 impl Peer {
@@ -94,7 +114,19 @@ impl Peer {
         let video = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
         let (offer, pending) = api.apply().ok_or_else(|| PeerError::Sdp("empty offer".into()))?;
         let offer = offer.to_sdp_string();
-        Ok((Self { rtc, socket, local, pending: Some(pending), audio, video }, offer))
+        let peer = Self {
+            rtc,
+            socket,
+            local,
+            pending: Some(pending),
+            audio,
+            video,
+            fallback: None,
+            relay: None,
+            remote: vec![],
+            relayed: None,
+        };
+        Ok((peer, offer))
     }
 
     /// Drives the connection until it closes. Always ends with `Closed`.
@@ -116,6 +148,11 @@ impl Peer {
             let timeout = loop {
                 match self.rtc.poll_output()? {
                     Output::Timeout(t) => break t,
+                    Output::Transmit(t) if Some(t.source) == self.relayed => {
+                        if let Some(relay) = &self.relay {
+                            relay.send(t.destination, t.contents.to_vec());
+                        }
+                    }
                     Output::Transmit(t) => {
                         if let Err(e) = self.socket.send_to(&t.contents, t.destination).await {
                             debug!("udp send to {}: {e}", t.destination);
@@ -137,6 +174,7 @@ impl Peer {
                 return Ok("connection closed");
             }
 
+            self.fall_back();
             let deadline = timeout.min(Instant::now() + MAX_TICK);
             tokio::select! {
                 // Commands first: our own voice must not wait behind inbound bursts.
@@ -162,6 +200,21 @@ impl Peer {
                     // Windows reports ICMP "port unreachable" here; ICE handles loss.
                     Err(e) => debug!("udp recv: {e}"),
                 },
+                incoming = receive(&mut self.relay) => match incoming {
+                    Some(Incoming::Ready { relayed, local }) => {
+                        if let Ok(c) = Candidate::relayed(relayed, local, "udp") {
+                            self.rtc.add_local_candidate(c);
+                            self.relayed = Some(relayed);
+                        }
+                    }
+                    Some(Incoming::Data { peer, data }) => {
+                        if let (Ok(contents), Some(destination)) = (data.as_slice().try_into(), self.relayed) {
+                            let packet = Receive { proto: Protocol::Udp, source: peer, destination, contents };
+                            self.rtc.handle_input(Input::Receive(Instant::now(), packet))?;
+                        }
+                    }
+                    None => self.relay = None,
+                },
                 _ = tokio::time::sleep_until(deadline.into()) => {
                     self.rtc.handle_input(Input::Timeout(Instant::now()))?;
                 }
@@ -169,11 +222,24 @@ impl Peer {
         }
     }
 
+    fn fall_back(&mut self) {
+        if self.rtc.is_connected() {
+            self.fallback = None;
+        }
+        if let Some((_, PeerCommand::Turn { addresses, username, password })) =
+            self.fallback.take_if(|(at, _)| *at <= Instant::now())
+        {
+            self.relay = Some(Relay::open(addresses, username, password, self.remote.clone()));
+        }
+    }
+
     fn command(&mut self, command: PeerCommand) -> Result<Option<String>, PeerError> {
         let sdp_error = |e: &dyn std::fmt::Display| PeerError::Sdp(e.to_string());
         match command {
+            PeerCommand::Turn { .. } => self.fallback = Some((Instant::now() + RELAY_AFTER, command)),
             PeerCommand::Answer(sdp) => {
                 let answer = SdpAnswer::from_sdp_string(&sdp).map_err(|e| sdp_error(&e))?;
+                self.remote = candidates(&sdp);
                 if let Some(pending) = self.pending.take() {
                     self.rtc.sdp_api().accept_answer(pending, answer)?;
                 }
@@ -209,6 +275,23 @@ impl Peer {
         if let Err(e) = writer.write(pt, Instant::now(), MediaTime::new(frame.time, clock), frame.data) {
             warn!("media write: {e}");
         }
+    }
+}
+
+/// `a=candidate:<foundation> <component> <transport> <priority> <address> …`
+fn candidates(sdp: &str) -> Vec<IpAddr> {
+    let lines = sdp.lines().filter_map(|l| l.strip_prefix("a=candidate:"));
+    let mut found: Vec<_> = lines.filter_map(|l| l.split(' ').nth(4)?.parse().ok()).collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Waits forever without a relay.
+async fn receive(relay: &mut Option<Relay>) -> Option<Incoming> {
+    match relay {
+        Some(relay) => relay.receive().await,
+        None => std::future::pending().await,
     }
 }
 

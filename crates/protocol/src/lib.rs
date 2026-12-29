@@ -1,6 +1,8 @@
 //! Types shared by the server and every client: REST bodies and the
 //! WebSocket signalling protocol. Nothing here does I/O.
 
+use std::net::SocketAddr;
+
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change; the server sends it in [`ServerEvent::Ready`].
@@ -166,6 +168,16 @@ pub struct TrackInfo {
     pub kind: TrackKind,
 }
 
+/// A relay over TCP for networks that let no UDP through. The credentials are
+/// valid until the client leaves the voice channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    /// To be tried in this order.
+    pub addresses: Vec<SocketAddr>,
+    pub username: String,
+    pub password: String,
+}
+
 /// Client → server.
 ///
 /// Negotiation is glare-free by construction: the client offers exactly once,
@@ -251,6 +263,7 @@ pub enum ServerEvent {
         session: u64,
         channel_id: ChannelId,
         answer: String,
+        turn: Option<Turn>,
     },
     /// Server-side renegotiation; `tracks` is the complete current mapping.
     VoiceOffer {
