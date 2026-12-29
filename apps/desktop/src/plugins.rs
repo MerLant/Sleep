@@ -12,11 +12,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 use sleep_media_audio::{Extension, Track};
-use sleep_media_capture::PLUGIN_FILE;
+use sleep_plugin::host::PLUGIN_FILE;
+use sleep_plugin::loader;
 use sleep_plugin_package::{Manifest, Package};
 use tracing::warn;
 
@@ -109,29 +109,12 @@ fn list_in(plugins: &Path) -> Vec<Installed> {
     found
 }
 
-/// Folders of the plugins that this process has tried to load. Their libraries
-/// may be in memory until exit, switched off or not.
-static LOADED: Mutex<Vec<String>> = Mutex::new(vec![]);
-
-fn is_loaded(name: &str) -> bool {
-    LOADED.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|n| n == name)
-}
-
 pub fn load(name: &str) -> Result<()> {
     let folder = directory()?.join(name);
-    if !is_loaded(name) {
-        LOADED.lock().unwrap_or_else(PoisonError::into_inner).push(name.to_owned());
-    }
     Marker::Loading.set(&[name.to_owned()]);
-    let loaded = sleep_media_audio::load_plugin(&folder)
-        .and_then(|found| Ok(found | sleep_media_capture::load_plugin(&folder)?))
-        .and_then(|found| Ok(found | sleep_media_video::load_plugin(&folder)?));
+    let loaded = loader::load(&folder).and_then(sleep_media_audio::add_nodes);
     Marker::Loading.set(&[]);
-    match loaded {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(anyhow!("это не плагин Sleep")),
-        Err(e) => Err(anyhow!(e)),
-    }
+    loaded.map_err(|e| anyhow!(e))
 }
 
 /// A package the user is asked about.
@@ -162,7 +145,7 @@ pub enum Outcome {
 }
 
 pub fn install(package: &mut Package) -> Result<Outcome> {
-    let loaded = is_loaded(&package.manifest.id);
+    let loaded = loader::is_in_memory(&package.manifest.id);
     install_in(&directory()?, package, loaded)
 }
 

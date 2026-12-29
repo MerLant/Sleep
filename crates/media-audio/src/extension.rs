@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use sleep_plugin::loader::Plugin;
 use sleep_plugin::raw::RawPlugin;
 use sleep_plugin::{Control, Node, Param, Place, Track};
 
@@ -95,7 +96,7 @@ static BUILT_IN: [Extension; 3] = [
     },
 ];
 
-/// Plugins stay loaded until the client exits.
+/// The nodes of plugins, which stay loaded until the client exits.
 static LOADED: RwLock<Vec<&'static Extension>> = RwLock::new(vec![]);
 
 /// Built-in extensions, then those of plugins.
@@ -104,30 +105,24 @@ pub fn extensions() -> Vec<&'static Extension> {
     BUILT_IN.iter().chain(loaded.iter().copied()).collect()
 }
 
-/// Loads the plugin in `directory` into this process, which runs its code
-/// with all of our rights. Loading it again does nothing. Returns whether it
-/// has any nodes.
-pub fn load_plugin(directory: &Path) -> Result<bool, String> {
-    let folder = directory.file_name().and_then(|n| n.to_str()).ok_or("непонятное имя папки")?;
+/// Offers the nodes of a plugin, if it has any. Doing it again changes nothing.
+pub fn add_nodes(plugin: &'static Plugin) -> Result<(), String> {
+    let Some(nodes) = plugin.exports.nodes else { return Ok(()) };
     let mut loaded = LOADED.write().unwrap_or_else(|e| e.into_inner());
-    if loaded.iter().any(|e| e.plugin == Some(folder)) {
-        return Ok(true);
+    if loaded.iter().any(|e| e.plugin == Some(&plugin.folder)) {
+        return Ok(());
     }
-    // Opened once nothing can go wrong with the name, and under the lock, so
-    // that no library is loaded twice.
-    let described = plugin::open(directory)?;
-    let any = !described.is_empty();
-    register(&mut loaded, described, folder, directory)?;
-    Ok(any)
+    // SAFETY: whoever loaded the plugin relies on sleep_plugin.h, too.
+    let described = unsafe { plugin::describe_all(nodes) }?;
+    register(&mut loaded, described, &plugin.folder, &plugin.directory)
 }
 
 fn register(
     loaded: &mut Vec<&'static Extension>,
     described: Vec<Described>,
-    folder: &str,
+    folder: &'static str,
     directory: &Path,
 ) -> Result<(), String> {
-    let folder: &'static str = folder.to_owned().leak();
     let mut new: Vec<&'static Extension> = vec![];
     for described in described {
         if BUILT_IN.iter().chain(loaded.iter().chain(&new).copied()).any(|e| e.id == described.id) {

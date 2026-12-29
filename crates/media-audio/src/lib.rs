@@ -18,7 +18,7 @@ mod testing;
 
 pub use device::{input_devices, output_devices};
 pub use engine::{AudioEngine, AudioEvent, Player, Settings};
-pub use extension::{Active, CLARITY, Extension, GATE, RNNOISE, Values, extensions, load_plugin};
+pub use extension::{Active, CLARITY, Extension, GATE, RNNOISE, Values, add_nodes, extensions};
 pub use sleep_plugin::{Control, Param, Place, Track};
 
 /// Everything between the device layer and the codec is 48 kHz mono.

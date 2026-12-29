@@ -1,12 +1,11 @@
-//! The client's side of `sleep_plugin.h`: opens libraries and runs the nodes
-//! they create. Trust ends here: what a library returns is checked, though
-//! nothing can stop native code that wants to do harm.
+//! The client's side of `sleep_plugin.h`: describes the nodes of
+//! plugins and runs them. Trust ends here: what a library returns is checked,
+//! though nothing can stop native code that wants to do harm.
 
 use std::ffi::c_void;
 use std::path::Path;
 
-use libloading::Library;
-use sleep_plugin::host::{ErrorBuffer, PLUGIN_FILE, c_path, check_version, slice, text};
+use sleep_plugin::host::{self, c_path, slice, text};
 use sleep_plugin::raw::{self, RawEvent, RawPlugin};
 use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Param, Place, Track};
 
@@ -22,22 +21,6 @@ pub struct Described {
     pub raw: &'static RawPlugin,
 }
 
-/// The nodes in a plugin's library; none if it is a plugin of another kind.
-pub fn open(directory: &Path) -> Result<Vec<Described>, String> {
-    // SAFETY: this runs foreign code; the user has agreed to that.
-    let library = unsafe { Library::new(directory.join(PLUGIN_FILE)) }.map_err(|e| e.to_string())?;
-    // Leaked: its code and texts are used until the client exits.
-    let library: &'static Library = Box::leak(Box::new(library));
-    // SAFETY: the types are those of sleep_plugin.h, and the returned
-    // descriptions stay valid forever, as it requires.
-    unsafe {
-        let Ok(entry) = library.get::<raw::Entry>(raw::ENTRY.as_bytes()) else { return Ok(vec![]) };
-        let described = entry().as_ref().ok_or("плагин ничего не описал")?;
-        check_version(described.abi_version)?;
-        describe_all(described)
-    }
-}
-
 /// # Safety
 /// `library` must be filled in as sleep_plugin.h requires, and live forever.
 pub unsafe fn describe_all(library: &raw::Library) -> Result<Vec<Described>, String> {
@@ -48,11 +31,8 @@ pub unsafe fn describe_all(library: &raw::Library) -> Result<Vec<Described>, Str
 pub fn check_file(plugin: &'static RawPlugin, path: &Path) -> Result<(), String> {
     let Some(check) = plugin.check_file else { return Ok(()) };
     let path = c_path(path)?;
-    let mut error = ErrorBuffer::default();
-    let size = error.size();
     // SAFETY: valid arguments; the interface allows any thread.
-    let code = unsafe { check(plugin, path.as_ptr(), error.pointer(), size) };
-    if code == 0 { Ok(()) } else { Err(error.message()) }
+    host::call(|error, size| unsafe { check(plugin, path.as_ptr(), error, size) })
 }
 
 /// # Safety
@@ -122,11 +102,9 @@ impl External {
     pub fn create(plugin: &'static RawPlugin, directory: &Path) -> Result<Self, String> {
         let directory = c_path(directory)?;
         let create = plugin.create.ok_or("нет функции create")?;
-        let mut error = ErrorBuffer::default();
-        let size = error.size();
         // SAFETY: valid arguments; `describe` accepted the plugin.
-        let node = unsafe { create(plugin, directory.as_ptr(), error.pointer(), size) };
-        if node.is_null() { Err(error.message()) } else { Ok(Self { plugin, node }) }
+        let node = host::open(|error, size| unsafe { create(plugin, directory.as_ptr(), error, size) })?;
+        Ok(Self { plugin, node })
     }
 }
 
@@ -158,22 +136,17 @@ impl Node for External {
     fn process(&mut self, block: &mut Block) -> Result<(), String> {
         let process = self.plugin.process.ok_or("нет функции process")?;
         let before = block.clone();
-        let mut error = ErrorBuffer::default();
-        let size = error.size();
         // SAFETY: the node is alive, the block and the buffer are ours.
-        let code = unsafe { process(self.node, block, error.pointer(), size) };
-        let failure = if code != 0 {
-            error.message()
-        } else if block.channels != before.channels
-            || !block.channels().all(|(samples, monitor)| samples.iter().chain(monitor.iter()).all(|s| s.is_finite()))
-        {
+        let done = host::call(|error, size| unsafe { process(self.node, block, error, size) }).and_then(|()| {
+            let sound = block.channels().all(|(s, monitor)| s.iter().chain(monitor.iter()).all(|s| s.is_finite()));
             // Would poison every node that follows, and the encoder.
-            "плагин выдал неверный звук".into()
-        } else {
-            return Ok(());
-        };
-        *block = before;
-        Err(failure)
+            if block.channels == before.channels && sound {
+                Ok(())
+            } else {
+                Err("плагин выдал неверный звук".into())
+            }
+        });
+        done.inspect_err(|_| *block = before)
     }
 }
 
@@ -188,10 +161,11 @@ impl Drop for External {
 
 #[cfg(test)]
 mod tests {
-    use sleep_plugin::{CHUNK, Plugin};
+    use sleep_plugin::host::PLUGIN_FILE;
+    use sleep_plugin::{CHUNK, Plugin, loader};
 
     use super::*;
-    use crate::extension::{Extension, Values, load_plugin};
+    use crate::extension::{Extension, Values, add_nodes};
 
     /// The example in C, compiled and loaded the way users' plugins are.
     #[test]
@@ -210,8 +184,10 @@ mod tests {
             .unwrap();
         assert!(built.success());
 
-        load_plugin(&dir).unwrap();
-        load_plugin(&dir).unwrap();
+        let load = |dir: &Path| loader::load(dir).and_then(add_nodes);
+        load(&dir).unwrap();
+        load(&dir).unwrap();
+        assert!(loader::is_in_memory(dir.file_name().unwrap().to_str().unwrap()));
         let gain = Extension::find("example_gain").unwrap();
         assert_eq!(gain.name, "Усиление");
         assert_eq!(gain.params[0].control, Control::Range { min: -20.0, max: 20.0, step: 1.0, unit: "дБ" });
@@ -234,10 +210,10 @@ mod tests {
         let copy = dir.with_extension("copy");
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::copy(dir.join(PLUGIN_FILE), copy.join(PLUGIN_FILE)).unwrap();
-        assert!(load_plugin(&copy).unwrap_err().contains("занят"));
+        assert!(load(&copy).unwrap_err().contains("занят"));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&copy).unwrap();
-        assert!(load_plugin(&dir.with_extension("none")).is_err());
+        assert!(load(&dir.with_extension("none")).is_err());
     }
 
     /// Fails in the way its parameter asks for.

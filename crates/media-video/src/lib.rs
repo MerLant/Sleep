@@ -1,20 +1,21 @@
-//! H.264 encoding and decoding behind one small interface.
+//! Screen capture, and H.264 encoding and decoding, behind one small interface.
 //!
-//! The codecs themselves are plugins, which bring an encoder, a decoder or both
-//! through `sleep_codec.h`; without one there is no video.
+//! All of it is done by plugins, which bring a [`capture`], an encoder, a decoder
+//! or several of them through `sleep_plugin.h`; without them there is no video.
 //!
 //! A decoder draws its pictures itself, in a [`View`] that is part of the
 //! client's window, or hands them over in memory where that is not possible.
 //!
 //! Streams are Annex B, and use the BT.601 matrix.
 
+pub mod capture;
+mod codec;
 mod frame;
-mod host;
 
 use std::sync::Arc;
 
+pub use codec::{Codec, Decoder, Encoder, Output, View};
 pub use frame::Frame;
-pub use host::{Codec, Decoder, Encoder, Output, View, load_plugin};
 pub use sleep_plugin::codec::EncoderConfig;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +24,13 @@ pub enum VideoError {
     Codec(String),
     #[error("malformed frame: {0}")]
     BadFrame(&'static str),
+}
+
+/// What a plugin says when it fails.
+impl From<String> for VideoError {
+    fn from(message: String) -> Self {
+        Self::Codec(message)
+    }
 }
 
 #[derive(Debug, Clone)]

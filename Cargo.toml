@@ -21,7 +21,6 @@ sleep-media-core = { path = "crates/media-core" }
 sleep-media-sfu = { path = "crates/media-sfu" }
 sleep-media-audio = { path = "crates/media-audio" }
 sleep-media-video = { path = "crates/media-video" }
-sleep-media-capture = { path = "crates/media-capture" }
 sleep-ui = { path = "crates/ui" }
 
 anyhow = "1"
@@ -30,6 +29,7 @@ axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 cpal = "0.18"
 dashmap = "6"
+cbindgen = { version = "0.29", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 futures-util = "0.3"

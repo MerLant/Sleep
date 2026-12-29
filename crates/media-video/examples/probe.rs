@@ -1,6 +1,6 @@
 //! Lists what a plugin can capture, then captures and encodes one source for
 //! some seconds and reports the frame rate and the load.
-//! `cargo run --release -p sleep-media-capture --example probe -- <plugin folder>... [part of a title] [seconds]`
+//! `cargo run --release -p sleep-media-video --example probe -- <plugin folder>... [part of a title] [seconds]`
 //!
 //! One of the plugins has to capture the screen, one to encode.
 
@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use sleep_media_capture::{Capture, Event, available, load_plugin, sources};
+use sleep_media_video::capture::{Capture, Event, available, fit, sources};
 use sleep_media_video::{Codec, Encoder, EncoderConfig, suggested_bitrate};
+use sleep_plugin::loader;
 
 /// Time all threads of this process have spent on a CPU.
 #[cfg(unix)]
@@ -37,10 +38,7 @@ fn main() -> Result<(), String> {
     let seconds = rest.next().and_then(|s| s.parse().ok()).unwrap_or(5);
     let mut names = vec![];
     for folder in folders {
-        if !(load_plugin(folder)? | sleep_media_video::load_plugin(folder)?) {
-            return Err(format!("{} neither captures the screen nor has a codec", folder.display()));
-        }
-        names.extend(folder.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+        names.push(loader::load(folder)?.folder.clone());
     }
     if !available(&names) {
         return Err("usage: probe <plugin folder>... [part of a title] [seconds]".into());
@@ -67,7 +65,7 @@ fn main() -> Result<(), String> {
         let size = frame.size();
         if encoder.as_ref().is_none_or(|(_, s)| *s != size) {
             println!("{:?}: {}x{}", start.elapsed(), size.0, size.1);
-            let (width, height) = sleep_media_capture::fit(size.0, size.1, limits.0, limits.1);
+            let (width, height) = fit(size.0, size.1, limits.0, limits.1);
             let config = EncoderConfig { width, height, fps, bitrate: suggested_bitrate(width, height, fps) };
             let bytes = bytes.clone();
             let opened = Encoder::new(codec, config, move |p| {

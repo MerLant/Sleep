@@ -3,12 +3,15 @@
 //!
 //! The client's own nodes implement [`Node`] directly. A plugin written in
 //! Rust implements the same trait and calls [`export_plugins!`], which wraps
-//! it in the C interface of `include/sleep_plugin.h`. Plugins that capture the
+//! it in the C interface of [`raw`]. Plugins that capture the
 //! screen are described in [`screen`], video codecs in [`codec`].
 
 pub mod codec;
+mod export;
 pub mod filter;
 pub mod host;
+#[cfg(feature = "loader")]
+pub mod loader;
 pub mod raw;
 pub mod screen;
 
@@ -19,26 +22,29 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHUNK: usize = 480;
 pub const MAX_CHANNELS: usize = 2;
 
-/// 10 ms of a track, the microphone or a received voice. Channels are kept apart, not
-/// interleaved; beyond `channels` they mean nothing.
+/// 10 ms of a track, the microphone or a received voice. Channels are kept
+/// apart, not interleaved; beyond `channels` they mean nothing.
 #[repr(C)]
 #[derive(Clone)]
 pub struct Block {
+    /// Changed in place, nominally -1 to 1.
     pub samples: [[f32; CHUNK]; MAX_CHANNELS],
-    /// Sound for the user's own speakers; see [`Block::MONITOR`].
+    /// Sound for the user's own speakers: add to it, and set the monitor flag.
     pub monitor: [[f32; CHUNK]; MAX_CHANNELS],
     /// 1 or 2, never more than the plugin's `max_channels`. Not for nodes to
     /// change.
     pub channels: u32,
-    /// Probability that somebody speaks in this track.
+    /// Probability that somebody speaks in this track, 0 to 1.
     pub speech: f32,
-    /// They matter for the microphone only; a received voice is just played.
+    /// Active, monitor, music. They matter for the microphone only; a received
+    /// voice is just played.
     pub flags: u32,
 }
 
 impl Block {
     /// The block will be sent. The gate clears it while nobody speaks. A node
-    /// that sets it must overwrite `samples` if it was clear.
+    /// that sets it where it was clear must overwrite `samples`: they still
+    /// hold what the gate stopped.
     pub const ACTIVE: u32 = 1;
     /// `monitor` holds something.
     pub const MONITOR: u32 = 2;

@@ -45,7 +45,7 @@ scripts/bundle-macos.sh
 | `crates/media-core` | Настройка str0m, UDP, TURN, клиентская сторона WebRTC |
 | `crates/media-sfu` | Пересылка кадров между участниками |
 | `crates/media-audio` | cpal, узлы (RNNoise, gate, эквалайзер, плагины), Opus, джиттер-буфер |
-| `crates/plugin` | API плагинов: звук (`Node`), захват экрана (`screen`) и видеокодек (`codec`), заголовки для C |
+| `crates/plugin` | API плагинов: звук (`Node`), захват экрана (`screen`) и видеокодек (`codec`), их загрузка (`loader`), заголовок для C |
 | `crates/plugin-package` | Файл `.sleepplugin`: упаковка, проверка, распаковка |
 | `apps/plugin-tool` | Команда `cargo plugin`: сборка плагинов в один файл |
 | `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
@@ -55,8 +55,7 @@ scripts/bundle-macos.sh
 | `plugins/pinray` | Плагин: захват экрана для любой системы, через память CPU |
 | `plugins/videotoolbox` | Плагин: аппаратный H.264 на macOS |
 | `plugins/openh264` | Плагин: программный H.264 для любой системы |
-| `crates/media-video` | Загрузка плагинов с видеокодеками |
-| `crates/media-capture` | Загрузка плагинов захвата экрана |
+| `crates/media-video` | Захват экрана и видеокодеки: клиентская сторона плагинов |
 | `crates/ui` | Палитра и элементы интерфейса |
 
 Решения, которые не видны из кода сразу:
@@ -101,7 +100,7 @@ cargo run --release -p sleep-desktop --features aec
 
 Формат кадров согласуется при запуске захвата: клиент перечисляет, что умеет читать кодировщик, а плагин захвата выбирает. С VideoToolbox система сама уменьшает кадр до нужного размера и переводит в NV12, а кодировщик читает его прямо из видеопамяти. OpenH264 получает BGRA в обычной памяти.
 
-Свой плагин можно написать на Rust ([`plugins/pinray`](plugins/pinray/src/lib.rs)) или на C, C++, Swift: [`sleep_screen.h`](crates/plugin/include/sleep_screen.h). Свой кодек — так же: [`plugins/videotoolbox`](plugins/videotoolbox/src/lib.rs), [`sleep_codec.h`](crates/plugin/include/sleep_codec.h).
+Свой плагин можно написать на Rust ([`plugins/pinray`](plugins/pinray/src/lib.rs)) или на C, C++, Swift: [`sleep_plugin.h`](crates/plugin/include/sleep_plugin.h). Свой кодек — так же, пример на Rust: [`plugins/videotoolbox`](plugins/videotoolbox/src/lib.rs).
 
 Проверить кодек без сервера: пример показывает тестовое видео через плагин или из памяти и меняет размер на ходу (параметры описаны в [`player.rs`](apps/desktop/examples/player.rs)):
 
@@ -112,7 +111,7 @@ cargo run --release -p sleep-desktop --example player -- target/plugins/videotoo
 Частота кадров и нагрузка захвата вместе с кодированием:
 
 ```bash
-cargo run --release -p sleep-media-capture --example probe -- target/plugins/screencapturekit target/plugins/videotoolbox
+cargo run --release -p sleep-media-video --example probe -- target/plugins/screencapturekit target/plugins/videotoolbox
 ```
 
 ### Звук: узлы и плагины
@@ -191,6 +190,12 @@ common/                     файлы для всех систем, необя�
 
 ```bash
 cargo test --workspace
+```
+
+Заголовок для C создаётся из типов в `crates/plugin/src`. Если они изменились, его обновляет команда:
+
+```bash
+UPDATE_HEADER=1 cargo test -p sleep-plugin --test header
 ```
 
 Скорость VideoToolbox в 4K:

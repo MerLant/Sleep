@@ -12,8 +12,8 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{Extension, Track};
-use sleep_media_capture::{Source, Target};
 use sleep_media_core::{PeerEvent, local_ip_towards};
+use sleep_media_video::capture::{Source, Target};
 use sleep_media_video::{Codec, View};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -415,7 +415,7 @@ impl Actor {
                 let (updates, plugins) = (self.updates.clone(), self.settings.plugins.clone());
                 // Slow on macOS, and may show the permission prompt.
                 tokio::task::spawn_blocking(move || {
-                    let _ = updates.send(match sleep_media_capture::sources(&plugins) {
+                    let _ = updates.send(match sleep_media_video::capture::sources(&plugins) {
                         Ok(list) => Update::Sources(list),
                         Err(e) => Update::Notice(format!("Нет доступа к захвату экрана: {e}")),
                     });

@@ -6,7 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-libloading.workspace = true
-sleep-plugin.workspace = true
+sleep-plugin = { workspace = true, features = ["loader"] }
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

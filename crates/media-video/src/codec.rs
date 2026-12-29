@@ -1,75 +1,36 @@
-//! The choice of a codec, and the client's side of `sleep_codec.h`.
+//! The choice of a codec, and the client's side of `sleep_plugin.h`.
 
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::Arc;
 
-use libloading::Library;
-use sleep_plugin::codec::{self, EncoderConfig, RawCodec, RawDecoderEvents, RawPacket};
-use sleep_plugin::host::{ErrorBuffer, PLUGIN_FILE, check_version, slice};
+use sleep_plugin::codec::{EncoderConfig, RawCodec, RawDecoderEvents, RawPacket};
+use sleep_plugin::host::{self, Callback, slice};
+use sleep_plugin::loader::{Exports, Plugin, loaded};
 use sleep_plugin::screen;
 use tracing::warn;
 
 use crate::{Frame, Packet, VideoError};
 
-struct Plugin {
-    folder: String,
-    raw: &'static RawCodec,
-}
-
-/// Plugins stay loaded until the client exits.
-static LOADED: RwLock<Vec<&'static Plugin>> = RwLock::new(vec![]);
-
-/// Loads the plugin in `directory` into this process, which runs its code with
-/// all of our rights. Returns whether it has a video codec.
-pub fn load_plugin(directory: &Path) -> Result<bool, String> {
-    let folder = directory.file_name().and_then(|n| n.to_str()).ok_or("непонятное имя папки")?;
-    let mut loaded = LOADED.write().unwrap_or_else(PoisonError::into_inner);
-    if loaded.iter().any(|p| p.folder == folder) {
-        return Ok(true);
-    }
-    // SAFETY: this runs foreign code; the user has agreed to that.
-    let library = unsafe { Library::new(directory.join(PLUGIN_FILE)) }.map_err(|e| e.to_string())?;
-    // Leaked: its code is used until the client exits.
-    let library: &'static Library = Box::leak(Box::new(library));
-    // SAFETY: the types are those of sleep_codec.h, and what is returned
-    // stays valid forever, as it requires.
-    let raw = unsafe {
-        let Ok(entry) = library.get::<codec::Entry>(codec::ENTRY.as_bytes()) else { return Ok(false) };
-        entry().as_ref().ok_or("плагин ничего не описал")?
-    };
-    loaded.push(check(folder, raw)?);
-    Ok(true)
-}
-
-fn check(folder: &str, raw: &'static RawCodec) -> Result<&'static Plugin, String> {
-    check_version(raw.abi_version)?;
-    let encodes = raw.open_encoder.is_some();
-    let encoder = raw.encode.is_some() && raw.set_bitrate.is_some() && raw.close_encoder.is_some();
-    let formats = !raw.formats.is_null() && raw.format_count > 0;
-    let decodes = raw.open_decoder.is_some();
-    let decoder = raw.decode.is_some() && raw.close_decoder.is_some();
-    let view = raw.open_view.is_none() || raw.close_view.is_some();
-    if !(encodes || decodes) || encodes && !(encoder && formats) || decodes && !decoder || !view {
-        return Err("в плагине нет обязательных функций".into());
-    }
-    Ok(Box::leak(Box::new(Plugin { folder: folder.into(), raw })))
-}
-
 /// The codec of a plugin.
 #[derive(Clone, Copy)]
-pub struct Codec(&'static Plugin);
+pub struct Codec {
+    plugin: &'static Plugin,
+    raw: &'static RawCodec,
+}
 
 /// Of these plugins, given by folder in the order they were switched on, the
 /// last one that fits: what the user has just added is what they want.
 fn choose(folders: &[String], fits: impl Fn(&RawCodec) -> bool) -> Option<Codec> {
-    let loaded = LOADED.read().unwrap_or_else(PoisonError::into_inner);
-    let find = |folder: &String| loaded.iter().find(|p| p.folder == *folder && fits(p.raw));
-    folders.iter().rev().find_map(find).map(|p| Codec(p))
+    loaded(folders).into_iter().rev().filter_map(Codec::of).find(|c| fits(c.raw))
 }
 
 impl Codec {
+    fn of(plugin: &'static Plugin) -> Option<Self> {
+        Some(Self { plugin, raw: plugin.exports.codec? })
+    }
+
     pub fn for_encoding(folders: &[String]) -> Option<Self> {
         choose(folders, |raw| raw.open_encoder.is_some())
     }
@@ -80,31 +41,28 @@ impl Codec {
 
     /// A codec that is linked in, for the tests of a plugin.
     pub fn from_raw(name: &str, raw: &'static RawCodec) -> Result<Self, String> {
-        check(name, raw).map(Self)
+        let plugin = Plugin::new(Path::new(name), Exports { codec: Some(raw), ..Exports::default() })?;
+        Ok(Self { plugin, raw })
     }
 
     /// Folder name of the plugin.
     pub fn plugin(self) -> &'static str {
-        &self.0.folder
+        &self.plugin.folder
     }
 
     /// The kinds of frames its encoder takes, best first.
     pub fn formats(self) -> &'static [u32] {
         // SAFETY: the interface promises that the list lives forever.
-        unsafe { slice(self.0.raw.formats, self.0.raw.format_count) }
+        unsafe { slice(self.raw.formats, self.raw.format_count) }
     }
 
     /// Opens a view that a decoder can draw in, if the plugin has such a thing.
     /// Main thread only.
     pub fn open_view(self) -> Result<Option<View>, VideoError> {
-        let Some(open) = self.0.raw.open_view else { return Ok(None) };
-        let (mut platform, mut error) = (std::ptr::null_mut(), ErrorBuffer::default());
-        let size = error.size();
+        let Some(open) = self.raw.open_view else { return Ok(None) };
+        let mut platform = std::ptr::null_mut();
         // SAFETY: valid arguments, on the main thread.
-        let view = unsafe { open(&mut platform, error.pointer(), size) };
-        if view.is_null() {
-            return Err(VideoError::Codec(error.message()));
-        }
+        let view = host::open(|error, size| unsafe { open(&mut platform, error, size) })?;
         // Closes it if the platform's part is missing.
         let view = View { codec: self, view, platform };
         Ok((!platform.is_null()).then_some(view))
@@ -132,23 +90,22 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        if let Some(close) = self.codec.0.raw.close_view {
+        if let Some(close) = self.codec.raw.close_view {
             // SAFETY: decoders hold a reference, so none uses it any more.
             unsafe { close(self.view) }
         }
     }
 }
 
-type OnPacket = Mutex<Box<dyn FnMut(Packet) + Send>>;
-
 pub struct Encoder {
     codec: Codec,
     encoder: *mut c_void,
-    on_packet: *mut OnPacket,
+    /// Outlives the encoder, which `drop` closes first.
+    _on_packet: Callback<Packet>,
 }
 
-// SAFETY: the interface has no thread requirements, `&mut self` serialises our
-// calls, and the callback is behind a mutex.
+// SAFETY: the interface has no thread requirements, and `&mut self` serialises
+// our calls.
 unsafe impl Send for Encoder {}
 
 impl Encoder {
@@ -158,24 +115,17 @@ impl Encoder {
         config: EncoderConfig,
         on_packet: impl FnMut(Packet) + Send + 'static,
     ) -> Result<Self, VideoError> {
-        let open = codec.0.raw.open_encoder.ok_or_else(missing)?;
-        let on_packet: *mut OnPacket = Box::into_raw(Box::new(Mutex::new(Box::new(on_packet))));
-        let mut error = ErrorBuffer::default();
-        let size = error.size();
+        let open = codec.raw.open_encoder.ok_or_else(missing)?;
+        let on_packet = Callback::new(on_packet);
         // SAFETY: valid arguments; `on_packet` lives until the encoder is closed.
-        let encoder = unsafe { open(&config, packet, on_packet.cast(), error.pointer(), size) };
-        if encoder.is_null() {
-            // SAFETY: there is no encoder that could use it.
-            drop(unsafe { Box::from_raw(on_packet) });
-            return Err(VideoError::Codec(error.message()));
-        }
-        Ok(Self { codec, encoder, on_packet })
+        let encoder = host::open(|error, size| unsafe { open(&config, packet, on_packet.context(), error, size) })?;
+        Ok(Self { codec, encoder, _on_packet: on_packet })
     }
 
     /// Queues a frame of one of the codec's [formats](Codec::formats); the
     /// packet arrives through the callback.
     pub fn encode(&mut self, frame: &Frame, time: u64, keyframe: bool) -> Result<(), VideoError> {
-        let encode = self.codec.0.raw.encode.ok_or_else(missing)?;
+        let encode = self.codec.raw.encode.ok_or_else(missing)?;
         // Before the plugin has to cope with something it did not ask for.
         if !self.codec.formats().contains(&frame.kind()) {
             return Err(VideoError::BadFrame("the encoder does not take this format"));
@@ -183,11 +133,14 @@ impl Encoder {
         // The plugin takes it over, and releases it.
         let frame = std::mem::ManuallyDrop::new(frame.share());
         // SAFETY: a live encoder and valid arguments.
-        call(|error, size| unsafe { encode(self.encoder, &raw const *frame, time, keyframe.into(), error, size) })
+        host::call(|error, size| unsafe {
+            encode(self.encoder, &raw const *frame, time, keyframe.into(), error, size)
+        })?;
+        Ok(())
     }
 
     pub fn set_bitrate(&mut self, bitrate: u32) {
-        if let Some(set) = self.codec.0.raw.set_bitrate {
+        if let Some(set) = self.codec.raw.set_bitrate {
             // SAFETY: a live encoder.
             unsafe { set(self.encoder, bitrate) }
         }
@@ -196,13 +149,9 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        // SAFETY: once it is closed the plugin sends nothing, so the callback
-        // can go.
-        unsafe {
-            if let Some(close) = self.codec.0.raw.close_encoder {
-                close(self.encoder);
-            }
-            drop(Box::from_raw(self.on_packet));
+        if let Some(close) = self.codec.raw.close_encoder {
+            // SAFETY: a live encoder that is not used again.
+            unsafe { close(self.encoder) }
         }
     }
 }
@@ -210,15 +159,14 @@ impl Drop for Encoder {
 unsafe extern "C" fn packet(context: *mut c_void, packet: *const RawPacket) {
     // SAFETY: `context` is the callback of a live encoder, and the packet is
     // valid during the call.
-    let (on_packet, packet, data) = unsafe {
-        let packet = &*packet;
-        if packet.data.is_null() || packet.size == 0 {
+    unsafe {
+        let RawPacket { time, keyframe, size, data } = packet.read();
+        if data.is_null() || size == 0 {
             return;
         }
-        (&*context.cast::<OnPacket>(), packet, std::slice::from_raw_parts(packet.data, packet.size as usize))
-    };
-    let packet = Packet { time: packet.time, keyframe: packet.keyframe != 0, data: data.into() };
-    (on_packet.lock().unwrap_or_else(PoisonError::into_inner))(packet);
+        let data = std::slice::from_raw_parts(data, size as usize).into();
+        Callback::send(context, Packet { time, keyframe: keyframe != 0, data });
+    }
 }
 
 /// What a decoder reports.
@@ -229,13 +177,11 @@ pub enum Output {
     Drawn { width: u32, height: u32 },
 }
 
-type OnOutput = Mutex<Box<dyn FnMut(Output) + Send>>;
-
 pub struct Decoder {
     codec: Codec,
     decoder: *mut c_void,
-    on_output: *mut OnOutput,
-    /// Closed after the decoder.
+    /// Both outlive the decoder, which `drop` closes first.
+    _on_output: Callback<Output>,
     _view: Option<Arc<View>>,
 }
 
@@ -250,59 +196,42 @@ impl Decoder {
         view: Option<Arc<View>>,
         on_output: impl FnMut(Output) + Send + 'static,
     ) -> Result<Self, VideoError> {
-        let open = codec.0.raw.open_decoder.ok_or_else(missing)?;
-        if view.as_ref().is_some_and(|v| !std::ptr::eq(v.codec.0.raw, codec.0.raw)) {
+        let open = codec.raw.open_decoder.ok_or_else(missing)?;
+        if view.as_ref().is_some_and(|v| !std::ptr::eq(v.codec.raw, codec.raw)) {
             return Err(VideoError::Codec("представление открыл другой плагин".into()));
         }
         let raw_view = view.as_ref().map_or(std::ptr::null_mut(), |v| v.view);
-        let on_output: *mut OnOutput = Box::into_raw(Box::new(Mutex::new(Box::new(on_output))));
-        let events = RawDecoderEvents { context: on_output.cast(), picture, drawn };
-        let mut error = ErrorBuffer::default();
-        let size = error.size();
+        let on_output = Callback::new(on_output);
+        let events = RawDecoderEvents { context: on_output.context(), picture, drawn };
         // SAFETY: valid arguments; `on_output` and the view live until the
         // decoder is closed.
-        let decoder = unsafe { open(raw_view, &events, error.pointer(), size) };
-        if decoder.is_null() {
-            // SAFETY: there is no decoder that could use it.
-            drop(unsafe { Box::from_raw(on_output) });
-            return Err(VideoError::Codec(error.message()));
-        }
-        Ok(Self { codec, decoder, on_output, _view: view })
+        let decoder = host::open(|error, size| unsafe { open(raw_view, &events, error, size) })?;
+        Ok(Self { codec, decoder, _on_output: on_output, _view: view })
     }
 
     /// Decodes one access unit. After an error, resume with a keyframe.
     pub fn decode(&mut self, data: &[u8], time: u64) -> Result<(), VideoError> {
-        let decode = self.codec.0.raw.decode.ok_or_else(missing)?;
+        let decode = self.codec.raw.decode.ok_or_else(missing)?;
         // SAFETY: a live decoder and valid arguments.
-        call(|error, size| unsafe { decode(self.decoder, data.as_ptr(), data.len() as u32, time, error, size) })
+        host::call(|error, size| unsafe { decode(self.decoder, data.as_ptr(), data.len() as u32, time, error, size) })?;
+        Ok(())
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        // SAFETY: as for `Encoder`.
-        unsafe {
-            if let Some(close) = self.codec.0.raw.close_decoder {
-                close(self.decoder);
-            }
-            drop(Box::from_raw(self.on_output));
+        if let Some(close) = self.codec.raw.close_decoder {
+            // SAFETY: a live decoder that is not used again.
+            unsafe { close(self.decoder) }
         }
     }
-}
-
-/// # Safety
-/// `context` must be the callback of a live decoder.
-unsafe fn report(context: *mut c_void, output: Output) {
-    // SAFETY: guaranteed by the caller.
-    let on_output = unsafe { &*context.cast::<OnOutput>() };
-    (on_output.lock().unwrap_or_else(PoisonError::into_inner))(output);
 }
 
 unsafe extern "C" fn picture(context: *mut c_void, picture: *const screen::Frame) {
     // SAFETY: `context` is ours, and the plugin hands over a valid frame.
     unsafe {
         match Frame::from_raw(picture.read()) {
-            Ok(p) if p.kind() == screen::BGRA => report(context, Output::Picture(p)),
+            Ok(p) if p.kind() == screen::BGRA => Callback::send(context, Output::Picture(p)),
             Ok(_) => warn!("skipping a picture that is not in memory"),
             Err(e) => warn!("skipping a picture: {e}"),
         }
@@ -311,17 +240,11 @@ unsafe extern "C" fn picture(context: *mut c_void, picture: *const screen::Frame
 
 unsafe extern "C" fn drawn(context: *mut c_void, width: u32, height: u32) {
     // SAFETY: `context` is ours.
-    unsafe { report(context, Output::Drawn { width, height }) }
+    unsafe { Callback::send(context, Output::Drawn { width, height }) }
 }
 
 fn missing() -> VideoError {
     VideoError::Codec("в плагине нет обязательных функций".into())
-}
-
-fn call(f: impl FnOnce(*mut std::ffi::c_char, u32) -> i32) -> Result<(), VideoError> {
-    let mut error = ErrorBuffer::default();
-    let size = error.size();
-    if f(error.pointer(), size) == 0 { Ok(()) } else { Err(VideoError::Codec(error.message())) }
 }
 
 #[cfg(test)]
@@ -329,7 +252,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
 
-    use sleep_plugin::codec::{Describe, Packets, Pictures, export};
+    use sleep_plugin::codec::{self, Describe, Packets, Pictures, export};
 
     use super::*;
 
@@ -460,7 +383,9 @@ mod tests {
 
     #[test]
     fn the_last_allowed_plugin_that_fits_is_chosen() {
-        LOADED.write().unwrap().extend([check("both", &RAW).unwrap(), check("viewer", &VIEWER).unwrap()]);
+        for (name, raw) in [("both", &RAW), ("viewer", &VIEWER)] {
+            sleep_plugin::loader::add(Codec::from_raw(name, raw).unwrap().plugin);
+        }
         let chosen = |folders: &[&str]| {
             let folders: Vec<_> = folders.iter().map(|f| (*f).to_owned()).collect();
             (Codec::for_encoding(&folders).map(Codec::plugin), Codec::for_decoding(&folders).map(Codec::plugin))

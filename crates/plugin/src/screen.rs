@@ -1,29 +1,36 @@
-//! Screen capture: `include/sleep_screen.h` in Rust, and the adapter from
-//! [`Screen`] to it. A plugin calls [`export_screen!`](crate::export_screen).
+//! Screen capture: its C interface, and the adapter from [`Screen`] to it. A plugin calls [`export_screen!`](crate::export_screen).
 
 use std::any::Any;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::raw::{ABI_VERSION, PANIC, report};
+use crate::export::{Gate, Running, code, guard};
+use crate::raw::ABI_VERSION;
 
 pub const ENTRY: &str = "sleep_plugin_screen";
 pub type Entry = unsafe extern "C" fn() -> *const RawScreen;
 
+/// The data of the frame are `height` rows of `stride` bytes: 8-bit B, G, R, A.
 pub const BGRA: u32 = 0;
+/// macOS: the data of the frame is a CVPixelBufferRef; `stride` is unused. Whoever
+/// retains it may read it even after the frame is released. Nothing is copied or
+/// converted if it is NV12 (420v) with the BT.601 matrix, and already fits the
+/// limits of the request.
 pub const PIXEL_BUFFER: u32 = 1;
 
 /// A picture, and the duty to release it.
 #[repr(C)]
 pub struct Frame {
+    /// BGRA or a pixel buffer.
     pub kind: u32,
     pub width: u32,
     pub height: u32,
     pub stride: u32,
+    /// Must not change until it is released.
     pub data: *const c_void,
     pub owner: *mut c_void,
-    pub release: Option<unsafe extern "C" fn(*mut c_void)>,
+    /// Called with `owner` once, from any thread, by whoever is done with `data`.
+    /// The client may keep a frame for as long as the screen is still.
+    pub release: Option<unsafe extern "C" fn(owner: *mut c_void)>,
 }
 
 // SAFETY: the interface requires that the data does not change, and that it
@@ -47,7 +54,7 @@ impl Frame {
     /// The rows of a BGRA frame, `stride` bytes each.
     ///
     /// # Safety
-    /// The frame must be as `sleep_screen.h` requires.
+    /// The fields must be as described above.
     pub unsafe fn pixels(&self) -> Option<&[u8]> {
         let size = self.stride as usize * self.height as usize;
         // SAFETY: guaranteed by the caller.
@@ -67,9 +74,14 @@ impl Drop for Frame {
 
 #[repr(C)]
 pub struct RawRequest {
+    /// The picture should fit into these, keep its proportions, and have even
+    /// sides.
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
+    /// The kinds of frames the client takes, best first. Use the first one you
+    /// can deliver, for the whole capture; if there is none, fail. Frames of any
+    /// other kind are dropped.
     pub format_count: u32,
     pub formats: *const u32,
 }
@@ -77,25 +89,41 @@ pub struct RawRequest {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RawEvents {
+    /// Pass it back.
     pub context: *mut c_void,
-    pub frame: unsafe extern "C" fn(*mut c_void, *const Frame),
-    pub ended: unsafe extern "C" fn(*mut c_void, *const c_char),
+    /// Hands a frame over, from any thread. Returns quickly. Do not repeat a
+    /// picture that has not changed.
+    pub frame: unsafe extern "C" fn(context: *mut c_void, frame: *const Frame),
+    /// Capture ended by itself, say because the window was closed.
+    pub ended: unsafe extern "C" fn(context: *mut c_void, reason: *const c_char),
 }
 
-// SAFETY: the interface allows events from any thread.
-unsafe impl Send for RawEvents {}
-unsafe impl Sync for RawEvents {}
+/// Adds something that can be shown to a list. `id` is what `start` gets.
+pub type Add = unsafe extern "C" fn(context: *mut c_void, id: *const c_char, title: *const c_char);
 
-pub type Add = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
-
+/// What `sleep_plugin_screen()` returns. The plugin only delivers pictures; the
+/// client has them encoded, and sends them.
 #[repr(C)]
 pub struct RawScreen {
     pub abi_version: u32,
-    pub list: Option<unsafe extern "C" fn(Add, *mut c_void, *mut c_char, u32) -> i32>,
+    /// Calls `add` for everything that can be shown, screens first. Returns 0, or
+    /// anything else with a message in `error`. Runs on any thread, may be slow
+    /// and may ask the user for permission.
+    pub list: Option<unsafe extern "C" fn(add: Add, context: *mut c_void, error: *mut c_char, error_size: u32) -> i32>,
+    /// Starts a capture, or returns null with a message in `error`. `request` and
+    /// `events` are valid during the call: copy them. Several captures may exist
+    /// at once.
     pub start: Option<
-        unsafe extern "C" fn(*const c_char, *const RawRequest, *const RawEvents, *mut c_char, u32) -> *mut c_void,
+        unsafe extern "C" fn(
+            id: *const c_char,
+            request: *const RawRequest,
+            events: *const RawEvents,
+            error: *mut c_char,
+            error_size: u32,
+        ) -> *mut c_void,
     >,
-    pub stop: Option<unsafe extern "C" fn(*mut c_void)>,
+    /// Must not return while an event is being sent, nor send any afterwards.
+    pub stop: Option<unsafe extern "C" fn(capture: *mut c_void)>,
 }
 
 /// Something that can be shown: a screen or a window.
@@ -137,28 +165,20 @@ pub fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u3
 /// Takes the frames of one capture, from any thread. Silent once the capture
 /// has been stopped.
 #[derive(Clone)]
-pub struct Sink(Arc<RwLock<Option<RawEvents>>>);
+pub struct Sink(Gate<RawEvents>);
 
 impl Sink {
     pub fn frame(&self, frame: Frame) {
-        if let Some(events) = &*self.0.read().unwrap_or_else(PoisonError::into_inner) {
-            // SAFETY: the client's functions, valid until `close`. The client
-            // takes the frame over.
-            unsafe { (events.frame)(events.context, &raw const *std::mem::ManuallyDrop::new(frame)) }
-        }
+        // SAFETY: the client's function, valid until the gate is closed. The
+        // client takes the frame over.
+        self.0.call(|e| unsafe { (e.frame)(e.context, &raw const *std::mem::ManuallyDrop::new(frame)) });
     }
 
     /// Capture ended by itself.
     pub fn ended(&self, reason: &str) {
         let reason = CString::new(reason.replace('\0', "")).unwrap_or_default();
-        if let Some(events) = &*self.0.read().unwrap_or_else(PoisonError::into_inner) {
-            // SAFETY: as above.
-            unsafe { (events.ended)(events.context, reason.as_ptr()) }
-        }
-    }
-
-    fn close(&self) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = None;
+        // SAFETY: as above.
+        self.0.call(|e| unsafe { (e.ended)(e.context, reason.as_ptr()) });
     }
 }
 
@@ -195,34 +215,19 @@ pub const fn export<T: Describe>() -> RawScreen {
     RawScreen { abi_version: ABI_VERSION, list: Some(list::<T>), start: Some(start::<T>), stop: Some(stop) }
 }
 
-/// # Safety
-/// `data` must be null or point to `count` values.
-pub(crate) unsafe fn copy<T: Copy>(data: *const T, count: u32) -> Vec<T> {
-    // SAFETY: guaranteed by the caller.
-    if data.is_null() { vec![] } else { unsafe { std::slice::from_raw_parts(data, count as usize) }.to_vec() }
-}
-
-struct Running {
-    capture: Option<Box<dyn Any + Send>>,
-    sink: Sink,
-}
+type RunningCapture = Running<dyn Any + Send, RawEvents>;
 
 unsafe extern "C" fn list<T: Describe>(add: Add, context: *mut c_void, error: *mut c_char, size: u32) -> i32 {
-    match catch_unwind(|| (T::SCREEN.sources)()).unwrap_or_else(|_| Err(PANIC.into())) {
-        Ok(sources) => {
+    // SAFETY: the client's buffer, and its function during its call.
+    unsafe {
+        let sources = guard(error, size, || (T::SCREEN.sources)());
+        code(sources.map(|sources| {
             for source in sources {
                 if let (Ok(id), Ok(title)) = (CString::new(source.id), CString::new(source.title)) {
-                    // SAFETY: the client's function, during its call.
-                    unsafe { add(context, id.as_ptr(), title.as_ptr()) }
+                    add(context, id.as_ptr(), title.as_ptr());
                 }
             }
-            0
-        }
-        Err(e) => {
-            // SAFETY: the client's buffer.
-            unsafe { report(&e, error, size) };
-            1
-        }
+        }))
     }
 }
 
@@ -233,33 +238,22 @@ unsafe extern "C" fn start<T: Describe>(
     error: *mut c_char,
     size: u32,
 ) -> *mut c_void {
-    // SAFETY: all of them are valid during the call.
-    let (source, request, formats, events) = unsafe {
-        let request = &*request;
-        let formats = copy(request.formats, request.format_count);
-        (CStr::from_ptr(source).to_string_lossy().into_owned(), request, formats, *events)
-    };
-    let sink = Sink(Arc::new(RwLock::new(Some(events))));
-    let request =
-        Request { source, max_width: request.max_width, max_height: request.max_height, fps: request.fps, formats };
-    let given = sink.clone();
-    match catch_unwind(AssertUnwindSafe(|| (T::SCREEN.start)(request, given))).unwrap_or_else(|_| Err(PANIC.into())) {
-        Ok(capture) => Box::into_raw(Box::new(Running { capture: Some(capture), sink })).cast(),
-        Err(e) => {
-            sink.close();
-            // SAFETY: the client's buffer.
-            unsafe { report(&e, error, size) };
-            std::ptr::null_mut()
-        }
+    // SAFETY: the client's arguments, valid during the call.
+    unsafe {
+        let RawRequest { max_width, max_height, fps, format_count, formats } = request.read();
+        let formats =
+            if formats.is_null() { &[] } else { std::slice::from_raw_parts(formats, format_count as usize) }.to_vec();
+        let source = CStr::from_ptr(source).to_string_lossy().into_owned();
+        let request = Request { source, max_width, max_height, fps, formats };
+        let gate = Gate::new(events.read());
+        let sink = Sink(gate.clone());
+        RunningCapture::open(gate, error, size, || (T::SCREEN.start)(request, sink))
     }
 }
 
 unsafe extern "C" fn stop(capture: *mut c_void) {
     // SAFETY: comes from `start` and is not used again.
-    let mut running = unsafe { Box::from_raw(capture.cast::<Running>()) };
-    // Waits for an event that is being sent; whatever comes later is dropped.
-    running.sink.close();
-    let _ = catch_unwind(AssertUnwindSafe(|| drop(running.capture.take())));
+    unsafe { RunningCapture::close(capture) }
 }
 
 #[cfg(test)]

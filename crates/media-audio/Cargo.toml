@@ -12,10 +12,9 @@ aec = ["dep:webrtc-audio-processing"]
 
 [dependencies]
 cpal.workspace = true
-libloading.workspace = true
 nnnoiseless.workspace = true
 opus.workspace = true
-sleep-plugin.workspace = true
+sleep-plugin = { workspace = true, features = ["loader"] }
 rtrb.workspace = true
 rubato.workspace = true
 thiserror.workspace = true

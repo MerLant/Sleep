@@ -22,9 +22,8 @@ async fn main() -> Result<()> {
     let [_, server, token, plugin, rest @ ..] = args.as_slice() else {
         bail!("usage: bot <host:port> <token> <codec plugin folder> [seconds]")
     };
-    let plugin = Path::new(plugin);
-    sleep_media_video::load_plugin(plugin).map_err(|e| anyhow!(e))?;
-    let folders = [plugin.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned()];
+    let plugin = sleep_plugin::loader::load(Path::new(plugin)).map_err(|e| anyhow!(e))?;
+    let folders = [plugin.folder.clone()];
     let encoding = Codec::for_encoding(&folders).context("the plugin does not encode video")?;
     let decoding = Codec::for_decoding(&folders).context("the plugin does not decode video")?;
     let seconds = rest.first().map_or(Ok(3600), |s| s.parse())?;

@@ -23,7 +23,7 @@ impl Frame {
     /// Checks what can be checked of a frame that a plugin hands over.
     ///
     /// # Safety
-    /// The frame must be as `sleep_screen.h` requires.
+    /// The frame must be as `sleep_plugin.h` requires.
     pub unsafe fn from_raw(frame: screen::Frame) -> Result<Self, VideoError> {
         if frame.data.is_null() {
             return Err(VideoError::BadFrame("no data"));

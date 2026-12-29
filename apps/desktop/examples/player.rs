@@ -258,8 +258,7 @@ impl Render for Player {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let folder = Path::new(args.first().context("usage: player <codec plugin folder> [option]...")?);
-    sleep_media_video::load_plugin(folder).map_err(|e| anyhow!(e))?;
-    let folders = [folder.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned()];
+    let folders = [sleep_plugin::loader::load(folder).map_err(|e| anyhow!(e))?.folder.clone()];
     let codec = Codec::for_decoding(&folders).context("the plugin does not decode video")?;
     let encoding = Codec::for_encoding(&folders).context("the plugin does not encode video")?;
     let has = |name: &str| args.iter().any(|a| a == name);

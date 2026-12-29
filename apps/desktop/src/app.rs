@@ -16,7 +16,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use sleep_media_audio::{Extension, Param, Track};
-use sleep_media_capture::{Source, Target};
+use sleep_media_video::capture::{Source, Target};
 use sleep_media_video::{Codec, Frame, View};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -565,7 +565,7 @@ impl AppView {
     /// What plugins are needed for before the screen can be shown.
     fn missing_for_sharing(&self) -> Vec<&'static str> {
         let allowed = &self.settings.plugins;
-        let capture = (!sleep_media_capture::available(allowed)).then_some(plugins::CAPTURE);
+        let capture = (!sleep_media_video::capture::available(allowed)).then_some(plugins::CAPTURE);
         capture.into_iter().chain(Codec::for_encoding(allowed).is_none().then_some(plugins::CODEC)).collect()
     }
 

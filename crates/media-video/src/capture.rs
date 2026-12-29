@@ -1,60 +1,20 @@
-//! Screen capture through plugins: the client's side of `sleep_screen.h`.
+//! Screen capture through plugins: the client's side of `sleep_plugin.h`.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::Path;
-use std::sync::{Mutex, PoisonError, RwLock};
 
-use libloading::Library;
-use sleep_media_video::Frame;
-pub use sleep_plugin::host::PLUGIN_FILE;
-use sleep_plugin::host::{ErrorBuffer, check_version};
+use sleep_plugin::host::{self, Callback};
+use sleep_plugin::loader::{Plugin, loaded};
 pub use sleep_plugin::screen::fit;
 use sleep_plugin::screen::{self, RawEvents, RawRequest, RawScreen};
 use tracing::warn;
 
-struct Plugin {
-    folder: String,
-    raw: &'static RawScreen,
-}
-
-/// Plugins stay loaded until the client exits.
-static LOADED: RwLock<Vec<&'static Plugin>> = RwLock::new(vec![]);
-
-/// Loads the plugin in `directory` into this process, which runs its code with
-/// all of our rights. Returns whether it can capture the screen.
-pub fn load_plugin(directory: &Path) -> Result<bool, String> {
-    let folder = directory.file_name().and_then(|n| n.to_str()).ok_or("непонятное имя папки")?;
-    let mut loaded = LOADED.write().unwrap_or_else(PoisonError::into_inner);
-    if loaded.iter().any(|p| p.folder == folder) {
-        return Ok(true);
-    }
-    // SAFETY: this runs foreign code; the user has agreed to that.
-    let library = unsafe { Library::new(directory.join(PLUGIN_FILE)) }.map_err(|e| e.to_string())?;
-    // Leaked: its code is used until the client exits.
-    let library: &'static Library = Box::leak(Box::new(library));
-    // SAFETY: the types are those of sleep_screen.h, and what is returned
-    // stays valid forever, as it requires.
-    let raw = unsafe {
-        let Ok(entry) = library.get::<screen::Entry>(screen::ENTRY.as_bytes()) else { return Ok(false) };
-        entry().as_ref().ok_or("плагин ничего не описал")?
-    };
-    register(&mut loaded, folder, raw)?;
-    Ok(true)
-}
-
-fn register(loaded: &mut Vec<&'static Plugin>, folder: &str, raw: &'static RawScreen) -> Result<(), String> {
-    check_version(raw.abi_version)?;
-    if raw.list.is_none() || raw.start.is_none() || raw.stop.is_none() {
-        return Err("в плагине нет обязательных функций".into());
-    }
-    loaded.push(Box::leak(Box::new(Plugin { folder: folder.into(), raw })));
-    Ok(())
-}
+use crate::Frame;
 
 /// Something a plugin can capture.
 #[derive(Clone)]
 pub struct Target {
     plugin: &'static Plugin,
+    raw: &'static RawScreen,
     id: String,
 }
 
@@ -73,7 +33,7 @@ pub struct Source {
 
 /// Whether one of these plugins, given by folder, can capture the screen.
 pub fn available(folders: &[String]) -> bool {
-    LOADED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|p| folders.contains(&p.folder))
+    loaded(folders).iter().any(|p| p.exports.screen.is_some())
 }
 
 /// Everything these plugins can show. Slow, and may ask for permission.
@@ -88,18 +48,14 @@ pub fn sources(folders: &[String]) -> Result<Vec<Source>, String> {
             (*context.cast::<Vec<(String, String)>>()).push((text(id), text(title)));
         }
     }
-    let plugins: Vec<_> = LOADED.read().unwrap_or_else(PoisonError::into_inner).clone();
     let mut sources = vec![];
-    for plugin in plugins.into_iter().filter(|p| folders.contains(&p.folder)) {
-        let Some(list) = plugin.raw.list else { continue };
+    for plugin in loaded(folders) {
+        let Some(raw) = plugin.exports.screen else { continue };
+        let Some(list) = raw.list else { continue };
         let mut found: Vec<(String, String)> = vec![];
-        let mut error = ErrorBuffer::default();
-        let size = error.size();
         // SAFETY: valid arguments; `add` is used during the call only.
-        if unsafe { list(add, (&raw mut found).cast(), error.pointer(), size) } != 0 {
-            return Err(error.message());
-        }
-        sources.extend(found.into_iter().map(|(id, title)| Source { target: Target { plugin, id }, title }));
+        host::call(|error, size| unsafe { list(add, (&raw mut found).cast(), error, size) })?;
+        sources.extend(found.into_iter().map(|(id, title)| Source { target: Target { plugin, raw, id }, title }));
     }
     Ok(sources)
 }
@@ -110,39 +66,37 @@ pub enum Event {
     Ended(String),
 }
 
-struct Receiver {
-    formats: Vec<u32>,
-    on_event: Mutex<Box<dyn FnMut(Event) + Send>>,
-}
-
 /// A running capture; dropping it stops the plugin and waits for it.
 pub struct Capture {
-    plugin: &'static Plugin,
+    raw: &'static RawScreen,
     capture: *mut c_void,
-    receiver: *mut Receiver,
+    /// Outlives the capture, which `drop` stops first.
+    _on_event: Callback<Event>,
 }
 
-// SAFETY: the interface has no thread requirements, and the callback is
-// behind a mutex.
+// SAFETY: the interface has no thread requirements.
 unsafe impl Send for Capture {}
 
 impl Capture {
     /// `on_event` runs on the plugin's threads. Frames fit into `limits` if
     /// the plugin does its job; the encoder scales those that do not. Their
     /// format is one of `formats`, best first: ask the
-    /// [codec](sleep_media_video::Codec::formats).
+    /// [codec](crate::Codec::formats).
     pub fn start(
         target: &Target,
         limits: (u32, u32),
         fps: u32,
         formats: &[u32],
-        on_event: impl FnMut(Event) + Send + 'static,
+        mut on_event: impl FnMut(Event) + Send + 'static,
     ) -> Result<Self, String> {
-        let start = target.plugin.raw.start.ok_or("нет функции start")?;
+        let start = target.raw.start.ok_or("нет функции start")?;
         let id = CString::new(target.id.as_str()).map_err(|_| "непонятный источник")?;
-        let receiver = Receiver { formats: formats.to_vec(), on_event: Mutex::new(Box::new(on_event)) };
-        let receiver = Box::into_raw(Box::new(receiver));
-        let events = RawEvents { context: receiver.cast(), frame, ended };
+        let wanted = formats.to_vec();
+        let on_event = Callback::new(move |event| match event {
+            Event::Frame(f) if !wanted.contains(&f.kind()) => warn!("skipping a frame in a format nobody asked for"),
+            event => on_event(event),
+        });
+        let events = RawEvents { context: on_event.context(), frame, ended };
         let request = RawRequest {
             max_width: limits.0,
             max_height: limits.1,
@@ -150,45 +104,29 @@ impl Capture {
             format_count: formats.len() as u32,
             formats: formats.as_ptr(),
         };
-        let mut error = ErrorBuffer::default();
-        let size = error.size();
-        // SAFETY: valid arguments; `receiver` lives until after `stop`.
-        let capture = unsafe { start(id.as_ptr(), &request, &events, error.pointer(), size) };
-        if capture.is_null() {
-            // SAFETY: the plugin failed to start, so it sends nothing.
-            drop(unsafe { Box::from_raw(receiver) });
-            return Err(error.message());
-        }
-        Ok(Self { plugin: target.plugin, capture, receiver })
+        // SAFETY: valid arguments; `on_event` lives until after `stop`.
+        let capture = host::open(|error, size| unsafe { start(id.as_ptr(), &request, &events, error, size) })?;
+        Ok(Self { raw: target.raw, capture, _on_event: on_event })
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        // SAFETY: after `stop` the plugin sends nothing, so the callback can go.
-        unsafe {
-            if let Some(stop) = self.plugin.raw.stop {
-                stop(self.capture);
-            }
-            drop(Box::from_raw(self.receiver));
+        if let Some(stop) = self.raw.stop {
+            // SAFETY: a running capture that is not used again.
+            unsafe { stop(self.capture) }
         }
-    }
-}
-
-impl Receiver {
-    fn send(&self, event: Event) {
-        (self.on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
     }
 }
 
 unsafe extern "C" fn frame(context: *mut c_void, frame: *const screen::Frame) {
     // SAFETY: the plugin hands over a valid frame, and `context` is the
-    // receiver of a capture that is not stopped yet.
-    let (receiver, frame) = unsafe { (&*context.cast::<Receiver>(), Frame::from_raw(frame.read())) };
-    match frame {
-        Ok(frame) if receiver.formats.contains(&frame.kind()) => receiver.send(Event::Frame(frame)),
-        Ok(_) => warn!("skipping a frame in a format nobody asked for"),
-        Err(e) => warn!("skipping a frame: {e}"),
+    // callback of a capture that is not stopped yet.
+    unsafe {
+        match Frame::from_raw(frame.read()) {
+            Ok(frame) => Callback::send(context, Event::Frame(frame)),
+            Err(e) => warn!("skipping a frame: {e}"),
+        }
     }
 }
 
@@ -197,16 +135,18 @@ unsafe extern "C" fn ended(context: *mut c_void, reason: *const c_char) {
     unsafe {
         let reason =
             if reason.is_null() { String::new() } else { CStr::from_ptr(reason).to_string_lossy().into_owned() };
-        (*context.cast::<Receiver>()).send(Event::Ended(reason));
+        Callback::send(context, Event::Ended(reason));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
 
+    use sleep_plugin::loader::Exports;
     use sleep_plugin::screen::{Describe, Request, Screen, Sink, export};
 
     use super::*;
@@ -254,7 +194,8 @@ mod tests {
 
     #[test]
     fn frames_cross_the_interface_and_stop_with_the_capture() {
-        register(&mut LOADED.write().unwrap(), "test", &RAW).unwrap();
+        let exports = Exports { screen: Some(&RAW), ..Exports::default() };
+        sleep_plugin::loader::add(Plugin::new(Path::new("test"), exports).unwrap());
         let allowed = ["test".to_owned()];
         assert!(available(&allowed) && !available(&[]));
         assert!(sources(&[]).unwrap().is_empty());
