@@ -1,7 +1,9 @@
 //! Runs the nodes of plugins. Trust ends here: what a plugin does is checked,
 //! though nothing can stop native code that wants to do harm.
 
-use sleep_plugin::loader::{self, InUse};
+use std::mem::ManuallyDrop;
+
+use sleep_plugin::loader::{self, Owned};
 use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Plugin};
 
 pub fn check(described: &Plugin) -> Result<(), String> {
@@ -25,53 +27,26 @@ pub fn check(described: &Plugin) -> Result<(), String> {
 }
 
 /// A node that lives in a plugin.
-pub struct External {
-    plugin: &'static loader::Plugin,
-    /// `None` only while it is dropped.
-    owned: Option<Owned>,
-}
-
-/// Drops the node the way the plugin's code has to be run.
-struct Owned {
-    plugin: &'static loader::Plugin,
-    /// `None` only while it is dropped.
-    node: Option<Box<dyn Node>>,
-    /// Goes after `drop` has dropped the node.
-    _in_use: InUse,
-}
+pub struct External(ManuallyDrop<Owned<dyn Node>>);
 
 impl External {
     pub fn create(plugin: &'static loader::Plugin, described: &Plugin) -> Result<Self, String> {
-        let in_use = InUse::new(&plugin.folder);
-        let node = plugin.run(|| (described.create)(&plugin.directory))?;
-        Ok(Self { plugin, owned: Some(Owned { plugin, node: Some(node), _in_use: in_use }) })
-    }
-
-    fn node(&mut self) -> Option<&mut Box<dyn Node>> {
-        self.owned.as_mut()?.node.as_mut()
+        Ok(Self(ManuallyDrop::new(Owned::new(plugin, || (described.create)(&plugin.directory))?)))
     }
 }
 
 impl Node for External {
     fn configure(&mut self, values: &[f32]) {
-        let plugin = self.plugin;
-        if let Some(node) = self.node() {
-            plugin.tell(|| node.configure(values));
-        }
+        self.0.tell(|node| node.configure(values));
     }
 
     fn event(&mut self, event: Event) {
-        let plugin = self.plugin;
-        if let Some(node) = self.node() {
-            plugin.tell(|| node.event(event));
-        }
+        self.0.tell(|node| node.event(event));
     }
 
     fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        let plugin = self.plugin;
-        let node = self.node().ok_or("уже закрыто")?;
         let before = block.clone();
-        let done = plugin.run(|| node.process(block)).and_then(|()| {
+        let done = self.0.run(|node| node.process(block)).and_then(|()| {
             // Would poison every node that follows, and the encoder.
             let mut sound = [&block.samples, &block.sounds, &block.monitor]
                 .into_iter()
@@ -88,17 +63,11 @@ impl Node for External {
 
 impl Drop for External {
     fn drop(&mut self) {
+        // SAFETY: nothing uses it after this.
+        let node = unsafe { ManuallyDrop::take(&mut self.0) };
         // Often dropped by the audio thread, while a plugin may take its time to
         // free a model. If the thread does not start, it happens here.
-        let owned = self.owned.take();
-        let _ = std::thread::Builder::new().name("audio-plugin".into()).spawn(move || drop(owned));
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        let node = self.node.take();
-        self.plugin.tell(|| drop(node));
+        let _ = std::thread::Builder::new().name("audio-plugin".into()).spawn(move || drop(node));
     }
 }
 

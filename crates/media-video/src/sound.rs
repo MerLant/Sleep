@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::SAMPLE_RATE;
-use sleep_plugin::loader::{InUse, Plugin};
+use sleep_plugin::loader::Plugin;
 pub use sleep_plugin::sound::{App, Listen, Sounds};
 use sleep_plugin::sound::{Sink, Sound, SoundEvent};
 use sleep_plugin_kit::soft_clip;
@@ -29,7 +29,6 @@ impl Listener {
 
     /// Programs that can be captured. Slow, and may ask for permission.
     pub fn apps(self) -> Result<Vec<App>, String> {
-        let _in_use = InUse::new(&self.plugin.folder);
         self.plugin.run(self.sound.apps)
     }
 

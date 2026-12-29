@@ -2,10 +2,6 @@
 //! runs its code with all of our rights, so only folders the user has agreed
 //! to are touched.
 //!
-//! A plugin can also take the client down with it. While any of its code
-//! may run, a marker file names it; a marker found at startup means that the
-//! client did not exit properly, and the plugin is switched off.
-//!
 //! A package is unpacked into `.incoming` and moved into place when the plugin
 //! is not in memory: at once if it is new, at the next start if an older version
 //! has been loaded. Files of a loaded library must not be replaced.
@@ -15,42 +11,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use sleep_plugin::PLUGIN_FILE;
-use sleep_plugin::loader::{self, InUse};
+use sleep_plugin::loader;
 use sleep_plugin_package::{Manifest, Package};
-use tracing::warn;
 
 use crate::settings::Settings;
-
-fn marker() -> Result<PathBuf> {
-    Ok(Settings::path()?.with_extension("running"))
-}
-
-/// Notes which plugins are at work; none removes the file.
-fn mark(plugins: &[String]) {
-    if let Err(e) = marker().and_then(|p| write(&p, plugins)) {
-        warn!("plugin marker: {e:#}");
-    }
-}
-
-/// A proper exit: whatever plugins ran did no harm.
-pub fn quit() {
-    loader::observe(None);
-    mark(&[]);
-}
-
-fn write(path: &Path, plugins: &[String]) -> Result<()> {
-    if !plugins.is_empty() {
-        fs::create_dir_all(path.parent().context("no parent folder")?)?;
-        fs::write(path, plugins.join("\n"))?;
-    } else if path.exists() {
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-fn read(path: &Path) -> Vec<String> {
-    fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
-}
 
 /// What to do without a video plugin. Which one works on this system is not for the
 /// client to know.
@@ -100,7 +64,6 @@ fn list_in(plugins: &Path) -> Vec<Installed> {
 
 pub fn load(name: &str) -> Result<()> {
     let folder = directory()?.join(name);
-    let _in_use = InUse::new(name);
     loader::load(&folder).and_then(sleep_media_audio::add_nodes).map_err(|e| anyhow!(e))
 }
 
@@ -185,19 +148,6 @@ fn finish_installing(plugins: &Path) -> Vec<String> {
 /// Loads what the user has agreed to. Returns what they should know.
 pub fn start(settings: &mut Settings) -> Vec<String> {
     let mut notices = directory().map(|d| finish_installing(&d)).unwrap_or_default();
-    let mut crashed = false;
-    for name in marker().map(|p| read(&p)).unwrap_or_default() {
-        if settings.plugins.contains(&name) {
-            settings.plugins.retain(|p| *p != name);
-            crashed = true;
-            notices.push(format!("Sleep закрылся аварийно, пока работал плагин «{name}». Плагин выключен"));
-        }
-    }
-    mark(&[]);
-    loader::observe(Some(mark));
-    if crashed {
-        settings.save();
-    }
     for name in &settings.plugins {
         if let Err(e) = load(name) {
             notices.push(format!("Плагин «{name}» не загрузился: {e}"));
@@ -210,16 +160,6 @@ pub fn start(settings: &mut Settings) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_marker_lasts_until_it_is_cleared() {
-        let path = std::env::temp_dir().join(format!("sleep-marker-{}", std::process::id()));
-        write(&path, &["one".into(), "две".into()]).unwrap();
-        assert_eq!(read(&path), ["one", "две"]);
-        write(&path, &[]).unwrap();
-        assert!(!path.exists() && read(&path).is_empty());
-        write(&path, &[]).unwrap();
-    }
 
     #[test]
     fn a_loaded_plugin_is_replaced_at_the_next_start() {

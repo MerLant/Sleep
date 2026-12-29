@@ -15,7 +15,7 @@ use std::ptr::NonNull;
 
 pub use panel::{Panel, PanelEvent, Sharer, Stream};
 use sleep_plugin::events;
-use sleep_plugin::loader::{InUse, Plugin, loaded};
+use sleep_plugin::loader::{Owned, Plugin, loaded};
 pub use sleep_plugin::panel::Values;
 use sleep_plugin::video::{self, Pictures, Sink, Watch};
 pub use sleep_plugin::video::{Picture, Request, ShareEvent, Shown};
@@ -24,14 +24,10 @@ pub use sound::{App, Listen, Listener, Listening, Sounds};
 // ---- sharing ----
 
 /// Something of a plugin's that reports events. Dropping it silences these, and
-/// then waits for the plugin to drop its part.
+/// then waits for the plugin to drop its part: fields are dropped in this order.
 struct Running<T: ?Sized, E> {
-    plugin: &'static Plugin,
-    /// Both are `None` only while it is dropped.
-    inner: Option<Box<T>>,
-    listener: Option<events::Listener<E>>,
-    /// Goes after `drop` has dropped the others.
-    _in_use: InUse,
+    _listener: events::Listener<E>,
+    inner: Owned<T>,
 }
 
 impl<T: ?Sized, E> Running<T, E> {
@@ -40,31 +36,9 @@ impl<T: ?Sized, E> Running<T, E> {
         on_event: impl FnMut(E) + Send + 'static,
         start: impl FnOnce(&events::Listener<E>) -> Result<Box<T>, String>,
     ) -> Result<Self, String> {
-        // In this order: the last one is dropped first if it does not start.
-        let in_use = InUse::new(&plugin.folder);
         let listener = events::Listener::new(on_event);
-        let inner = plugin.run(|| start(&listener))?;
-        Ok(Self { plugin, inner: Some(inner), listener: Some(listener), _in_use: in_use })
-    }
-
-    fn call<R>(&mut self, call: impl FnOnce(&mut T) -> Result<R, String>) -> Result<R, String> {
-        let inner = self.inner.as_mut().ok_or("уже закрыто")?;
-        self.plugin.run(|| call(inner))
-    }
-
-    /// For what cannot fail.
-    fn tell(&mut self, tell: impl FnOnce(&mut T)) {
-        if let Some(inner) = &mut self.inner {
-            self.plugin.tell(|| tell(inner));
-        }
-    }
-}
-
-impl<T: ?Sized, E> Drop for Running<T, E> {
-    fn drop(&mut self) {
-        drop(self.listener.take());
-        let inner = self.inner.take();
-        self.plugin.tell(|| drop(inner));
+        let inner = Owned::new(plugin, || start(&listener))?;
+        Ok(Self { _listener: listener, inner })
     }
 }
 
@@ -86,16 +60,16 @@ impl Share {
 
     /// Folder name of the plugin.
     pub fn plugin(&self) -> &'static str {
-        &self.0.plugin.folder
+        &self.0.inner.plugin().folder
     }
 
     /// The network takes this many bits per second now.
     pub fn set_bitrate(&mut self, bitrate: u32) {
-        self.0.tell(|share| share.set_bitrate(bitrate));
+        self.0.inner.tell(|share| share.set_bitrate(bitrate));
     }
 
     pub fn request_keyframe(&mut self) {
-        self.0.tell(|share| share.request_keyframe());
+        self.0.inner.tell(|share| share.request_keyframe());
     }
 }
 
@@ -130,7 +104,7 @@ impl Watcher {
     pub fn open(self, native: bool, on_shown: impl FnMut(Shown) + Send + 'static) -> Result<Viewer, String> {
         let watch = |listener: &events::Listener<Shown>| (self.watch)(native, Pictures::new(listener.events()));
         let mut viewer = Running::start(self.plugin, on_shown, watch)?;
-        let view = if native { viewer.call(|v| Ok(v.view()))? } else { std::ptr::null_mut() };
+        let view = if native { viewer.inner.run(|v| Ok(v.view()))? } else { std::ptr::null_mut() };
         Ok(Viewer { viewer, view })
     }
 }
@@ -148,7 +122,7 @@ unsafe impl Send for Viewer {}
 impl Viewer {
     /// Folder name of the plugin.
     pub fn plugin(&self) -> &'static str {
-        &self.viewer.plugin.folder
+        &self.viewer.inner.plugin().folder
     }
 
     /// What the system's windows are made of, for GPUI's `NativeView`. Without it
@@ -159,7 +133,7 @@ impl Viewer {
 
     /// Takes one access unit. After an error, resume with a keyframe.
     pub fn decode(&mut self, data: &[u8], time: u64) -> Result<(), String> {
-        self.viewer.call(|v| v.decode(data, time))
+        self.viewer.inner.run(|v| v.decode(data, time))
     }
 }
 

@@ -38,7 +38,6 @@ fn main() -> Result<()> {
         }
         gpui_component::init(cx);
         sleep_ui::apply_theme(cx);
-        cx.on_app_quit(|_| async { plugins::quit() }).detach();
         // One window: closing it quits, on macOS too.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

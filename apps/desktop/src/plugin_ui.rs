@@ -6,7 +6,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
-use sleep_plugin::loader::{InUse, Plugin, loaded};
+use sleep_plugin::loader::{Owned, Plugin, loaded};
 use sleep_plugin::ui::{Action, App, Client, Input, Open, Part, Place, Region, Setup, Side, View};
 
 use crate::plugins;
@@ -61,7 +61,6 @@ impl Host {
         let (inbox, messages) = channel();
         let redraw = inbox.clone();
         let work = move || {
-            let _in_use = InUse::new(&plugin.folder);
             let answers = events.clone();
             // Dropped with the plugin's part: whatever it still wants is ignored.
             let actions = Listener::new(move |action| match action {
@@ -73,7 +72,7 @@ impl Host {
                 Err(e) => return events.send(UiEvent::Failed(e.to_string())),
             };
             let setup = Setup { directory: plugin.directory.clone(), data, client: Client::new(actions.events()) };
-            let mut ui = match plugin.run(|| open(setup)) {
+            let mut ui = match Owned::new(plugin, || open(setup)) {
                 Ok(ui) => ui,
                 Err(e) => return events.send(UiEvent::Failed(e)),
             };
@@ -89,7 +88,7 @@ impl Host {
                     match (message, &app) {
                         (Message::App(new), _) => (app, news) = (Some(new), true),
                         (Message::Input(id, input), Some(app)) => {
-                            let done = plugin.run(|| {
+                            let done = ui.run(|ui| {
                                 ui.input(&id, input, app);
                                 Ok(())
                             });
@@ -111,7 +110,7 @@ impl Host {
                     continue;
                 }
                 wanted = false;
-                match plugin.run(|| Ok(ui.view(app))) {
+                match ui.run(|ui| Ok(ui.view(app))) {
                     Ok(parts) if shown.as_ref() == Some(&parts) => {}
                     Ok(parts) => {
                         shown = Some(parts.clone());
@@ -125,7 +124,6 @@ impl Host {
                 }
                 std::thread::sleep(FRAME.saturating_sub(start.elapsed()));
             }
-            plugin.tell(|| drop(ui));
         };
         if let Err(e) = std::thread::Builder::new().name("plugin-ui".into()).spawn(work) {
             listener.events().send(UiEvent::Failed(e.to_string()));

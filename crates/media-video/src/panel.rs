@@ -4,7 +4,7 @@
 use std::sync::mpsc::{Sender, channel};
 
 use sleep_plugin::events::Listener as Events;
-use sleep_plugin::loader::{InUse, Plugin, loaded};
+use sleep_plugin::loader::{Plugin, loaded};
 use sleep_plugin::panel::Values;
 use sleep_plugin::ui::{Input, View};
 use sleep_plugin::video::{Request, Sharing};
@@ -80,7 +80,6 @@ impl Sharer {
         let (inputs, inbox) = channel::<(String, Input)>();
         let Self { plugin, sharing } = self;
         let work = move || {
-            let _in_use = InUse::new(&plugin.folder);
             let mut panel = match plugin.run(|| (sharing.panel)(&values, shown.as_ref())) {
                 Ok(panel) => panel,
                 Err(e) => return events.send(PanelEvent::Failed(e)),

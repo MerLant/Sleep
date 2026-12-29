@@ -1,8 +1,9 @@
 //! Plugins in this process. The one place that opens their libraries; what they
 //! export is run by the crates for sound and video.
 
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock};
 
 use crate::PLUGIN_FILE;
 use crate::export::{BUILD, Exports, Header, SYMBOL};
@@ -58,63 +59,6 @@ pub fn loaded(folders: &[String]) -> Vec<&'static Plugin> {
 /// Whether the library in this folder must not be replaced any more.
 pub fn is_in_memory(folder: &str) -> bool {
     LOADED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|l| l.folder == folder)
-}
-
-/// Gets the folders of all plugins whose code may be running.
-pub type Observer = fn(&[String]);
-
-struct Uses {
-    /// A folder is here once for every use.
-    folders: Vec<String>,
-    observer: Option<Observer>,
-}
-
-static USES: Mutex<Uses> = Mutex::new(Uses { folders: vec![], observer: None });
-
-impl Uses {
-    fn report(&self) {
-        if let Some(observer) = self.observer {
-            let mut folders = self.folders.clone();
-            folders.sort();
-            folders.dedup();
-            observer(&folders);
-        }
-    }
-}
-
-/// Calls `observer` whenever a plugin starts or stops being used, one call at a
-/// time and before any code of the plugin runs. It must not use plugins itself.
-/// Once this returns, the previous observer is not called any more.
-pub fn observe(observer: Option<Observer>) {
-    USES.lock().unwrap_or_else(PoisonError::into_inner).observer = observer;
-}
-
-/// Held by everything that calls a plugin, for as long as the plugin may have
-/// something running: from before the first call until after the last.
-pub struct InUse(String);
-
-impl InUse {
-    pub fn new(folder: &str) -> Self {
-        let mut uses = USES.lock().unwrap_or_else(PoisonError::into_inner);
-        let first = !uses.folders.iter().any(|f| f == folder);
-        uses.folders.push(folder.to_owned());
-        if first {
-            uses.report();
-        }
-        Self(folder.to_owned())
-    }
-}
-
-impl Drop for InUse {
-    fn drop(&mut self) {
-        let mut uses = USES.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = uses.folders.iter().position(|f| *f == self.0) {
-            uses.folders.swap_remove(i);
-        }
-        if !uses.folders.contains(&self.0) {
-            uses.report();
-        }
-    }
 }
 
 fn folder_of(directory: &Path) -> Result<String, String> {
@@ -175,6 +119,39 @@ impl Plugin {
     }
 }
 
+/// Something a plugin has made. All of its code runs through [`Plugin::run`], also
+/// when it is dropped.
+pub struct Owned<T: ?Sized> {
+    plugin: &'static Plugin,
+    inner: ManuallyDrop<Box<T>>,
+}
+
+impl<T: ?Sized> Owned<T> {
+    pub fn new(plugin: &'static Plugin, create: impl FnOnce() -> Result<Box<T>, String>) -> Result<Self, String> {
+        Ok(Self { plugin, inner: ManuallyDrop::new(plugin.run(create)?) })
+    }
+
+    pub fn plugin(&self) -> &'static Plugin {
+        self.plugin
+    }
+
+    pub fn run<R>(&mut self, f: impl FnOnce(&mut T) -> Result<R, String>) -> Result<R, String> {
+        self.plugin.run(|| f(&mut self.inner))
+    }
+
+    /// For what cannot fail. A panic is ignored.
+    pub fn tell(&mut self, f: impl FnOnce(&mut T)) {
+        self.plugin.tell(|| f(&mut self.inner));
+    }
+}
+
+impl<T: ?Sized> Drop for Owned<T> {
+    fn drop(&mut self) {
+        // SAFETY: nothing uses it after this.
+        self.plugin.tell(|| unsafe { ManuallyDrop::drop(&mut self.inner) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,19 +173,6 @@ mod tests {
         assert!(new(Exports::NONE).unwrap_err().contains("ничего"));
         let nothing = Exports { video: Some(Video { sharing: None, watch: None }), ..Exports::NONE };
         assert!(new(nothing).unwrap_err().contains("ничего"));
-    }
-
-    #[test]
-    fn a_plugin_is_in_use_until_its_last_user_is_gone() {
-        static SEEN: Mutex<Vec<Vec<String>>> = Mutex::new(vec![]);
-        observe(Some(|folders| SEEN.lock().unwrap().push(folders.to_vec())));
-        let (b, a) = (InUse::new("b"), InUse::new("a"));
-        let again = InUse::new("a");
-        drop(a);
-        drop(again);
-        observe(None);
-        drop(b);
-        assert_eq!(*SEEN.lock().unwrap(), [vec!["b"], vec!["a", "b"], vec!["b"]]);
     }
 
     #[test]
