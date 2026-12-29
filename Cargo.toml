@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["apps/*", "crates/*", "plugins/*"]
-# `cargo build` / `cargo test` without `-p` still cover everything.
-default-members = ["apps/*", "crates/*", "plugins/*"]
+# Plugins may depend on one system, so they are built one by one: see
+# scripts/install-plugin.sh. `cargo test --workspace` covers them, too.
+default-members = ["apps/*", "crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -35,7 +36,8 @@ getrandom = "0.3"
 gpui = "0.3"
 # `runtime_shaders`: compile Metal shaders at startup, so building does not
 # need Xcode's separately downloaded Metal Toolchain.
-gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
+# `wayland`: without it there is no window on Linux. X11 is not supported.
+gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit", "wayland"] }
 gpui-component = "1.2"
 gpui-kit-assets = "1.2"
 keyring = "4"

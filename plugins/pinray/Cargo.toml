@@ -1,0 +1,13 @@
+[package]
+name = "sleep-plugin-pinray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pinray.workspace = true
+sleep-plugin.workspace = true

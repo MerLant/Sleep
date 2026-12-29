@@ -538,10 +538,10 @@ impl AppView {
         }
     }
 
-    /// The plugins to install before the screen can be shown.
+    /// What plugins are needed for before the screen can be shown.
     fn missing_for_sharing(&self) -> Vec<&'static str> {
         let allowed = &self.settings.plugins;
-        let capture = (!sleep_media_capture::available(allowed)).then_some("screen");
+        let capture = (!sleep_media_capture::available(allowed)).then_some(plugins::CAPTURE);
         capture.into_iter().chain(Codec::for_encoding(allowed).is_none().then_some(plugins::CODEC)).collect()
     }
 

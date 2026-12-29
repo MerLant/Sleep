@@ -24,6 +24,11 @@ fn main() -> Result<()> {
     let (backend, updates) = backend::Backend::start(settings.clone())?;
 
     gpui_platform::application().with_assets(assets::Assets).run(move |cx| {
+        // GPUI would go on without a window that anyone can see.
+        if cx.compositor_name() == "headless" {
+            eprintln!("Sleep не нашёл Wayland. На Linux нужен сеанс Wayland, X11 не поддерживается");
+            std::process::exit(1);
+        }
         gpui_component::init(cx);
         sleep_ui::apply_theme(cx);
         // A proper exit: whatever plugins ran did no harm.

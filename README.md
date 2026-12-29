@@ -18,6 +18,8 @@ cargo run --release -p sleep-desktop
 
 Первый зарегистрированный аккаунт становится владельцем, остальным нужен код приглашения (кнопка рядом с адресом сервера).
 
+На Linux нужен сеанс Wayland, X11 не поддерживается.
+
 На macOS удобнее собрать приложение: тогда доступ к микрофону и экрану выдаётся ему, а не терминалу.
 
 ```bash
@@ -47,7 +49,8 @@ scripts/bundle-macos.sh
 | `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
 | `plugins/soundpad` | Плагин: саундпад |
 | `plugins/level` | Плагин: одинаковая громкость собеседников |
-| `plugins/screen` | Плагин: захват экрана через ScreenCaptureKit, на других системах — pinray |
+| `plugins/screencapturekit` | Плагин: захват экрана на macOS |
+| `plugins/pinray` | Плагин: захват экрана для любой системы, через память CPU |
 | `plugins/videotoolbox` | Плагин: аппаратный H.264 на macOS |
 | `plugins/openh264` | Плагин: программный H.264 для любой системы |
 | `crates/media-video` | Загрузка плагинов с видеокодеками |
@@ -56,6 +59,7 @@ scripts/bundle-macos.sh
 
 Решения, которые не видны из кода сразу:
 
+- **Системное — в плагинах.** Код под одну систему живёт в `plugins/` и собирается отдельно, скриптом `scripts/install-plugin.sh`. Обычный `cargo build` собирает только клиент, сервер и общие крейты.
 - **SDP без коллизий.** Клиент делает единственный offer при входе в канал, все следующие — сервер.
 - **Экран по запросу.** SFU шлёт видео только тем, кто открыл просмотр, и начинает с ключевого кадра.
 - **Медиа в своём потоке** со своим рантаймом: нагрузка на API не задерживает голос.
@@ -70,7 +74,7 @@ scripts/bundle-macos.sh
 | --- | --- | --- |
 | Кодек (плагин) | `videotoolbox`, аппаратно; `openh264`, программно | `openh264`, программно |
 | Показ видео | `videotoolbox` рисует сам, без копирования; с `openh264` через память CPU | через память CPU |
-| Захват экрана (плагин `screen`) | с `videotoolbox` без копирования (ScreenCaptureKit → VideoToolbox), с `openh264` через память CPU | через память CPU |
+| Захват экрана (плагин) | `screencapturekit`: с `videotoolbox` без копирования (ScreenCaptureKit → VideoToolbox), с `openh264` через память CPU | `pinray`, через память CPU |
 
 - `NativeView` в GPUI 0.3 есть только на macOS. Когда он появится на других системах, плагин сможет рисовать сам и там, клиент менять не придётся.
 - `gpu-video` работает через Vulkan Video и не поддерживает macOS. Место для него — ещё один плагин с кодеком.
@@ -90,24 +94,32 @@ cargo run --release -p sleep-desktop --features aec
 На Mac:
 
 ```bash
-scripts/install-plugin.sh screen
+scripts/install-plugin.sh screencapturekit
 ```
 
 ```bash
 scripts/install-plugin.sh videotoolbox
 ```
 
-На других системах вместо `videotoolbox` — `openh264`. Он работает на процессоре, реально примерно до 1080p30:
+На Linux:
+
+```bash
+scripts/install-plugin.sh pinray
+```
 
 ```bash
 scripts/install-plugin.sh openh264
 ```
 
+`openh264` работает на процессоре, реально примерно до 1080p30.
+
+На Windows нужны те же плагины, что на Linux, но скрипт установки её пока не поддерживает.
+
 После этого плагины нужно включить в настройках. Плагин может уметь только кодировать или только декодировать. Если подходящих несколько, для каждого дела берётся тот, что включён последним.
 
 Формат кадров согласуется при запуске захвата: клиент перечисляет, что умеет читать кодировщик, а плагин захвата выбирает. С VideoToolbox система сама уменьшает кадр до нужного размера и переводит в NV12, а кодировщик читает его прямо из видеопамяти. OpenH264 получает BGRA в обычной памяти.
 
-Свой плагин можно написать на Rust ([`plugins/screen`](plugins/screen/src/lib.rs)) или на C, C++, Swift: [`sleep_screen.h`](crates/plugin/include/sleep_screen.h). Свой кодек — так же: [`plugins/videotoolbox`](plugins/videotoolbox/src/lib.rs), [`sleep_codec.h`](crates/plugin/include/sleep_codec.h).
+Свой плагин можно написать на Rust ([`plugins/pinray`](plugins/pinray/src/lib.rs)) или на C, C++, Swift: [`sleep_screen.h`](crates/plugin/include/sleep_screen.h). Свой кодек — так же: [`plugins/videotoolbox`](plugins/videotoolbox/src/lib.rs), [`sleep_codec.h`](crates/plugin/include/sleep_codec.h).
 
 Проверить кодек без сервера: пример показывает тестовое видео через плагин или из памяти и меняет размер на ходу (параметры описаны в [`player.rs`](apps/desktop/examples/player.rs)):
 
@@ -118,7 +130,7 @@ cargo run --release -p sleep-desktop --example player -- "$HOME/Library/Applicat
 Частота кадров и нагрузка захвата вместе с кодированием:
 
 ```bash
-cargo run --release -p sleep-media-capture --example probe -- "$HOME/Library/Application Support/sleep/plugins/screen" "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
+cargo run --release -p sleep-media-capture --example probe -- "$HOME/Library/Application Support/sleep/plugins/screencapturekit" "$HOME/Library/Application Support/sleep/plugins/videotoolbox"
 ```
 
 ### Звук: узлы и плагины

@@ -52,13 +52,17 @@ fn read(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
 }
 
-/// The plugin with the best video codec for this system.
-pub const CODEC: &str = if cfg!(target_os = "macos") { "videotoolbox" } else { "openh264" };
+/// What plugins can be needed for. Which ones do it on this system is not for
+/// the client to know.
+pub const CAPTURE: &str = "захват экрана";
+pub const CODEC: &str = "видеокодек";
 
-/// Tells how to get these plugins.
-pub fn install_hint(names: &[&str]) -> String {
-    let commands: Vec<_> = names.iter().map(|n| format!("scripts/install-plugin.sh {n}")).collect();
-    format!("Установите командой {} и включите в настройках", commands.join(" и "))
+/// Tells what to do when no plugin does these things.
+pub fn install_hint(needs: &[&str]) -> String {
+    format!(
+        "Установите и включите в настройках: {}. Какой плагин подходит вашей системе, написано в README",
+        needs.join(", ")
+    )
 }
 
 pub fn directory() -> Result<PathBuf> {
