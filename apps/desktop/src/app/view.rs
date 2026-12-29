@@ -112,10 +112,9 @@ impl AppView {
                         } else {
                             "Создать аккаунт"
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(act(cx, |this, _| {
                             this.registering = !this.registering;
                             this.sign_in_error = None;
-                            cx.notify();
                         })),
                 ),
         )
@@ -157,18 +156,18 @@ impl AppView {
                 .child(div().text_color(color::moon()).child(TRUST))
                 .child(
                     buttons
-                        .child(Button::new("plugin-no").outline().label("Отмена").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.offers.pop_front();
-                                cx.notify();
-                            },
-                        )))
-                        .child(Button::new("plugin-yes").primary().label(yes).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.accept_plugin(cx);
-                                cx.notify();
-                            },
-                        ))),
+                        .child(
+                            Button::new("plugin-no")
+                                .outline()
+                                .label("Отмена")
+                                .on_click(act(cx, |this, _| drop(this.offers.pop_front()))),
+                        )
+                        .child(
+                            Button::new("plugin-yes")
+                                .primary()
+                                .label(yes)
+                                .on_click(act(cx, |this, cx| this.accept_plugin(cx))),
+                        ),
                 )
         } else if self.restarting {
             let about = if self.voice.is_some() {
@@ -178,12 +177,9 @@ impl AppView {
             };
             card.child(title("Перезапустить Sleep?".into())).child(muted(about.into())).child(
                 buttons
-                    .child(Button::new("restart-later").outline().label("Позже").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.restarting = false;
-                            cx.notify();
-                        },
-                    )))
+                    .child(Button::new("restart-later").outline().label("Позже").on_click(act(cx, |this, _| {
+                        this.restarting = false;
+                    })))
                     .child(
                         Button::new("restart-now").primary().label("Перезапустить").on_click(|_, _, cx| cx.restart()),
                     ),
@@ -366,10 +362,9 @@ impl AppView {
                                     (true, false) => "Показать каналы",
                                     (false, false) => "Скрыть каналы",
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(act(cx, |this, _| {
                                     this.chat_hidden = !this.chat_hidden;
                                     this.open_history();
-                                    cx.notify();
                                 })),
                         )
                     })
@@ -391,10 +386,9 @@ impl AppView {
                                 "Кто в сети и в какой комнате"
                             })
                             .selected(self.center == Center::People)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(act(cx, |this, _| {
                                 this.center =
                                     if this.center == Center::People { Center::Content } else { Center::People };
-                                cx.notify();
                             })),
                     )
                     .when(self.model.my_role().can_manage_channels(), |d| {
@@ -411,20 +405,18 @@ impl AppView {
                             .small()
                             .outline()
                             .label(if self.adding { "Закрыть" } else { "Создать ▾" })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(act(cx, |this, _| {
                                 this.adding = !this.adding;
                                 this.creating = None;
-                                cx.notify();
                             })),
                         )
                     })
-                    .child(icon_button("settings", "settings", "Настройки").on_click(cx.listener(|this, _, _, cx| {
+                    .child(icon_button("settings", "settings", "Настройки").on_click(act(cx, |this, _| {
                         if this.center == Center::Settings {
                             this.center = Center::Content;
                         } else {
                             this.open_settings();
                         }
-                        cx.notify();
                     }))),
             )
             .children(after)
@@ -457,10 +449,9 @@ impl AppView {
             .icon(icon("user-plus"))
             .label("Создать приглашение")
             .disabled(self.invite.is_some())
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(act(cx, |this, _| {
                 this.adding = false;
                 this.backend.send(Command::CreateInvite);
-                cx.notify();
             }))
     }
 
@@ -484,11 +475,11 @@ impl AppView {
                     .child(div().text_xs().text_color(color::muted()).child("Приглашение на одного человека"))
                     .child(div().text_color(color::moon()).child(code)),
             )
-            .child(Button::new("copy-invite").small().label("Скопировать и закрыть").on_click(cx.listener(
-                move |this, _, _, cx| {
+            .child(Button::new("copy-invite").small().label("Скопировать и закрыть").on_click(act(
+                cx,
+                move |this, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                     this.invite = None;
-                    cx.notify();
                 },
             )))
     }
@@ -553,10 +544,7 @@ impl AppView {
                         icon_button("stop-watching", "x", "Закрыть просмотр")
                             .small()
                             .label("Закрыть просмотр")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stop_watching(cx);
-                                cx.notify();
-                            })),
+                            .on_click(act(cx, |this, cx| this.stop_watching(cx))),
                     )
                     .children(after),
             )
@@ -686,9 +674,8 @@ impl AppView {
                     d.cursor_pointer()
                         .hover(|s| s.bg(color::raised()).text_color(color::text()))
                         .child(icon(if collapsed { "arrow-down" } else { "arrow-up" }).size_3())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(act(cx, move |this, _| {
                             this.collapsed = (!collapsed).then_some(kind);
-                            cx.notify();
                         }))
                 })
         };
@@ -754,10 +741,7 @@ impl AppView {
                     .child(div().flex_1().min_w_0().child(full_name(("voice-name", id.0 as usize), c.name.clone())))
                     .when(count > 0, |d| d.child(div().text_xs().text_color(color::voice()).child(count.to_string())))
                     .children(self.bin(&c, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.join_voice(id);
-                        cx.notify();
-                    }));
+                    .on_click(act(cx, move |this, _| this.join_voice(id)));
                 let [before, after] = self.around(&Region::Room(id.0), cx);
                 let room = div().relative().flex_none().flex().flex_col().children(before).child(header);
                 let people = people.into_iter().map(|p| {
@@ -990,9 +974,8 @@ impl AppView {
             .flex()
             .flex_col()
             .gap_2()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(act(cx, |this, _| {
                 this.tuned = None;
-                cx.notify();
             }))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
@@ -1014,12 +997,9 @@ impl AppView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(full_name("tuned-name", if me { format!("{name} (вы)") } else { name })),
                     )
-                    .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.tuned = None;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(act(cx, |this, _| {
+                        this.tuned = None;
+                    }))),
             );
         menu = menu.children(before);
         // A flexible trailing child keeps the icon and label left-aligned in full-width buttons.
@@ -1036,20 +1016,14 @@ impl AppView {
                         } else {
                             "Выключить микрофон"
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_muted();
-                            cx.notify();
-                        })),
+                        .on_click(act(cx, |this, _| this.toggle_muted())),
                 )
                 .child(
                     action("my-audio")
                         .ghost()
                         .icon(icon(if self.deafened { "headphone-off" } else { "headphones" }))
                         .label(if self.deafened { "Включить звук" } else { "Выключить звук" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_deafened();
-                            cx.notify();
-                        })),
+                        .on_click(act(cx, |this, _| this.toggle_deafened())),
                 )
                 .child(
                     action("my-screen")
@@ -1061,10 +1035,9 @@ impl AppView {
                             "Показать экран…"
                         })
                         .disabled(!voice.connected && !voice.sharing)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(act(cx, |this, _| {
                             this.tuned = None;
                             this.toggle_share();
-                            cx.notify();
                         })),
                 );
         } else if state.sharing {
@@ -1112,20 +1085,14 @@ impl AppView {
             if quiet { "Включить микрофон" } else { "Выключить микрофон" },
         )
         .map(|b| if quiet { b.danger() } else { b.outline() })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.toggle_muted();
-            cx.notify();
-        }));
+        .on_click(act(cx, |this, _| this.toggle_muted()));
         let deafen = icon_button(
             "deafen",
             if self.deafened { "headphone-off" } else { "headphones" },
             if self.deafened { "Включить звук" } else { "Выключить звук" },
         )
         .map(|b| if self.deafened { b.danger() } else { b.outline() })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.toggle_deafened();
-            cx.notify();
-        }));
+        .on_click(act(cx, |this, _| this.toggle_deafened()));
         div().flex_none().flex().gap_1().child(mute).child(deafen)
     }
 
@@ -1137,17 +1104,11 @@ impl AppView {
         } else {
             icon_button("share", "monitor-up", "Показать экран…").outline().disabled(!voice.connected)
         }
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.toggle_share();
-            cx.notify();
-        }));
+        .on_click(act(cx, |this, _| this.toggle_share()));
         let mixer = voice.sharing.then(|| {
-            icon_button("share-sound", "sliders-vertical", "Окно, качество и звук показа").outline().on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.open_sharing();
-                    cx.notify();
-                }),
-            )
+            icon_button("share-sound", "sliders-vertical", "Окно, качество и звук показа")
+                .outline()
+                .on_click(act(cx, |this, _| this.open_sharing()))
         });
         let [before, after] = self.around(&Region::Switches, cx);
         row.relative().children(before).child(share).children(mixer).children(after)
@@ -1164,10 +1125,9 @@ impl AppView {
                 icon_button(("delete-channel", id.0 as usize), "trash", tooltip)
                     .xsmall()
                     .when(deleting, |b| b.danger())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(act(cx, move |this, cx| {
                         cx.stop_propagation();
                         this.delete_channel(id);
-                        cx.notify();
                     })),
             )
         })
@@ -1195,9 +1155,8 @@ impl AppView {
             .small()
             .outline()
             .label(label)
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(act(cx, |this, _| {
                 this.center = Center::Content;
-                cx.notify();
             }))
             .into_any_element()
     }
@@ -1401,10 +1360,7 @@ impl AppView {
                             "Начать демонстрацию"
                         })
                         .disabled(!self.has_choice())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_share();
-                            cx.notify();
-                        })),
+                        .on_click(act(cx, |this, _| this.start_share())),
                 )
             }))
     }
@@ -1416,12 +1372,8 @@ impl AppView {
         let button = |sharer: Sharer| {
             let folder = sharer.plugin();
             let title = self.plugins.iter().find(|p| p.folder == folder).map_or(folder, |p| &p.title);
-            choice(SharedString::from(folder), title.to_owned(), folder == current).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.open_picker(sharer);
-                    cx.notify();
-                },
-            ))
+            choice(SharedString::from(folder), title.to_owned(), folder == current)
+                .on_click(act(cx, move |this, _| this.open_picker(sharer)))
         };
         (sharers.len() > 1)
             .then(|| div().flex_none().px_4().flex().flex_wrap().gap_2().children(sharers.into_iter().map(button)))
@@ -1561,12 +1513,11 @@ impl AppView {
                     .then(|| div().text_xs().text_color(color::muted()).child(plugin.about.clone()));
                 let target = name.clone();
                 let button = if allowed {
-                    Button::new(("plugin", i)).small().outline().label("Выключить").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.forbid_plugin(&target, cx);
-                            cx.notify();
-                        },
-                    ))
+                    Button::new(("plugin", i))
+                        .small()
+                        .outline()
+                        .label("Выключить")
+                        .on_click(act(cx, move |this, cx| this.forbid_plugin(&target, cx)))
                 } else {
                     let button = Button::new(("plugin", i)).small();
                     let button = if asking {
@@ -1574,10 +1525,7 @@ impl AppView {
                     } else {
                         button.outline().label("Включить")
                     };
-                    button.on_click(cx.listener(move |this, _, _, cx| {
-                        this.allow_plugin(target.clone(), cx);
-                        cx.notify();
-                    }))
+                    button.on_click(act(cx, move |this, cx| this.allow_plugin(target.clone(), cx)))
                 };
                 div()
                     .flex()
@@ -1600,10 +1548,10 @@ impl AppView {
             .collect();
         let hint = "Чтобы установить или обновить плагин, перетащите его файл .sleepplugin в окно Sleep";
         let restart = (!self.updated.is_empty()).then(|| {
-            Button::new("plugins-restart").small().primary().label("Перезапустить Sleep").on_click(cx.listener(
-                |this, _, _, cx| {
+            Button::new("plugins-restart").small().primary().label("Перезапустить Sleep").on_click(act(
+                cx,
+                |this, _| {
                     this.restarting = true;
-                    cx.notify();
                 },
             ))
         });
@@ -1654,14 +1602,13 @@ impl AppView {
             .enumerate()
             .map(|(i, name)| {
                 let label = name.clone().unwrap_or_else(|| "Как в системе".into());
-                choice((title, i), label, *current == name).on_click(cx.listener(move |this, _, _, cx| {
+                choice((title, i), label, *current == name).on_click(act(cx, move |this, _| {
                     if input {
                         this.settings.input_device = name.clone();
                     } else {
                         this.settings.output_device = name.clone();
                     }
                     this.save_settings();
-                    cx.notify();
                 }))
             })
             .collect();
@@ -1718,12 +1665,23 @@ impl AppView {
                         .xsmall()
                         .label(format!("{volume} %"))
                         .tooltip("Вернуть 100 %")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_volume(user, heard, Volumes::NORMAL);
-                            cx.notify();
-                        })),
+                        .on_click(act(cx, move |this, _| this.set_volume(user, heard, Volumes::NORMAL))),
                 ),
             )
+    }
+}
+
+/// Handles a click or the like, and has the window drawn anew.
+fn act<E: 'static, F: Fn(&mut AppView, &mut Cx) + 'static>(
+    cx: &Cx,
+    act: F,
+) -> impl Fn(&E, &mut Window, &mut gpui::App) + use<E, F> {
+    let view = cx.weak_entity();
+    move |_, _, cx| {
+        let _ = view.update(cx, |this, cx| {
+            act(this, cx);
+            cx.notify();
+        });
     }
 }
 
