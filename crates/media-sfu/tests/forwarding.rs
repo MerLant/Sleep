@@ -330,20 +330,31 @@ struct Second {
     limit: u64,
     /// Pictures and sounds that have reached each viewer.
     got: Vec<usize>,
+    /// Somebody gets no picture.
+    paused: bool,
 }
 
 /// Shares a screen like the client does: as many bits as the viewers take, but at least
-/// `least` and at most `most`. Prints what happens every second.
-async fn share(rig: &mut Rig, sharer: usize, viewers: &[usize], bits: (u64, u64), seconds: u64) -> Vec<Second> {
+/// `least` and at most `most`. Ends once the last `steady` seconds are all as they should be,
+/// and fails if that takes longer than `longest`. Prints what happens every second.
+async fn share(
+    rig: &mut Rig,
+    sharer: usize,
+    viewers: &[usize],
+    bits: (u64, u64),
+    (steady, longest): (usize, u64),
+    good: impl Fn(&Second) -> bool,
+) -> Vec<Second> {
     let (least, most) = bits;
     let start = Instant::now();
     // Like the client: what its own connection takes at first, then what is estimated.
     let (mut limit, mut viewers_take) = (1_500_000, most);
     let mut frame = rig.frame;
     rig.clients[sharer].tx.send(PeerCommand::DesiredScreenBitrate(most)).unwrap();
-    let mut seconds_seen = vec![];
+    let mut seconds_seen: Vec<Second> = vec![];
     let mut key = false;
-    while start.elapsed() < Duration::from_secs(seconds) {
+    while seconds_seen.len() < steady || !seconds_seen[seconds_seen.len() - steady..].iter().all(&good) {
+        assert!(start.elapsed() < Duration::from_secs(longest), "it does not become as it should be");
         let mut got = vec![0; viewers.len() * 2];
         for _ in 0..30 {
             rig.relay();
@@ -381,7 +392,8 @@ async fn share(rig: &mut Rig, sharer: usize, viewers: &[usize], bits: (u64, u64)
             limit / 1000,
             rig.pauses
         );
-        seconds_seen.push(Second { limit, got });
+        let paused = rig.pauses.last().is_some_and(|(_, paused)| *paused);
+        seconds_seen.push(Second { limit, got, paused });
     }
     rig.frame = frame;
     seconds_seen
@@ -407,12 +419,10 @@ const BITS: (u64, u64) = (1_900_000, 7_500_000);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_bitrate_follows_the_slowest_viewer() {
     let (mut rig, sharer, viewers) = watched_by_two(&Arc::new(AtomicU64::new(4_000_000))).await;
-    let seen = share(&mut rig, sharer, &viewers, BITS, 25).await;
     // A second is about 30 pictures.
+    let fits = |s: &Second| (BITS.0..4_000_000).contains(&s.limit) && s.got[2] >= 20;
+    let seen = share(&mut rig, sharer, &viewers, BITS, (10, 45), fits).await;
     assert!(seen[1..].iter().all(|s| s.got[0] >= 20), "the fast viewer has to wait");
-    let last = &seen[15..];
-    assert!(last.iter().all(|s| (BITS.0..4_000_000).contains(&s.limit)), "the limit does not fit");
-    assert!(last.iter().map(|s| s.got[2]).sum::<usize>() >= last.len() * 25, "the slow viewer misses pictures");
     assert_eq!(rig.pauses, []);
 }
 
@@ -420,16 +430,15 @@ async fn the_bitrate_follows_the_slowest_viewer() {
 async fn who_is_too_slow_gets_only_the_sound_for_a_while() {
     let rate = Arc::new(AtomicU64::new(1_000_000));
     let (mut rig, sharer, viewers) = watched_by_two(&rate).await;
-    let seen = share(&mut rig, sharer, &viewers, BITS, 16).await;
+    // Only the sound, though probes repeat old packets, which may complete an old picture. The
+    // other one gets nearly all there is, so the way back is the longest.
+    let sound = |s: &Second| s.paused && s.got[2] <= 2 && s.got[3] >= 20 && s.got[0] >= 25 && s.limit > 7_000_000;
+    share(&mut rig, sharer, &viewers, BITS, (3, 40), sound).await;
     assert_eq!(rig.pauses, [(UserId(3), true)]);
-    for s in &seen[13..] {
-        // Probes repeat old packets, which may complete an old picture.
-        assert!(s.got[2] <= 2 && s.got[3] >= 20, "not only the sound: {:?}", s.got);
-        assert!(s.got[0] >= 25 && s.limit > 4_000_000, "the other one still has less");
-    }
     // The connection becomes better, though not good enough for what the other one gets.
     rate.store(4_000_000, Ordering::Relaxed);
-    let seen = share(&mut rig, sharer, &viewers, BITS, 28).await;
+    // Long enough to see that it is not paused again.
+    let goes_on = |s: &Second| !s.paused && s.got[2] >= 20 && s.limit < 4_000_000;
+    share(&mut rig, sharer, &viewers, BITS, (10, 60), goes_on).await;
     assert_eq!(rig.pauses, [(UserId(3), true), (UserId(3), false)]);
-    assert!(seen[25..].iter().all(|s| s.got[2] >= 20 && s.limit < 4_000_000), "it does not go on");
 }

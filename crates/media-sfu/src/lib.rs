@@ -420,8 +420,8 @@ impl Engine {
             for (id, p) in self.peers.iter_mut().filter(|(_, p)| p.room == room && p.watching == Some(user)) {
                 let capacity = p.downlink.capacity;
                 let change = p.downlink.tick(now, rate);
-                if change == Some(Change::Remeasure) {
-                    p.rtc.bwe().reset(Bitrate::from(capacity));
+                if let Some(Change::Remeasure(from)) = change {
+                    p.rtc.bwe().reset(Bitrate::from(from));
                 } else if change.is_some() {
                     let paused = p.downlink.is_paused();
                     info!("user {}: screen paused: {paused}, {rate} bit/s of {capacity}", p.user);

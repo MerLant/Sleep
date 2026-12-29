@@ -11,7 +11,8 @@ pub const TICK: Duration = Duration::from_millis(250);
 /// What a connection is taken for until something has been sent over it. Packets are not
 /// sent much faster than that, so a low one would delay the first picture for everybody.
 pub const FIRST_GUESS: u64 = 10_000_000;
-/// The estimate needs some probes before it means anything.
+/// The estimate needs some probes before it means anything. Also when the picture goes on
+/// after a pause: see [`Downlink::before`].
 const GRACE: Duration = Duration::from_secs(3);
 /// Looked for on every connection, whatever is sent now: the picture may begin to move.
 const PLENTY: u64 = 10_000_000;
@@ -58,8 +59,8 @@ pub enum Change {
     Paused,
     /// The picture goes on.
     Resumed,
-    /// The estimate has to begin again, from the current one.
-    Remeasure,
+    /// The estimate has to begin again, from this one.
+    Remeasure(u64),
 }
 
 struct Paused {
@@ -76,6 +77,10 @@ pub struct Downlink {
     pub capacity: u64,
     since: Instant,
     resumed: Option<Instant>,
+    /// The estimate from when the picture went on, until it has settled. The keyframe is a
+    /// burst after almost nothing, for which the estimate may fall far below what the
+    /// connection takes, and need many seconds to grow again.
+    before: Option<u64>,
     /// For how long the stream has been too much, less the time it was not.
     excess: Duration,
     /// The lowest rate in that time: the sender has done what it could.
@@ -91,6 +96,7 @@ impl Downlink {
             capacity: FIRST_GUESS,
             since: now,
             resumed: None,
+            before: None,
             excess: Duration::ZERO,
             least: u64::MAX,
             paused: None,
@@ -132,17 +138,24 @@ impl Downlink {
                 let is_old = now.duration_since(paused.measured) >= REMEASURE;
                 return is_old.then(|| {
                     paused.measured = now;
-                    Change::Remeasure
+                    Change::Remeasure(self.capacity)
                 });
             }
             let goes_on = now.duration_since(*paused.fits.get_or_insert(now)) >= NOTICE;
             if goes_on {
-                (self.paused, self.resumed) = (None, Some(now));
+                (self.paused, self.resumed, self.before) = (None, Some(now), Some(self.capacity));
             }
             return goes_on.then_some(Change::Resumed);
         }
-        if !self.is_known(now) {
+        if !self.is_known(now) || self.resumed.is_some_and(|at| now.duration_since(at) < GRACE) {
             return None;
+        }
+        if let Some(before) = self.before.take()
+            && self.capacity < rate.min(before)
+        {
+            // If the connection is slow indeed, it falls again at once.
+            self.capacity = before;
+            return Some(Change::Remeasure(before));
         }
         if rate > self.capacity {
             self.excess += TICK;
@@ -212,8 +225,11 @@ mod tests {
         let mut link = Downlink::new(now);
         let mut pauses = vec![];
         for _ in 0..5 {
-            link.capacity = MEGABIT;
-            while link.tick(now, 2 * MEGABIT) != Some(Change::Paused) {
+            loop {
+                link.capacity = MEGABIT;
+                if link.tick(now, 2 * MEGABIT) == Some(Change::Paused) {
+                    break;
+                }
                 now += TICK;
             }
             let from = now;
@@ -226,6 +242,29 @@ mod tests {
         assert_eq!(pauses, [6, 11, 21, 41, 61]);
         pass(&mut link, &mut now, 70, 2 * MEGABIT);
         assert_eq!(link.pause, PAUSE);
+    }
+
+    #[test]
+    fn the_estimate_may_fall_when_the_picture_goes_on() {
+        let mut now = Instant::now();
+        let mut link = Downlink::new(now);
+        link.capacity = MEGABIT;
+        assert_eq!(pass(&mut link, &mut now, 8, 2 * MEGABIT).len(), 1);
+        link.capacity = 4 * MEGABIT;
+        while link.is_paused() {
+            link.tick(now, 2 * MEGABIT);
+            now += TICK;
+        }
+        // The sender still hears of it at once.
+        link.capacity = MEGABIT / 2;
+        assert!(pass(&mut link, &mut now, 2, 2 * MEGABIT).is_empty());
+        assert_eq!(link.limit(now), Some(175_000));
+        // Then it is measured anew, once, from what it was.
+        assert!(pass(&mut link, &mut now, 20, 2 * MEGABIT).is_empty());
+        assert_eq!(link.capacity, 4 * MEGABIT);
+        // One that stays too slow is paused again.
+        link.capacity = MEGABIT;
+        assert_eq!(pass(&mut link, &mut now, 6, 2 * MEGABIT).len(), 1);
     }
 
     #[test]
