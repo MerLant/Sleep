@@ -1,7 +1,7 @@
 //! Brings all voices to the same loudness.
 
 use sleep_plugin::{Block, CHUNK, Control, MONO, Node, Param, Plugin};
-use sleep_plugin_kit::filter::Biquad;
+use sleep_plugin_kit::loudness::{Weighting, factor, lufs};
 
 sleep_plugin::export! {
     nodes: &[Plugin {
@@ -20,12 +20,10 @@ sleep_plugin::export! {
     }],
 }
 
-/// Loudness is measured as in ITU-R BS.1770.
 /// Only speech counts, so pauses are not raised to the loudness of speech.
 struct Level {
     target: f32,
-    /// Makes the level follow what the ear finds loud.
-    weighting: [Biquad; 2],
+    weighting: Weighting,
     /// Mean power of recent speech, and how many blocks it is made of.
     speech: f64,
     heard: u32,
@@ -51,29 +49,7 @@ impl Level {
     const FALL: f32 = 4.0;
 
     fn new() -> Self {
-        Self {
-            target: 0.0,
-            weighting: [
-                Biquad::new(
-                    [1.535_124_859_586_97, -2.691_696_189_406_38, 1.198_392_810_852_85],
-                    [-1.690_659_293_182_41, 0.732_480_774_215_85],
-                ),
-                Biquad::new([1.0, -2.0, 1.0], [-1.990_047_454_833_98, 0.990_072_250_366_21]),
-            ],
-            speech: 0.0,
-            heard: 0,
-            now: 0.0,
-            gain_db: 0.0,
-        }
-    }
-
-    fn power(&mut self, samples: &[f32; CHUNK]) -> f64 {
-        let [shelf, high_pass] = &mut self.weighting;
-        samples.iter().map(|s| high_pass.run(shelf.run(f64::from(*s))).powi(2)).sum::<f64>() / CHUNK as f64
-    }
-
-    fn loudness(power: f64) -> f32 {
-        (10.0 * power.log10() - 0.691) as f32
+        Self { target: 0.0, weighting: Weighting::default(), speech: 0.0, heard: 0, now: 0.0, gain_db: 0.0 }
     }
 }
 
@@ -85,8 +61,8 @@ impl Node for Level {
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         let speech = block.speech;
         let samples = block.through();
-        let power = self.power(samples);
-        if speech >= Self::SPEECH && Self::loudness(power) > Self::FLOOR {
+        let power = self.weighting.power(samples);
+        if speech >= Self::SPEECH && lufs(power) > Self::FLOOR {
             self.heard = (self.heard + 1).min(Self::MEMORY);
             self.speech += (power - self.speech) / f64::from(self.heard);
         }
@@ -95,21 +71,17 @@ impl Node for Level {
         let wanted = if self.heard < Self::ENOUGH {
             0.0
         } else {
-            (self.target - Self::loudness(self.speech)).clamp(-Self::MAX_CUT, Self::MAX_BOOST)
+            (self.target - lufs(self.speech)).clamp(-Self::MAX_CUT, Self::MAX_BOOST)
         };
-        let wanted = wanted.min(self.target + Self::HEADROOM - Self::loudness(self.now));
-        let from = db(self.gain_db);
+        let wanted = wanted.min(self.target + Self::HEADROOM - lufs(self.now));
+        let from = factor(self.gain_db);
         self.gain_db += (wanted - self.gain_db).clamp(-Self::FALL, Self::RISE);
-        let step = (db(self.gain_db) - from) / CHUNK as f32;
+        let step = (factor(self.gain_db) - from) / CHUNK as f32;
         for (n, s) in samples.iter_mut().enumerate() {
             *s *= from + step * (n + 1) as f32;
         }
         Ok(())
     }
-}
-
-fn db(gain: f32) -> f32 {
-    10f32.powf(gain / 20.0)
 }
 
 #[cfg(test)]
@@ -121,7 +93,7 @@ mod tests {
         let mut last = 0.0;
         for b in 0..blocks {
             let turn = |n: usize| ((b * CHUNK + n) as f32 * hz / 48_000.0).fract() * std::f32::consts::TAU;
-            let input = [std::array::from_fn(|n| turn(n).sin() * db(level))];
+            let input = [std::array::from_fn(|n| turn(n).sin() * factor(level))];
             let mut output = [[0.0; CHUNK]];
             node.process(&mut Block { inputs: &input, outputs: &mut output, speech }).unwrap();
             last = output[0].iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -140,7 +112,7 @@ mod tests {
     fn loudness_is_measured_by_the_standard() {
         let mut l = level(-20.0);
         tone(&mut l, 997.0, 0.0, 1.0, 300);
-        assert!((Level::loudness(l.speech) + 3.01).abs() < 0.1, "{}", Level::loudness(l.speech));
+        assert!((lufs(l.speech) + 3.01).abs() < 0.1, "{}", lufs(l.speech));
     }
 
     #[test]

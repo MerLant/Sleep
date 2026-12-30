@@ -11,7 +11,8 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 
 use libloading::{Library, Symbol};
-use sleep_plugin::{Block, CHUNK, Control, MONO, Node, Param, Plugin, SAMPLE_RATE};
+use sleep_plugin::{Block, CHUNK, Control, MONO, Node, Param, Plugin, SAMPLE_RATE, Samples};
+use sleep_plugin_kit::loudness::{Weighting, factor, lufs};
 
 const LIBRARY: &str = if cfg!(target_os = "macos") {
     "lib/libgiga-edge-enhance.dylib"
@@ -45,7 +46,7 @@ sleep_plugin::export! {
                 initial: -15.0,
                 control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "дБ" },
             }],
-            create: |directory, _| Ok(Box::new(Loudness::new(directory, -15.0)?)),
+            create: |directory, _| Ok(Box::new(Loudness::new(directory)?)),
         },
     ],
 }
@@ -58,7 +59,7 @@ type DestroyContext = unsafe extern "C" fn(Handle, *mut Handle);
 type FrameSize = unsafe extern "C" fn(Handle, *mut u64) -> c_int;
 type Denoise = unsafe extern "C" fn(Handle, Handle, *const u8, u64, *mut *mut u8, *mut u64) -> c_int;
 type FreeProcess = unsafe extern "C" fn(Handle);
-type AddLoudness = unsafe extern "C" fn(Handle, u32, f32, f32, f32, u32, u32) -> c_int;
+type AddLimiter = unsafe extern "C" fn(Handle) -> c_int;
 type Process = unsafe extern "C" fn(Handle, *const u8, u64, *mut *mut u8, *mut u64) -> c_int;
 
 #[cfg(not(windows))]
@@ -232,41 +233,35 @@ impl Drop for Denoiser {
     }
 }
 
-/// The library's defaults for 48 kHz. Its speech detector, off by default, is
-/// on here: otherwise pauses are amplified to the loudness of speech.
-const MAX_GAIN_DB: f32 = 30.0;
-const BYPASS_SECONDS: f32 = 0.1;
-
-/// Loudness normalisation followed by a limiter.
+/// Loudness normalisation followed by the library's limiter.
+///
+/// The library has a loudness control too, but it is told of speech only by a detector of
+/// its own. That one costs up to 1 ms per block on Windows, while the client has
+/// searched for speech already. Without it, a quiet voice after a loud one stays quiet.
 pub struct Loudness {
-    library: &'static Library,
-    target_db: f32,
     leveller: Leveller,
+    limiter: Limiter,
     output: VecDeque<f32>,
 }
 
 impl Loudness {
-    pub fn new(directory: &Path, target_db: f32) -> Result<Self, String> {
-        let library = library(directory)?;
-        Ok(Self { library, target_db, leveller: Leveller::new(library, target_db)?, output: VecDeque::new() })
+    pub fn new(directory: &Path) -> Result<Self, String> {
+        let limiter = Limiter::new(library(directory)?)?;
+        Ok(Self { leveller: Leveller::default(), limiter, output: VecDeque::new() })
     }
 }
 
 impl Node for Loudness {
     fn configure(&mut self, values: &[f32]) {
-        // The library takes the target only on creation, which is quick.
-        if let [target_db] = *values
-            && target_db != self.target_db
-            && let Ok(leveller) = Leveller::new(self.library, target_db)
-        {
-            (self.leveller, self.target_db) = (leveller, target_db);
-        }
+        self.leveller.target = values[0];
     }
 
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        let mut samples = block.inputs[0];
+        self.leveller.run(&mut samples, block.speech);
         // SAFETY: the handle is alive, and the size matches the buffer.
-        collect(&block.inputs[0], &mut self.output, |data, len, out, out_len| unsafe {
-            (self.leveller.process)(self.leveller.handle, data, len, out, out_len)
+        collect(&samples, &mut self.output, |data, len, out, out_len| unsafe {
+            (self.limiter.process)(self.limiter.handle, data, len, out, out_len)
         })?;
         if self.output.len() >= CHUNK {
             block.outputs[0].iter_mut().zip(self.output.drain(..CHUNK)).for_each(|(s, o)| *s = o);
@@ -275,34 +270,92 @@ impl Node for Loudness {
     }
 }
 
+/// Finds the gain that brings speech to the target.
+#[derive(Default)]
 struct Leveller {
+    target: f32,
+    weighting: Weighting,
+    /// Power of the last blocks of speech. Pauses do not count, so they keep the gain
+    /// and are not raised to the loudness of speech.
+    speech: VecDeque<f64>,
+    /// Power right now, whatever the sound.
+    now: f64,
+    gain_db: f32,
+}
+
+impl Leveller {
+    const SPEECH: f32 = 0.5;
+    /// Below this it is a distant voice or a mistake of the detector.
+    const FLOOR: f32 = -60.0;
+    /// Speech needed before it is trusted: 100 ms.
+    const ENOUGH: usize = 10;
+    /// Speech it is averaged over: 3 s.
+    const MEMORY: usize = 300;
+    const MAX_GAIN: f32 = 30.0;
+    /// Sudden loudness may exceed the target by this much.
+    const HEADROOM: f32 = 6.0;
+    /// Largest changes per block, in dB: quick to protect, slower to raise.
+    const RISE: f32 = 0.3;
+    const FALL: f32 = 4.0;
+
+    /// The gain that this block should have, in dB.
+    fn wanted(&mut self, power: f64, speech: f32) -> f32 {
+        if speech >= Self::SPEECH && lufs(power) > Self::FLOOR {
+            if self.speech.len() == Self::MEMORY {
+                self.speech.pop_front();
+            }
+            self.speech.push_back(power);
+        }
+        self.now += (power - self.now) * if power > self.now { 0.3 } else { 0.03 };
+        let steady = if self.speech.len() < Self::ENOUGH {
+            0.0
+        } else {
+            let mean = self.speech.iter().sum::<f64>() / self.speech.len() as f64;
+            (self.target - lufs(mean)).clamp(-Self::MAX_GAIN, Self::MAX_GAIN)
+        };
+        steady.min(self.target + Self::HEADROOM - lufs(self.now))
+    }
+
+    fn run(&mut self, samples: &mut Samples, speech: f32) {
+        let power = self.weighting.power(samples);
+        let wanted = self.wanted(power, speech);
+        let from = factor(self.gain_db);
+        self.gain_db += (wanted - self.gain_db).clamp(-Self::FALL, Self::RISE);
+        let step = (factor(self.gain_db) - from) / CHUNK as f32;
+        for (n, s) in samples.iter_mut().enumerate() {
+            *s *= from + step * (n + 1) as f32;
+        }
+    }
+}
+
+struct Limiter {
     handle: Handle,
     process: Process,
     free: FreeProcess,
 }
 
 // SAFETY: as for `Denoiser`.
-unsafe impl Send for Leveller {}
+unsafe impl Send for Limiter {}
 
-impl Leveller {
-    fn new(library: &Library, target_db: f32) -> Result<Self, String> {
+impl Limiter {
+    fn new(library: &Library) -> Result<Self, String> {
         // SAFETY: the types match c_api.h; an empty config selects the defaults.
         unsafe {
             let init: Init = function(library, "GigaEdgeEnhanceAudioProcessInit")?;
-            let add: AddLoudness = function(library, "GigaEdgeEnhanceAudioProcessAddLcWithParam")?;
+            let add: AddLimiter = function(library, "GigaEdgeEnhanceAudioProcessAddLim")?;
             let mut new = Self {
                 handle: null_mut(),
                 process: function(library, "GigaEdgeEnhanceAudioProcessChunkFp")?,
                 free: function(library, "GigaEdgeEnhanceAudioProcessFree")?,
             };
-            check("громкость", init(c"".as_ptr(), &mut new.handle))?;
-            check("громкость", add(new.handle, SAMPLE_RATE, target_db, BYPASS_SECONDS, MAX_GAIN_DB, 1, 1))?;
+            check("ограничитель", init(c"".as_ptr(), &mut new.handle))?;
+            check("ограничитель", add(new.handle))?;
             Ok(new)
         }
     }
 }
 
-impl Drop for Leveller {
+impl Drop for Limiter {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             // SAFETY: the handle is alive and not used again.
@@ -374,6 +427,46 @@ mod tests {
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    /// Feeds blocks of a 997 Hz tone of this level; returns the last level, in dB.
+    fn tone(leveller: &mut Leveller, level: f32, speech: f32, blocks: usize) -> f32 {
+        let mut peak = 0.0;
+        for b in 0..blocks {
+            let turn = |n: usize| ((b * CHUNK + n) as f32 * 997.0 / 48_000.0).fract() * std::f32::consts::TAU;
+            let mut samples = std::array::from_fn(|n| turn(n).sin() * factor(level));
+            leveller.run(&mut samples, speech);
+            peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        }
+        20.0 * peak.log10()
+    }
+
+    #[test]
+    fn a_quiet_voice_is_raised_also_after_a_loud_one() {
+        let mut leveller = Leveller { target: -15.0, ..Leveller::default() };
+        // A tone has 3 dB more at its peaks than in LUFS.
+        for level in [-32.0, -6.0, -32.0] {
+            let out = tone(&mut leveller, level, 1.0, 500);
+            assert!((out + 12.0).abs() < 0.3, "{level} dB -> {out} dB");
+        }
+    }
+
+    #[test]
+    fn pauses_keep_the_gain_and_sudden_loudness_is_caught() {
+        let mut leveller = Leveller { target: -15.0, ..Leveller::default() };
+        let silence = tone(&mut leveller, -55.0, 0.0, 500);
+        assert!((silence + 55.0).abs() < 0.3, "raised to {silence} dB before anybody spoke");
+        tone(&mut leveller, -32.0, 1.0, 500);
+        let noise = tone(&mut leveller, -55.0, 0.0, 2000);
+        assert!((noise + 35.0).abs() < 0.3, "noise went to {noise} dB");
+        let clip = tone(&mut leveller, -3.0, 0.0, 10);
+        assert!((clip + 6.0).abs() < 1.0, "a clip went to {clip} dB");
+    }
+
+    fn loudness() -> Loudness {
+        let mut node = Loudness::new(&installed()).unwrap();
+        node.configure(&[-15.0]);
+        node
     }
 
     fn installed() -> PathBuf {
@@ -451,7 +544,7 @@ mod tests {
             let t = i as f32 / 48_000.0;
             (t * 200.0 * std::f32::consts::TAU).sin() * 0.02 * (t * 20.0).sin().abs()
         };
-        let mut node = Loudness::new(&installed(), -15.0).unwrap();
+        let mut node = loudness();
         let (out, mean, worst) = run(&mut node, 10, quiet);
         let input: Vec<f32> = (0..out.len()).map(quiet).collect();
         let (before, after) = (rms(&input), rms(&out[out.len() / 2..]));
@@ -464,7 +557,7 @@ mod tests {
     #[ignore = "needs the GigaEdge library"]
     fn a_new_target_is_quick_and_takes_effect() {
         let tone = |i: usize| (i as f32 * 200.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.1;
-        let mut node = Loudness::new(&installed(), -15.0).unwrap();
+        let mut node = loudness();
         let loud = rms(&run(&mut node, 6, tone).0[4 * 48_000..]);
         let start = Instant::now();
         node.configure(&[-27.0]);

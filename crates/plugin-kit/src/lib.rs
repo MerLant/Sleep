@@ -4,6 +4,7 @@
 pub mod annexb;
 pub mod clock;
 pub mod filter;
+pub mod loudness;
 pub mod panel;
 pub mod sharing;
 

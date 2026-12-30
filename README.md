@@ -194,7 +194,7 @@ cargo run --release -p sleep-media-audio --example cable -- "Line 1 (Virtual Aud
 
 **Ровная громкость** (`level`) приводит голоса собеседников к одной громкости (ITU-R BS.1770, по умолчанию −20 LUFS). Меряет только речь, поэтому шум в паузах не раздувается, а крики и громкие звуки прижимает сразу.
 
-[GigaEdge Enhance](https://github.com/salute-developers/giga-edge-enhance) (`gigaedge`, MIT) — нейросетевое шумоподавление и выравнивание громкости. Библиотека и модель скачиваются при сборке плагина. Есть сборки для macOS, Linux x86_64 и Windows x86_64; проверено на macOS arm64 и Windows.
+[GigaEdge Enhance](https://github.com/salute-developers/giga-edge-enhance) (`gigaedge`, MIT) — нейросетевое шумоподавление и выравнивание громкости. Речь в «Громкости» ищет детектор клиента, а не библиотеки: второй такой же занимал бы на Windows до 1 мс на каждого собеседника. Библиотека и модель скачиваются при сборке плагина. Есть сборки для macOS, Linux x86_64 и Windows x86_64; проверено на macOS arm64 и Windows.
 
 ### Плагины
 
