@@ -1,5 +1,5 @@
-//! The usual [page](PAGE) for sharing a screen: the source, the sound, the size and the
-//! frame rate, and [options](Offer::options) of the plugin's own.
+//! The usual button and [page](PAGE) for sharing a screen: the source, the sound, the size
+//! and the frame rate, and [options](Offer::options) of the plugin's own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 
 use sleep_plugin::sound::{App, Listen, Sound, Sounds};
 use sleep_plugin::ui::{
-    Align, App as Window, Client, Color, Image, Input, Look, Part, Setup, Ui, View, button, choice, column, icon,
-    icon_button, image, note, param, row, section, slider, text, wrap,
+    Align, App as Window, Client, Color, Image, Input, Look, Part, Region, Setup, Ui, View, button, choice, column,
+    icon, icon_button, image, note, param, row, section, slider, text, wrap,
 };
-use sleep_plugin::video::{Kind, PAGE, Request, Source};
+use sleep_plugin::video::{Kind, Request, Source};
 use sleep_plugin::{Control, Param};
+
+/// The id of the page.
+pub const PAGE: &str = "share";
 
 /// What the page remembers, by name.
 type Values = BTreeMap<String, String>;
@@ -57,26 +60,48 @@ impl SharePage {
 
 impl Ui for SharePage {
     fn view(&mut self, app: &Window) -> Vec<Part> {
-        if app.page.as_deref() != Some(PAGE) {
+        let (shown, open) = (app.shown.is_some(), app.page.as_deref() == Some(PAGE));
+        // It never stops anything by itself: that is on the page it opens.
+        let tooltip = if shown {
+            "Вы показываете экран: настроить или остановить"
+        } else {
+            "Показать экран"
+        };
+        let switch = icon_button("open", "monitor-up", tooltip).chosen(open).enabled(app.connected);
+        let switch = if shown { switch.look(Look::Danger) } else { switch };
+        let switch = Part::before(Region::Switches, switch);
+        if !open {
             self.basics = None;
-            return vec![];
+            return vec![switch];
+        }
+        if app.room.is_none() {
+            self.client.close();
         }
         let new = || Basics::open(self.offer, &read(&self.file), app.shown.as_ref());
         let basics = self.basics.get_or_insert_with(new);
-        let label = if app.shown.is_some() {
-            "Переключить показ"
-        } else {
-            "Начать демонстрацию"
-        };
+        let label = if shown { "Переключить показ" } else { "Начать показ" };
         let news = basics.request().is_some_and(|r| app.shown.as_ref() != Some(&r));
-        let start = row([button("start", label).look(Look::Primary).enabled(news)]);
+        let start = button("start", label).look(Look::Primary).enabled(news);
+        let hint = shown.then(|| note("Качество и звук меняются сразу, другое окно — по кнопке"));
+        let stop = shown.then(|| button("stop", "Остановить").with_icon("monitor-off").look(Look::Danger));
+        let buttons = row(stop.into_iter().chain([start])).justify(Align::End);
+        let bottom = column(hint.into_iter().chain([buttons])).padding(16.0);
         let line = row([]).height(1.0).background(Color::Line);
         let all = column(basics.view()).gap(16.0).padding(16.0).grow().scroll();
-        let page = column([all, line, start.justify(Align::End).padding(16.0)]).gap(0.0).grow();
-        vec![Part::page(PAGE, "Демонстрация экрана", page)]
+        let page = column([all, line, bottom]).gap(0.0).grow();
+        vec![switch, Part::page(PAGE, "Показ экрана", page)]
     }
 
     fn input(&mut self, id: &str, input: Input, app: &Window) {
+        match id {
+            "open" if app.page.as_deref() == Some(PAGE) => return self.client.close(),
+            "open" => return self.client.open(PAGE),
+            "stop" => {
+                self.client.stop_sharing();
+                return self.client.close();
+            }
+            _ => {}
+        }
         let Some(basics) = &mut self.basics else { return };
         if id == "start" {
             if let Some(request) = basics.request() {
@@ -544,14 +569,16 @@ mod tests {
             _ => panic!("nothing is shared"),
         };
         let mut page = open();
-        let mut app = Window::default();
+        let mut app = Window { room: Some(1), ..Window::default() };
         // It does not look for windows before it is open.
-        assert!(page.view(&app).is_empty());
+        assert_eq!(page.view(&app).len(), 1);
+        page.input("open", Input::Click, &app);
+        assert!(matches!(actions.try_recv(), Ok(Action::Open(page)) if page == PAGE));
         page.input("source:window:1", Input::Click, &app);
         app.page = Some(PAGE.into());
         let enabled = |parts: &[Part]| {
             let mut enabled = None;
-            parts[0].view.walk(&mut |v| {
+            parts[1].view.walk(&mut |v| {
                 if let (Some("start"), What::Button { enabled: yes, .. }) = (v.id.as_deref(), &v.what) {
                     enabled = Some(*yes);
                 }
@@ -586,6 +613,14 @@ mod tests {
         assert!(enabled(&page.view(&app)));
         page.input("start", Input::Click, &app);
         assert_eq!(shared().0.source, "window:2");
+        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
+        page.input("stop", Input::Click, &app);
+        assert!(matches!(actions.try_recv(), Ok(Action::StopSharing)));
+        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
+        // There is nobody to show it to.
+        app.room = None;
+        page.view(&app);
+        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
         std::fs::remove_dir_all(&data).unwrap();
     }
 

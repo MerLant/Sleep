@@ -14,14 +14,12 @@ use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
 use sleep_media_audio::{Extension, Track};
-use sleep_media_video::sharers;
-use sleep_plugin::loader::Plugin;
 use sleep_plugin::ui::{self, Region};
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
 use super::plugin_ui::Owner;
-use super::{AppView, Ask, Center, Stage, TYPING_SHOWN};
+use super::{AppView, Ask, Center, Deleting, Stage, TYPING_SHOWN, Tab};
 use crate::backend::Command;
 use crate::settings::{Heard, Volumes};
 
@@ -33,10 +31,9 @@ const TRUST: &str = "Плагин получит доступ ко всему: �
 /// Messages of one author closer than this share a header.
 const GROUP_MS: i64 = 5 * 60 * 1000;
 
-/// The size of a face in the strip.
-const FACE: f32 = 28.0;
 const STRIP_HEIGHT: f32 = 44.0;
-const MENU_WIDTH: f32 = 284.0;
+/// The list of topics and rooms.
+const LIST_WIDTH: f32 = 236.0;
 
 /// Lines longer than this are hard to read.
 const READABLE: f32 = 860.0;
@@ -45,6 +42,10 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.name_topic(window, cx);
         self.prepare_plugins(window, cx);
+        // Without a focus nobody hears the keys.
+        if window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         let content = match self.stage {
             Stage::Starting => empty("Sleep", "Подключение…").into_any_element(),
             Stage::SignedOut => self.sign_in_view(cx).into_any_element(),
@@ -59,6 +60,13 @@ impl Render for AppView {
             .text_sm()
             .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.6))
             .on_drop(cx.listener(Self::drop_files))
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.stage == Stage::Main && this.escape() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(content)
             .when(self.stage == Stage::Main, |d| d.children(self.above_window(cx)))
             .children(self.plugin_dialog(cx))
@@ -194,61 +202,40 @@ impl AppView {
         Some(shade.flex().items_center().justify_center().child(card))
     }
 
-    // ---- the middle: what we read or watch ----
+    // ---- the window ----
 
-    /// Channels and chat share one pane. Switching between them never resizes the video.
+    /// The list, what we watch or have opened, and the messages: everything has a place of
+    /// its own, whatever else is open.
     fn main_view(&mut self, width: gpui::Pixels, cx: &mut Cx) -> Div {
         let wide = width > px(1080.0);
-        let native_video = self.native.is_some() && self.center == Center::Content && self.watching.is_some();
         let menu = self.participant_menu(cx).map(|menu| {
-            let left = if native_video {
-                width - px(MENU_WIDTH + 10.0)
-            } else {
-                (self.menu_x - px(MENU_WIDTH / 2.0)).clamp(px(8.0), width - px(MENU_WIDTH + 8.0))
-            };
-            menu.absolute().left(left).bottom(px(STRIP_HEIGHT + 4.0))
+            // Over the list: a native video layer would cover it anywhere else.
+            menu.absolute().left(px(6.0)).bottom(px(STRIP_HEIGHT + 6.0))
         });
-        let body = match (self.center, self.watching) {
+        let stage = match (self.center, self.watching) {
             (Center::Settings, _) => Some(self.settings_view(cx).into_any_element()),
             (Center::People, _) => Some(self.members_view(cx).into_any_element()),
             (Center::Page(plugin), _) => Some(self.page_view(plugin, cx)),
-            (Center::Content, Some(user)) => Some(self.screen_view(user, cx).into_any_element()),
+            (Center::Content, Some(user)) => Some(self.screen_view(user, wide, cx).into_any_element()),
             (Center::Content, None) => None,
         };
-        let chat_hidden = self.panel_hidden();
-        let split = body.is_some();
+        let beside = stage.is_some();
+        let chat = (!self.panel_hidden()).then(|| {
+            let place = div().h_full().min_w_0();
+            let place = if beside {
+                let width = if wide { 320.0 } else { 300.0 };
+                place.flex_none().w(px(width)).border_l_1().border_color(color::line())
+            } else {
+                place.flex_1()
+            };
+            place.child(self.chat_view(cx))
+        });
         let middle = div()
             .size_full()
             .flex()
-            .children(body.map(|body| div().flex_1().min_w_0().h_full().child(body)))
-            // A native video layer would cover an overlay. Keep the menu in the chat column.
-            .when(split && native_video && chat_hidden && menu.is_some(), |d| {
-                d.child(div().flex_none().w(px(MENU_WIDTH + 20.0)))
-            })
-            .when(!split || !chat_hidden, |d| {
-                d.child(
-                    div()
-                        .h_full()
-                        .min_w_0()
-                        .map(|d| {
-                            if split {
-                                d.flex_none()
-                                    .w(px(if wide { 320.0 } else { 304.0 }))
-                                    .border_l_1()
-                                    .border_color(color::line())
-                            } else {
-                                d.flex_1()
-                            }
-                        })
-                        .map(|d| {
-                            if self.selected.is_some() {
-                                d.child(self.chat_view(cx))
-                            } else {
-                                d.child(self.channels(split, cx))
-                            }
-                        }),
-                )
-            });
+            .child(self.channels(cx))
+            .children(stage.map(|stage| div().flex_1().min_w_0().h_full().child(stage)))
+            .children(chat);
         div()
             .relative()
             .size_full()
@@ -258,8 +245,6 @@ impl AppView {
             .when(!self.online, |d| {
                 d.child(div().px_4().py_1().text_xs().text_color(color::moon()).child("Нет связи, переподключаюсь…"))
             })
-            .children(self.adding.then(|| self.adding_row(cx)))
-            .children(self.invite.clone().map(|code| self.invite_card(code, cx)))
             .child(div().flex_1().min_h_0().child(middle))
             // In the flow, not above it: nothing can cover a screen that a plugin draws.
             .children(
@@ -267,7 +252,7 @@ impl AppView {
                     div().flex_none().mx_4().my_2().px_4().py_2().rounded_lg().bg(color::raised()).child(text)
                 }),
             )
-            .child(self.strip(wide, cx))
+            .child(self.strip(cx))
             .children(menu)
     }
 
@@ -285,6 +270,7 @@ impl AppView {
             })
         };
         let [before, after] = self.around(&Region::TopBar, cx);
+        let (people, settings) = (self.center == Center::People, self.center == Center::Settings);
         div()
             .relative()
             .flex_none()
@@ -299,8 +285,8 @@ impl AppView {
             .children(before)
             .child(
                 handle("server")
-                    .flex_none()
-                    .max_w(px(180.0))
+                    .flex_1()
+                    .min_w(px(24.0))
                     .pr_5()
                     .flex()
                     .items_center()
@@ -309,55 +295,20 @@ impl AppView {
                     .child(icon("moon").size_4().flex_none().text_color(color::moon()))
                     .child(div().min_w_0().truncate().child(host)),
             )
-            .when(self.selected.is_some(), |d| {
-                let unread = self.model.unread.len();
-                let label =
-                    if unread == 0 { "← Каналы".to_owned() } else { format!("← Каналы · {unread}") };
-                d.child(
-                    div().h(px(48.0)).flex_none().flex().items_center().pr_3().child(
-                        Button::new("back-to-channels")
-                            .small()
-                            .outline()
-                            .label(label)
-                            .accessibility_label("Назад к каналам")
-                            .on_click(cx.listener(|this, _, _, cx| this.show_channels(cx))),
-                    ),
-                )
-            })
-            .children(self.selected.and_then(|id| self.model.channel(id)).map(|c| {
-                div()
-                    .h(px(48.0))
-                    .min_w_0()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .text_color(color::moon())
-                    .child(icon("hash").size_4().flex_none())
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(full_name("current-topic", c.name.clone())),
-                    )
-            }))
-            .child(handle("handle").flex_1().min_w(px(24.0)))
             .child(
                 div()
                     .h(px(48.0))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .when(self.watching.is_some() && self.center == Center::Content, |d| {
                         d.child(
-                            Button::new("toggle-chat")
-                                .small()
-                                .ghost()
-                                .label(match (self.chat_hidden, self.selected.is_some()) {
-                                    (true, true) => "Показать чат",
-                                    (false, true) => "Скрыть чат",
-                                    (true, false) => "Показать каналы",
-                                    (false, false) => "Скрыть каналы",
+                            toggle("toggle-chat", "Чат", !self.chat_hidden)
+                                .tooltip(if self.chat_hidden {
+                                    "Показать чат"
+                                } else {
+                                    "Скрыть чат"
                                 })
                                 .on_click(act(cx, |this, _| {
                                     this.chat_hidden = !this.chat_hidden;
@@ -365,91 +316,24 @@ impl AppView {
                                 })),
                         )
                     })
-                    .child(
-                        Button::new("everybody")
-                            .small()
-                            .outline()
-                            .icon(icon("users"))
-                            .label(if self.center == Center::People {
-                                "Закрыть список"
+                    .child(toggle("everybody", "Участники", people).icon(icon("users")).on_click(act(
+                        cx,
+                        move |this, _| {
+                            this.center = if people { Center::Content } else { Center::People };
+                        },
+                    )))
+                    .child(toggle("settings", "Настройки", settings).icon(icon("settings")).on_click(act(
+                        cx,
+                        move |this, _| {
+                            if settings {
+                                this.center = Center::Content;
                             } else {
-                                "Участники сервера"
-                            })
-                            .tooltip(if self.center == Center::People {
-                                "Закрыть список участников"
-                            } else if self.watching.is_some() {
-                                "Открыть список и голосовые комнаты на месте трансляции"
-                            } else {
-                                "Кто в сети и в какой комнате"
-                            })
-                            .selected(self.center == Center::People)
-                            .on_click(act(cx, |this, _| {
-                                this.center =
-                                    if this.center == Center::People { Center::Content } else { Center::People };
-                            })),
-                    )
-                    .when(self.model.my_role().can_manage_channels(), |d| {
-                        d.child(
-                            icon_button(
-                                "add",
-                                if self.adding { "x" } else { "plus" },
-                                if self.adding {
-                                    "Закрыть меню создания"
-                                } else {
-                                    "Создать комнату, тему или приглашение"
-                                },
-                            )
-                            .small()
-                            .outline()
-                            .label(if self.adding { "Закрыть" } else { "Создать ▾" })
-                            .on_click(act(cx, |this, _| {
-                                this.adding = !this.adding;
-                                this.creating = None;
-                            })),
-                        )
-                    })
-                    .child(icon_button("settings", "settings", "Настройки").on_click(act(cx, |this, _| {
-                        if this.center == Center::Settings {
-                            this.center = Center::Content;
-                        } else {
-                            this.open_settings();
-                        }
-                    }))),
+                                this.open_settings();
+                            }
+                        },
+                    ))),
             )
             .children(after)
-    }
-
-    fn adding_row(&self, cx: &mut Cx) -> impl IntoElement {
-        let row = div().flex_none().px_4().pb_3().flex().items_center().gap_2();
-        if let Some(kind) = self.creating {
-            let title = if kind == ChannelKind::Voice { "Новая комната" } else { "Новая тема" };
-            return row
-                .child(div().flex_none().text_color(color::muted()).child(title))
-                .child(div().flex_1().child(Input::new(&self.fields.channel).small()));
-        }
-        let new = |id, label, kind| {
-            Button::new(id).small().outline().label(label).on_click(cx.listener(move |this, _, window, cx| {
-                this.creating = Some(kind);
-                this.fields.channel.update(cx, |s, cx| s.focus(window, cx));
-                cx.notify();
-            }))
-        };
-        row.child(new("new-room", "Создать комнату…", ChannelKind::Voice))
-            .child(new("new-topic", "Создать тему…", ChannelKind::Text))
-            .when(self.model.my_role().can_invite(), |d| d.child(self.invite_button(cx)))
-    }
-
-    fn invite_button(&self, cx: &mut Cx) -> Button {
-        Button::new("invite")
-            .small()
-            .outline()
-            .icon(icon("user-plus"))
-            .label("Создать приглашение")
-            .disabled(self.invite.is_some())
-            .on_click(act(cx, |this, _| {
-                this.adding = false;
-                this.backend.send(Command::CreateInvite);
-            }))
     }
 
     fn invite_card(&self, code: String, cx: &mut Cx) -> impl IntoElement {
@@ -463,12 +347,13 @@ impl AppView {
             .rounded_lg()
             .bg(color::raised())
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(170.0))
                     .child(div().text_xs().text_color(color::muted()).child("Приглашение на одного человека"))
                     .child(div().text_color(color::moon()).child(code)),
             )
@@ -482,10 +367,10 @@ impl AppView {
     }
 
     /// A screen, and below it what belongs to it: nothing can lie over the picture.
-    fn screen_view(&mut self, user: UserId, cx: &mut Cx) -> impl IntoElement + use<> {
+    fn screen_view(&mut self, user: UserId, wide: bool, cx: &mut Cx) -> impl IntoElement + use<> {
         let title = match &self.picture {
-            Some((width, height)) => format!("{} · {width}×{height}", self.model.name(user)),
-            None => self.model.name(user).to_owned(),
+            Some((width, height)) if wide => format!("{} · {width}×{height}", self.model.name(user)),
+            _ => self.model.name(user).to_owned(),
         };
         let volume = self.volume(user, Heard::Screen, cx).into_any_element();
         let picture = self
@@ -533,14 +418,16 @@ impl AppView {
                     .gap_2()
                     .children(before)
                     .child(icon("monitor-up").size_4().flex_none().text_color(color::moon()))
-                    .child(div().flex_1().min_w_0().child(full_name("screen-name", title)))
+                    .child(div().flex_1().min_w(px(40.0)).child(full_name("screen-name", title)))
                     .child(icon("volume-2").size_3p5().flex_none().text_color(color::faint()))
-                    .child(div().flex_none().text_xs().text_color(color::muted()).child("Звук стрима"))
-                    .child(div().w(px(150.0)).flex_none().child(volume))
+                    .when(wide, |d| {
+                        d.child(div().flex_none().text_xs().text_color(color::muted()).child("Звук стрима"))
+                    })
+                    .child(div().w(px(if wide { 150.0 } else { 120.0 })).flex_none().child(volume))
                     .child(
-                        icon_button("stop-watching", "x", "Закрыть просмотр")
+                        icon_button("stop-watching", "x", "Закрыть экран")
                             .small()
-                            .label("Закрыть просмотр")
+                            .label(if wide { "Закрыть экран" } else { "Закрыть" })
                             .on_click(act(cx, |this, cx| this.stop_watching(cx))),
                     )
                     .children(after),
@@ -554,13 +441,24 @@ impl AppView {
             .flex()
             .items_center()
             .gap_2()
-            .when(self.model.my_role().can_invite() && !self.adding, |d| d.child(self.invite_button(cx)))
+            .when(self.model.my_role().can_invite(), |d| {
+                d.child(
+                    Button::new("invite")
+                        .small()
+                        .outline()
+                        .icon(icon("user-plus"))
+                        .label("Пригласить")
+                        .disabled(self.invite.is_some())
+                        .on_click(act(cx, |this, _| this.backend.send(Command::CreateInvite))),
+                )
+            })
             .child(self.close_button(cx));
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(self.header("Участники сервера", Some(actions.into_any_element())))
+            .child(self.header("Участники", Some(actions.into_any_element())))
+            .children(self.invite.clone().map(|code| self.invite_card(code, cx)))
             .child(
                 div()
                     .id("members")
@@ -612,14 +510,19 @@ impl AppView {
         })
     }
 
-    // ---- below: rooms, people and our own switches ----
+    // ---- below: the call ----
 
     /// Keep the call controls below both the chat and the native video surface.
-    fn strip(&self, wide: bool, cx: &mut Cx) -> impl IntoElement {
-        let room = self
-            .voice
-            .as_ref()
-            .and_then(|v| self.model.channel(v.channel).map(|c| self.room(c, !v.connected, wide, cx)));
+    fn strip(&self, cx: &mut Cx) -> impl IntoElement {
+        let room = self.voice.as_ref().map(|v| {
+            let name = self.model.channel(v.channel).map(|c| c.name.clone()).unwrap_or_default();
+            if v.connected {
+                (name, color::voice())
+            } else {
+                (format!("Подключение… {name}"), color::moon())
+            }
+        });
+        let (room, tone) = room.unwrap_or_else(|| ("Вы не в комнате".into(), color::muted()));
         let [before, after] = self.around(&Region::Strip, cx);
         div()
             .relative()
@@ -634,91 +537,92 @@ impl AppView {
             .gap_3()
             .children(before)
             .child(div().flex_none().flex().gap_1().child(self.sound_switches(cx)).child(self.room_switches(cx)))
-            .when(room.is_some(), |d| d.child(div().flex_none().w(px(1.0)).h_5().bg(color::line())))
-            .child(div().flex_1().min_w_0().children(room))
+            .child(div().flex_none().w(px(1.0)).h_5().bg(color::line()))
+            .child(div().flex_1().min_w_0().text_color(tone).child(full_name("shown-room", room)))
             .when(self.voice.is_some(), |d| {
                 d.child(
                     icon_button("leave", "phone-off", "Выйти из комнаты")
                         .label("Выйти из комнаты")
                         .danger()
-                        .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::LeaveVoice))),
+                        .on_click(act(cx, |this, _| this.leave_voice())),
                 )
             })
             .children(after)
     }
 
-    fn channels(&self, split: bool, cx: &mut Cx) -> impl IntoElement {
-        let rooms = self.rooms();
-        let topics = self.model.channels.len() - rooms.len();
-        let unread = self.model.unread.len();
-        let heading = |kind, title, count: usize, cx: &Cx| {
-            let collapsed = split && self.collapsed == Some(kind);
-            section(title)
-                .id(title)
-                .flex_none()
-                .h_6()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .rounded_md()
-                .child(count.to_string())
-                .when(kind == ChannelKind::Text && unread > 0, |d| {
-                    d.child(div().text_color(color::moon()).child(format!("Новых · {unread}")))
-                })
-                .child(div().flex_1())
-                .when(split, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(color::raised()).text_color(color::text()))
-                        .child(icon(if collapsed { "arrow-down" } else { "arrow-up" }).size_3())
-                        .on_click(act(cx, move |this, _| {
-                            this.collapsed = (!collapsed).then_some(kind);
-                        }))
-                })
-        };
-        let group = || div().min_h_0().min_w_0().flex().flex_col().gap_1();
-        let show_topics = !split || rooms.is_empty() || self.collapsed != Some(ChannelKind::Text);
-        let show_rooms = !split || self.collapsed != Some(ChannelKind::Voice);
+    // ---- the list: topics, rooms and the people in them ----
+
+    /// Always there. Each half scrolls on its own, so that many topics never push the rooms
+    /// out of sight.
+    fn channels(&self, cx: &mut Cx) -> impl IntoElement {
+        let rooms: Vec<_> = self.model.channels.iter().filter(|c| c.kind == ChannelKind::Voice).cloned().collect();
+        let half = || div().min_w_0().flex().flex_col().gap_1();
         let [before, after] = self.around(&Region::Channels, cx);
-        div().size_full().flex().justify_center().when(split, |d| d.bg(color::panel())).child(
-            div()
-                .relative()
-                .size_full()
-                .max_w(px(READABLE))
-                .flex()
-                .map(|d| if split { d.flex_col().p_2().gap_1() } else { d.p_4().gap_4() })
-                .children(before)
-                .child(
-                    group()
-                        .when(show_topics, |d| d.flex_1())
-                        .child(heading(ChannelKind::Text, "Темы", topics, cx))
-                        .when(show_topics, |d| d.child(self.topics(cx))),
-                )
-                .when(!rooms.is_empty(), |d| {
-                    let divider =
-                        div().flex_none().bg(color::line()).map(|d| if split { d.h(px(1.0)) } else { d.w(px(1.0)) });
-                    d.child(divider).child(
-                        group()
-                            .when(!split || !show_topics, |d| d.flex_1())
-                            .when(split && show_topics, |d| d.max_h(gpui::relative(0.52)))
-                            .child(heading(ChannelKind::Voice, "Голосовые комнаты", rooms.len(), cx))
-                            .when(show_rooms, |d| d.child(self.voice_list(rooms, cx))),
-                    )
-                })
-                .children(after),
+        div()
+            .relative()
+            .flex_none()
+            .w(px(LIST_WIDTH))
+            .h_full()
+            .bg(color::panel())
+            .border_r_1()
+            .border_color(color::line())
+            .flex()
+            .flex_col()
+            .p_2()
+            .gap_1()
+            .children(before)
+            .child(
+                half()
+                    .flex_1()
+                    .min_h(px(90.0))
+                    .child(self.list_heading(ChannelKind::Text, "Темы", "Создать тему", cx))
+                    .children(self.name_field(ChannelKind::Text))
+                    .child(self.topics(cx)),
+            )
+            .child(div().flex_none().h(px(1.0)).bg(color::line()))
+            .child(
+                half()
+                    .min_h_0()
+                    .max_h(gpui::relative(0.6))
+                    .child(self.list_heading(ChannelKind::Voice, "Комнаты", "Создать комнату", cx))
+                    .children(self.name_field(ChannelKind::Voice))
+                    .child(self.voice_list(rooms, cx)),
+            )
+            .children(after)
+    }
+
+    fn list_heading(&self, kind: ChannelKind, title: &'static str, create: &'static str, cx: &mut Cx) -> Div {
+        let open = self.creating == Some(kind);
+        section(title).flex_none().h_6().flex().items_center().justify_between().pl_2().when(
+            self.model.my_role().can_manage_channels(),
+            |d| {
+                let (symbol, tooltip) = if open { ("x", "Не создавать") } else { ("plus", create) };
+                d.child(icon_button(create, symbol, tooltip).xsmall().on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.toggle_creating(kind, window, cx);
+                    },
+                )))
+            },
         )
     }
 
+    fn name_field(&self, kind: ChannelKind) -> Option<Div> {
+        (self.creating == Some(kind)).then(|| div().flex_none().child(Input::new(&self.fields.channel).small()))
+    }
+
     fn voice_list(&self, rooms: Vec<Channel>, cx: &mut Cx) -> AnyElement {
-        const ROOM: f32 = 32.0;
+        const ROOM: f32 = 30.0;
         const MEMBER: f32 = 25.0;
-        let height = ROOM * rooms.len() as f32 + MEMBER * self.model.voice.len() as f32;
+        const MOVE: f32 = 50.0;
+        let height = ROOM * rooms.len() as f32
+            + MEMBER * self.model.voice.len() as f32
+            + if self.moving.is_some() { MOVE } else { 0.0 };
         // Nobody knows how high things of plugins are; only the scrollbar wants to.
         let known = rooms.iter().all(|r| !self.has_parts(&Region::Room(r.id.0)));
         let list = div().id("rooms").min_h_0().when(known, |d| d.h(px(height))).flex().flex_col().children(
             rooms.into_iter().map(|c| {
                 let id = c.id;
-                let mine = self.voice.as_ref().is_some_and(|v| v.channel == id);
+                let mine = self.in_room(id);
                 let people = self.model.participants(id);
                 let count = people.len();
                 let header = div()
@@ -731,208 +635,155 @@ impl AppView {
                     .gap_2()
                     .px_2()
                     .rounded_md()
-                    .cursor_pointer()
                     .text_color(if mine { color::voice() } else { color::muted() })
-                    .hover(|s| s.bg(color::raised()).text_color(color::text()))
+                    // In our own room there is nothing to click for.
+                    .when(!mine, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(color::raised()).text_color(color::text()))
+                            .on_click(act(cx, move |this, _| this.join_voice(id, None)))
+                    })
                     .child(icon("volume-2").size_4().flex_none())
                     .child(div().flex_1().min_w_0().child(full_name(("voice-name", id.0 as usize), c.name.clone())))
                     .when(count > 0, |d| d.child(div().text_xs().text_color(color::voice()).child(count.to_string())))
-                    .children(self.bin(&c, cx))
-                    .on_click(act(cx, move |this, _| this.join_voice(id)));
-                let [before, after] = self.around(&Region::Room(id.0), cx);
-                let room = div().relative().flex_none().flex().flex_col().children(before).child(header);
-                let people = people.into_iter().map(|p| {
-                    let user = p.user_id;
-                    let name = self.model.name(user).to_owned();
-                    let speaking = self.model.speaking.contains(&user);
-                    let [before, after] = self.around(&Region::Person(user.0), cx);
-                    let row = div()
-                        .relative()
-                        .id(("room-person", user.0 as usize))
-                        .h(px(MEMBER))
+                    .children(self.channel_bin(&c, cx));
+                let moving = self.moving.filter(|(to, _)| *to == id).map(|(_, watch)| {
+                    div()
                         .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .pl_7()
-                        .pr_2()
-                        .rounded_md()
+                        .h(px(MOVE))
+                        .pl_8()
                         .text_xs()
-                        .text_color(if speaking { color::voice() } else { color::text() })
-                        .children(before)
-                        .child(avatar(&name, user.0, 20.0, speaking))
-                        .child(div().flex_1().min_w_0().truncate().child(if Some(user) == self.model.me {
-                            format!("{name} (вы)")
-                        } else {
-                            name
-                        }))
-                        .when(p.sharing, |d| {
-                            d.child(icon("monitor-up").size_3p5().text_color(if self.watching == Some(user) {
-                                color::voice()
-                            } else {
-                                color::moon()
-                            }))
-                        })
-                        .when(p.muted || p.deafened, |d| {
-                            d.child(
-                                icon(if p.deafened { "headphone-off" } else { "mic-off" })
-                                    .size_3p5()
-                                    .text_color(color::danger()),
-                            )
-                        })
-                        .children(after);
-                    self.participant_actions(row, p, mine, cx).into_any_element()
+                        .text_color(color::danger())
+                        .child("Ваш показ остановится")
+                        .on_mouse_down_out(act(cx, |this, _| this.moving = None))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("move-yes")
+                                        .xsmall()
+                                        .danger()
+                                        .label("Перейти")
+                                        .on_click(act(cx, move |this, _| this.move_to(id, watch))),
+                                )
+                                .child(
+                                    Button::new("move-no")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Остаться")
+                                        .on_click(act(cx, |this, _| this.moving = None)),
+                                ),
+                        )
                 });
-                let people: Vec<_> = people.collect();
+                let [before, after] = self.around(&Region::Room(id.0), cx);
+                let room =
+                    div().relative().flex_none().flex().flex_col().children(before).child(header).children(moving);
+                let people: Vec<_> = people.into_iter().map(|p| self.participant(p, mine, MEMBER, cx)).collect();
                 room.children(people).children(after)
             }),
         );
         if known { list.overflow_y_scrollbar().into_any_element() } else { list.overflow_y_scroll().into_any_element() }
     }
 
-    fn rooms(&self) -> Vec<Channel> {
-        self.model.channels.iter().filter(|c| c.kind == ChannelKind::Voice).cloned().collect()
-    }
-
-    fn room(&self, channel: &Channel, connecting: bool, wide: bool, cx: &mut Cx) -> impl IntoElement + use<> {
-        let id = channel.id;
-        let people = self.model.participants(id);
-        let show_hint = (1..=4).contains(&people.len());
-        let show_names = wide && show_hint;
-        let places = people.into_iter().map(|p| self.participant(p, show_names, cx));
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(icon("volume-2").size_4().flex_none().text_color(if connecting {
-                color::moon()
-            } else {
-                color::voice()
-            }))
-            .child(div().flex_none().max_w(px(155.0)).child(full_name(
-                ("shown-room", id.0 as usize),
-                if connecting { format!("Подключение… {}", channel.name) } else { channel.name.clone() },
-            )))
-            .child(
-                div()
-                    .id("places")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(places)
-                    .when(show_hint, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .ml_2()
-                                .flex()
-                                .gap_1()
-                                .items_center()
-                                .text_xs()
-                                .text_color(color::muted())
-                                .child(icon("mouse-right").size_4())
-                                .child("ПКМ по аватару — меню"),
-                        )
-                    }),
-            )
-    }
-
-    fn participant(&self, p: VoiceState, show_names: bool, cx: &mut Cx) -> impl IntoElement + use<> {
+    /// Somebody in a room.
+    fn participant(&self, p: VoiceState, mine: bool, height: f32, cx: &mut Cx) -> AnyElement {
         let user = p.user_id;
         let me = Some(user) == self.model.me;
         let name = self.model.name(user).to_owned();
-        let state = match p {
-            VoiceState { deafened: true, .. } => Some("headphone-off"),
-            VoiceState { muted: true, .. } => Some("mic-off"),
-            _ => None,
-        };
-        let watching = self.watching == Some(user);
-        let face = div()
-            .relative()
-            .child(avatar(&name, user.0, FACE, self.model.speaking.contains(&user)))
-            .when(p.sharing, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(-4.0))
-                        .bottom(px(-2.0))
-                        .size(px(16.0))
-                        .rounded_md()
-                        .bg(if watching { color::voice() } else { color::moon() })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("monitor-up").size_3().text_color(color::panel())),
-                )
-            })
-            .children(state.map(|symbol| {
-                div()
-                    .absolute()
-                    .right(px(-4.0))
-                    .bottom(px(-2.0))
-                    .size(px(17.0))
-                    .rounded_full()
-                    .bg(color::panel())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(symbol).size_3().text_color(color::danger()))
-            }));
+        let speaking = self.model.speaking.contains(&user);
         let [before, after] = self.around(&Region::Person(user.0), cx);
-        let row = div()
+        // Only those we hear have something to set.
+        let menu = mine && self.has_menu(p);
+        let tooltip = match (menu, p.sharing) {
+            (true, _) => format!("{name} · Громкость"),
+            (false, true) => format!("{name} · Показывает экран"),
+            (false, false) => name.clone(),
+        };
+        div()
             .relative()
             .id(("person", user.0 as usize))
+            .h(px(height))
             .flex_none()
             .flex()
             .items_center()
-            .h_8()
-            .px_1()
             .gap_2()
+            .pl_6()
+            .pr_2()
             .rounded_md()
+            .text_xs()
+            .text_color(if speaking { color::voice() } else { color::text() })
             .children(before)
-            .child(face)
-            .when(show_names, |d| {
-                d.child(div().max_w(px(66.0)).truncate().text_xs().child(if me { "Вы".to_owned() } else { name }))
+            .child(
+                div()
+                    .id(("person-name", user.0 as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(avatar(&name, user.0, 20.0, speaking))
+                    .child(div().min_w_0().truncate().child(if me { format!("{name} (вы)") } else { name }))
+                    // It would cover the menu.
+                    .when(self.tuned.is_none(), |d| {
+                        d.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    }),
+            )
+            .when(p.muted || p.deafened, |d| {
+                let symbol = if p.deafened { "headphone-off" } else { "mic-off" };
+                d.child(icon(symbol).size_3p5().text_color(color::danger()))
             })
-            .children(after);
-        self.participant_actions(row, p, true, cx)
+            .when(p.sharing && me, |d| d.child(icon("monitor-up").size_3p5().text_color(color::moon())))
+            .when(p.sharing && !me, |d| d.child(self.screen_button(user, mine, cx)))
+            .children(after)
+            .when(menu, |d| {
+                let open = act(cx, move |this, _| this.tuned = Some(user));
+                let open = std::rc::Rc::new(open);
+                let left = open.clone();
+                d.cursor_pointer()
+                    .when(self.tuned == Some(user), |d| d.bg(color::raised()))
+                    .hover(|s| s.bg(color::raised()))
+                    .on_mouse_down(MouseButton::Right, move |e, window, cx| open(e, window, cx))
+                    .on_mouse_down(MouseButton::Left, move |e, window, cx| left(e, window, cx))
+            })
+            .into_any_element()
     }
 
-    fn participant_actions(
-        &self,
-        row: gpui::Stateful<Div>,
-        p: VoiceState,
-        mine: bool,
-        cx: &mut Cx,
-    ) -> impl IntoElement + use<> {
-        let user = p.user_id;
-        let name = self.model.name(user);
-        let me = Some(user) == self.model.me;
+    /// Shows that somebody shares their screen, and opens it.
+    fn screen_button(&self, user: UserId, mine: bool, cx: &mut Cx) -> impl IntoElement + use<> {
         let watching = self.watching == Some(user);
-        let tooltip = match (mine, me, p.sharing, watching) {
-            (false, _, true, _) => format!("{name} · Показывает экран"),
-            (false, _, _, _) => name.to_owned(),
-            (_, true, _, _) => "Вы · Микрофон, звук и экран · ПКМ".to_owned(),
-            (_, _, _, true) => format!("{name} · Просмотр и громкость · ПКМ"),
-            (_, _, true, _) => format!("{name} · Смотреть экран и настроить звук · ПКМ"),
-            _ => format!("{name} · Настроить громкость · ПКМ"),
+        let closes = watching && self.center == Center::Content;
+        let coming = self.to_watch == Some(user);
+        let tooltip = match (watching, closes, coming, mine) {
+            (true, true, ..) => "Закрыть экран",
+            (true, false, ..) => "Вернуться к экрану",
+            (_, _, true, _) => "Подключаюсь…",
+            (_, _, _, true) => "Смотреть экран",
+            (_, _, _, false) => "Войти в комнату и смотреть экран",
         };
-        row.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)).when(mine, |d| {
-            let open = move |this: &mut Self, event: &gpui::MouseDownEvent, window: &mut Window, cx: &mut Cx| {
-                this.tuned = Some(user);
-                this.menu_x = event.position.x;
-                this.menu_focus.focus(window, cx);
+        let tone = if watching { color::voice() } else { color::moon() };
+        let button = icon_button(("watch", user.0 as usize), "monitor-up", tooltip)
+            .xsmall()
+            .outline()
+            .text_color(tone)
+            .when(watching, |b| b.border_color(tone))
+            .selected(watching)
+            .disabled(coming)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if closes {
+                    this.stop_watching(cx);
+                } else if watching {
+                    this.center = Center::Content;
+                } else {
+                    this.watch(user, window, cx);
+                }
                 cx.notify();
-            };
-            d.cursor_pointer()
-                .when(self.tuned == Some(user), |d| d.bg(color::raised()))
-                .hover(|s| s.bg(color::raised()))
-                .on_mouse_down(MouseButton::Right, cx.listener(open))
-                .on_mouse_down(MouseButton::Left, cx.listener(open))
-        })
+            }));
+        // The row itself opens the menu.
+        div().flex_none().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(button)
+    }
+
+    fn has_menu(&self, p: VoiceState) -> bool {
+        !self.heard(p).is_empty() || self.has_parts(&Region::PersonMenu(p.user_id.0))
     }
 
     /// What of somebody can be made louder or quieter. Of our own sounds, we hear the clips.
@@ -950,18 +801,15 @@ impl AppView {
     }
 
     fn participant_menu(&mut self, cx: &mut Cx) -> Option<Div> {
-        let voice = self.voice.as_ref()?;
-        let state = *self.model.voice.get(&self.tuned?).filter(|v| v.channel_id == voice.channel)?;
+        let state = *self.model.voice.get(&self.tuned?).filter(|v| self.in_room(v.channel_id))?;
         let user = state.user_id;
         let me = Some(user) == self.model.me;
-        let watching = self.watching == Some(user);
         let name = self.model.name(user).to_owned();
         let [before, after] = self.around(&Region::PersonMenu(user.0), cx);
         let mut menu = div()
             .relative()
-            .w(px(MENU_WIDTH))
+            .w(px(LIST_WIDTH - 12.0))
             .occlude()
-            .track_focus(&self.menu_focus)
             .bg(color::panel())
             .border_1()
             .border_color(color::line())
@@ -973,13 +821,6 @@ impl AppView {
             .gap_2()
             .on_mouse_down_out(act(cx, |this, _| {
                 this.tuned = None;
-            }))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.tuned = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
             }))
             .child(
                 div()
@@ -997,75 +838,11 @@ impl AppView {
                     .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(act(cx, |this, _| {
                         this.tuned = None;
                     }))),
-            );
-        menu = menu.children(before);
-        // A flexible trailing child keeps the icon and label left-aligned in full-width buttons.
-        let action = |id: &'static str| Button::new(id).small().child(div().flex_1());
-        if me {
-            let quiet = self.muted || self.deafened;
-            menu = menu
-                .child(
-                    action("my-mic")
-                        .ghost()
-                        .icon(icon(if quiet { "mic-off" } else { "mic" }))
-                        .label(if quiet {
-                            "Включить микрофон"
-                        } else {
-                            "Выключить микрофон"
-                        })
-                        .on_click(act(cx, |this, _| this.toggle_muted())),
-                )
-                .child(
-                    action("my-audio")
-                        .ghost()
-                        .icon(icon(if self.deafened { "headphone-off" } else { "headphones" }))
-                        .label(if self.deafened { "Включить звук" } else { "Выключить звук" })
-                        .on_click(act(cx, |this, _| this.toggle_deafened())),
-                )
-                .child(
-                    action("my-screen")
-                        .outline()
-                        .icon(icon(if voice.sharing { "monitor-off" } else { "monitor-up" }))
-                        .label(if voice.sharing {
-                            "Остановить показ"
-                        } else {
-                            "Показать экран…"
-                        })
-                        .disabled(!voice.connected && !voice.sharing)
-                        .on_click(act(cx, |this, cx| {
-                            this.tuned = None;
-                            this.toggle_share(cx);
-                        })),
-                );
-        } else if state.sharing {
-            let close = watching && self.center == Center::Content;
-            menu = menu.child(
-                action("watch-screen")
-                    .outline()
-                    .icon(icon(if close { "monitor-off" } else { "monitor-up" }))
-                    .label(if close {
-                        "Закрыть просмотр"
-                    } else if watching {
-                        "Вернуться к экрану"
-                    } else {
-                        "Смотреть экран"
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.tuned = None;
-                        if close {
-                            this.stop_watching(cx);
-                        } else if watching {
-                            this.center = Center::Content;
-                        } else {
-                            this.watch(user, window, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+            )
+            .children(before);
         let tracks = self.heard(state);
         if !tracks.is_empty() {
-            menu = menu.child(section("Громкость у вас").border_t_1().border_color(color::line()).pt_2());
+            menu = menu.child(section("Громкость у вас"));
             for (heard, symbol, label) in tracks {
                 menu = menu.child(self.fader_row(user, heard, symbol, label, cx));
             }
@@ -1095,39 +872,52 @@ impl AppView {
 
     fn room_switches(&self, cx: &mut Cx) -> impl IntoElement {
         let row = div().flex_none().flex().items_center().gap_1();
-        let Some(voice) = &self.voice else { return row };
-        let share = if voice.sharing {
-            icon_button("share", "monitor-off", "Остановить показ").danger()
-        } else {
-            icon_button("share", "monitor-up", "Показать экран…").outline().disabled(!voice.connected)
+        if self.voice.is_none() {
+            return row;
         }
-        .on_click(act(cx, |this, cx| this.toggle_share(cx)));
-        let mixer = voice.sharing.then(|| {
-            icon_button("share-sound", "sliders-vertical", "Окно, качество и звук показа")
-                .outline()
-                .on_click(act(cx, |this, cx| this.open_sharing(cx)))
-        });
         let [before, after] = self.around(&Region::Switches, cx);
-        row.relative().children(before).child(share).children(mixer).children(after)
+        row.relative().children(before).children(after)
     }
 
-    /// Deletes a room or a topic with the second click.
-    fn bin(&self, channel: &Channel, cx: &mut Cx) -> Option<impl IntoElement + use<>> {
+    /// The first click asks in words, the second one deletes. Anything else takes it back.
+    fn bin(
+        &self,
+        what: Deleting,
+        tooltip: &'static str,
+        question: &'static str,
+        group: SharedString,
+        cx: &mut Cx,
+    ) -> Div {
+        let id = match what {
+            Deleting::Channel(id) => ("delete-channel", id.0 as usize),
+            Deleting::Message(id) => ("delete-message", id.0 as usize),
+        };
+        let click = cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            cx.stop_propagation();
+            this.delete(what, event.click_count());
+            cx.notify();
+        });
+        let place = div().flex_none();
+        if self.deleting == Some(what) {
+            return place
+                .on_mouse_down_out(act(cx, |this, _| this.deleting = None))
+                .child(Button::new(id).xsmall().danger().label(question).on_click(click));
+        }
+        let button = icon_button(id, "trash", tooltip).xsmall().on_click(click);
+        place.invisible().group_hover(group, |s| s.visible()).child(button)
+    }
+
+    fn channel_bin(&self, channel: &Channel, cx: &mut Cx) -> Option<Div> {
         let id = channel.id;
-        let deleting = self.deleting == Some(id);
-        self.model.my_role().can_manage_channels().then(|| {
-            let tooltip =
-                if deleting { "Нажмите ещё раз, чтобы удалить" } else { "Удалить" };
-            div().flex_none().when(!deleting, |d| d.invisible().group_hover(channel_group(id), |s| s.visible())).child(
-                icon_button(("delete-channel", id.0 as usize), "trash", tooltip)
-                    .xsmall()
-                    .when(deleting, |b| b.danger())
-                    .on_click(act(cx, move |this, cx| {
-                        cx.stop_propagation();
-                        this.delete_channel(id);
-                    })),
-            )
-        })
+        let (tooltip, question) = match channel.kind {
+            ChannelKind::Text => ("Удалить тему", "Удалить?"),
+            ChannelKind::Voice if self.in_room(id) => ("Удалить комнату", "Удалить и выйти?"),
+            ChannelKind::Voice => ("Удалить комнату", "Удалить?"),
+        };
+        self.model
+            .my_role()
+            .can_manage_channels()
+            .then(|| self.bin(Deleting::Channel(id), tooltip, question, channel_group(id), cx))
     }
 
     pub fn header(&self, title: impl Into<SharedString>, close: Option<AnyElement>) -> impl IntoElement {
@@ -1143,11 +933,11 @@ impl AppView {
     }
 
     pub fn close_button(&self, cx: &mut Cx) -> AnyElement {
-        let label = if self.watching.is_some() { "← К трансляции" } else { "Закрыть" };
         Button::new("close")
             .small()
             .outline()
-            .label(label)
+            .icon(icon("x"))
+            .label("Закрыть")
             .on_click(act(cx, |this, _| {
                 this.center = Center::Content;
             }))
@@ -1174,7 +964,12 @@ impl AppView {
                 .items_center()
                 .gap_1p5()
                 .cursor_pointer()
-                .text_color(if unread { color::text() } else { color::muted() })
+                .text_color(match self.selected == Some(id) {
+                    true => color::moon(),
+                    false if unread => color::text(),
+                    false => color::muted(),
+                })
+                .when(self.selected == Some(id), |d| d.bg(color::raised()))
                 .hover(|s| s.text_color(color::text()).bg(color::raised()))
                 .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
                 .rounded_md()
@@ -1184,7 +979,7 @@ impl AppView {
                 .child(div().min_w_0().flex_1().truncate().child(c.name.clone()))
                 .when(unread, |d| d.child(div().size(px(7.0)).flex_none().rounded_full().bg(color::moon())))
                 .when(draft, |d| d.child(div().text_xs().text_color(color::moon()).child("Черновик")))
-                .children(self.bin(c, cx))
+                .children(self.channel_bin(c, cx))
                 .children(after)
                 .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
         });
@@ -1229,6 +1024,23 @@ impl AppView {
             .size_full()
             .flex()
             .flex_col()
+            .child(
+                div()
+                    .h(px(40.0))
+                    .flex_none()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(color::moon())
+                    .child(icon("hash").size_4().flex_none())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(full_name("current-topic", channel.name.clone())),
+                    ),
+            )
             .children(before)
             .child(div().flex_1().min_h_0().pb_2().child(messages))
             .child(
@@ -1303,61 +1115,67 @@ impl AppView {
                 avatar(self.model.name(author), author.0, 32.0, false)
             })
             .child(body)
-            .when(deletable, |d| {
-                d.child(
-                    div().invisible().group_hover(group, |s| s.visible()).child(
-                        icon_button(("delete-message", id.0 as usize), "trash", "Удалить сообщение")
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, _, _| this.backend.send(Command::DeleteMessage(id)))),
-                    ),
-                )
-            });
+            .children(deletable.then(|| self.bin(Deleting::Message(id), "Удалить сообщение", "Удалить?", group, cx)));
         // Centred here, so that the margins scroll as well.
         div().w_full().flex().child(row).into_any_element()
     }
 
-    /// Which plugin shows the screen, if there are several.
-    pub fn sharers(&self, current: &str, cx: &mut Cx) -> Option<Div> {
-        let sharers = sharers(&self.settings.plugins);
-        let button = |plugin: &'static Plugin| {
-            let folder = plugin.folder.as_str();
-            let title = self.plugins.iter().find(|p| p.folder == folder).map_or(folder, |p| &p.title);
-            choice(SharedString::from(folder), title.to_owned(), folder == current)
-                .on_click(act(cx, move |this, cx| this.open_sharer(folder, cx)))
-        };
-        (sharers.len() > 1)
-            .then(|| div().flex_none().px_4().flex().flex_wrap().gap_2().children(sharers.into_iter().map(button)))
-    }
-
     fn settings_view(&self, cx: &mut Cx) -> impl IntoElement {
         let [before, after] = self.around(&Region::Settings, cx);
-        div().size_full().flex().flex_col().child(self.header("Настройки", Some(self.close_button(cx)))).child(
-            div()
-                .relative()
-                .id("settings-body")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_5()
-                .flex()
-                .flex_col()
-                .gap_6()
-                .children(before)
+        let tabs = [(Tab::Sound, "Звук"), (Tab::Plugins, "Плагины"), (Tab::Account, "Аккаунт")];
+        let tabs = tabs.map(|(tab, label)| {
+            toggle(label, label, self.tab == tab).on_click(act(cx, move |this, _| {
+                this.tab = tab;
+                this.asking = None;
+            }))
+        });
+        let body = div()
+            .relative()
+            // Every tab scrolls on its own.
+            .id(("settings-body", self.tab as usize))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .children(before);
+        let body = match self.tab {
+            Tab::Sound => body
                 .child(self.device_group("Микрофон", true, cx))
                 .child(self.device_group("Динамики", false, cx))
                 .child(self.pipeline_group(Track::Microphone, cx))
-                .child(self.pipeline_group(Track::Voices, cx))
-                .child(self.plugins_group(cx))
-                .children(after)
-                .child(
-                    div().flex().child(
-                        Button::new("sign-out")
-                            .icon(icon("log-out"))
-                            .label("Выйти из аккаунта")
-                            .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::SignOut))),
-                    ),
-                ),
-        )
+                .child(self.pipeline_group(Track::Voices, cx)),
+            Tab::Plugins => body.child(self.plugins_group(cx)),
+            Tab::Account => body.child(self.account_group(cx)),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.header("Настройки", Some(self.close_button(cx))))
+            .child(div().flex_none().px_5().flex().gap_2().children(tabs))
+            .child(body.children(after))
+    }
+
+    fn account_group(&self, cx: &mut Cx) -> impl IntoElement {
+        let name = self.model.me.map(|me| self.model.name(me).to_owned()).unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_3()
+            .child(
+                div().child(name).child(div().text_xs().text_color(color::muted()).child(self.settings.server.clone())),
+            )
+            .child(
+                Button::new("sign-out")
+                    .outline()
+                    .icon(icon("log-out"))
+                    .label("Выйти из аккаунта")
+                    .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::SignOut))),
+            )
     }
 
     /// The nodes of a track, in order.
@@ -1480,6 +1298,8 @@ impl AppView {
                     .on_click(act(cx, move |this, cx| this.remove_plugin(&target, cx)));
                 div()
                     .flex()
+                    // The buttons go below the text when there is little room.
+                    .flex_wrap()
                     .items_center()
                     .gap_3()
                     .px_3()
@@ -1489,7 +1309,7 @@ impl AppView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(220.0))
                             .child(plugin.title.clone())
                             .children(description)
                             .child(div().text_xs().text_color(tone).child(about)),
@@ -1517,6 +1337,7 @@ impl AppView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .children(restart)
                     .child(
@@ -1580,12 +1401,15 @@ impl AppView {
         let silent = self.settings.volume(user, heard) == 0;
         let volume = self.volume(user, heard, cx);
         div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(icon(symbol).size_3p5().text_color(if silent { color::danger() } else { color::faint() }))
-            .child(div().flex_none().w(px(66.0)).text_xs().child(label))
-            .child(div().flex_1().min_w_0().child(volume))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(symbol).size_3p5().text_color(if silent { color::danger() } else { color::faint() }))
+                    .child(div().text_xs().child(label)),
+            )
+            .child(volume)
     }
 
     /// How loud something of a participant is, only for us. A click on the number resets it.
@@ -1660,6 +1484,16 @@ fn control_id(track: Track, node: usize) -> usize {
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
     let button = Button::new(id).small().label(label);
     if selected { button.primary() } else { button.outline() }
+}
+
+/// A button of something that is open or not: it shows which, and changes it.
+fn toggle(id: impl Into<gpui::ElementId>, label: &'static str, open: bool) -> Button {
+    opens(Button::new(id).small().outline().label(label), open)
+}
+
+/// The look of a button while what it opens is open.
+pub fn opens(button: Button, open: bool) -> Button {
+    button.selected(open).when(open, |b| b.outline().border_color(color::moon()).text_color(color::moon()))
 }
 
 /// "14:05" today, "3.02 14:05" earlier.

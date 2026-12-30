@@ -36,10 +36,10 @@ enum Stage {
     Main,
 }
 
-/// What is in the middle. Messages are beside it, unless they are the content themselves.
+/// What is between the list and the messages. If nothing is, messages take its place.
 #[derive(PartialEq, Clone, Copy)]
 enum Center {
-    /// The screen we watch, or messages.
+    /// The screen we watch, if any.
     Content,
     /// Everybody on the server.
     People,
@@ -48,11 +48,25 @@ enum Center {
     Page(&'static str),
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Sound,
+    Plugins,
+    Account,
+}
+
 /// What needs a second click.
 #[derive(PartialEq, Clone, Copy)]
 enum Ask {
     Allow,
     Remove,
+}
+
+/// What a bin deletes. There is no way back, so it asks first.
+#[derive(PartialEq, Clone, Copy)]
+enum Deleting {
+    Channel(ChannelId),
+    Message(MessageId),
 }
 
 struct Fields {
@@ -83,15 +97,22 @@ pub struct AppView {
 
     online: bool,
     selected: Option<ChannelId>,
-    /// Its name in the hint of the message field.
-    topic: Option<String>,
+    /// The one that the message field is for.
+    topic: Option<(ChannelId, String)>,
     center: Center,
-    /// The row with everything that can be added is open.
-    adding: bool,
+    /// Of the settings.
+    tab: Tab,
     /// `Some` while the field for the name of a new room or topic is open.
     creating: Option<ChannelKind>,
-    /// First click on a channel's bin; the second one deletes.
-    deleting: Option<ChannelId>,
+    /// The topic we have created, to be opened when the server has it.
+    created: Option<String>,
+    /// First click on a bin; the second one deletes.
+    deleting: Option<Deleting>,
+    /// The room to go to, and whom to watch there: asks first, as our own screen would
+    /// no longer be shown.
+    moving: Option<(ChannelId, Option<UserId>)>,
+    /// Whose screen to open as soon as the room is connected.
+    to_watch: Option<UserId>,
     invite: Option<String>,
     notice: Option<String>,
     notice_task: Option<Task<()>>,
@@ -103,13 +124,12 @@ pub struct AppView {
     typing_sent: Option<Instant>,
 
     voice: Option<VoiceUi>,
-    /// Participant menu and its horizontal anchor in the window.
+    /// Whose menu is open.
     tuned: Option<UserId>,
-    menu_x: gpui::Pixels,
-    menu_focus: gpui::FocusHandle,
+    /// Of the window, so that it hears Escape.
+    focus: gpui::FocusHandle,
     drafts: HashMap<ChannelId, String>,
-    collapsed: Option<ChannelKind>,
-    /// Only while watching: the screen takes the place of messages, too.
+    /// The screen we watch takes the place of messages, too. Kept for the next one.
     chat_hidden: bool,
     /// The sliders of volumes, made when they are first shown.
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
@@ -191,13 +211,13 @@ impl AppView {
             }
         }));
 
-        let updates = cx.spawn(async move |this, cx| {
+        let updates = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = updates.recv().await {
                 // Drain what is queued, then repaint once.
-                let applied = this.update(cx, |this, cx| {
-                    this.update(first, cx);
+                let applied = this.update_in(cx, |this, window, cx| {
+                    this.update(first, window, cx);
                     while let Ok(next) = updates.try_recv() {
-                        this.update(next, cx);
+                        this.update(next, window, cx);
                     }
                     cx.notify();
                 });
@@ -239,9 +259,12 @@ impl AppView {
             selected: None,
             topic: None,
             center: Center::Content,
-            adding: false,
+            tab: Tab::Sound,
             creating: None,
+            created: None,
             deleting: None,
+            moving: None,
+            to_watch: None,
             invite: None,
             notice: None,
             notice_task: None,
@@ -251,10 +274,8 @@ impl AppView {
             typing_sent: None,
             voice: None,
             tuned: None,
-            menu_x: px(200.0),
-            menu_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
             drafts: HashMap::new(),
-            collapsed: None,
             chat_hidden: false,
             faders: HashMap::new(),
             muted: false,
@@ -287,7 +308,7 @@ impl AppView {
 
     // ---- backend → UI ----
 
-    fn update(&mut self, update: Update, cx: &mut Context<Self>) {
+    fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
             Update::SignedIn => {
                 self.stage = Stage::Main;
@@ -302,9 +323,14 @@ impl AppView {
                 self.sign_in_error = reason;
                 self.model = Model::default();
                 self.selected = None;
+                self.topic = None;
                 self.drafts.clear();
                 self.chat_hidden = false;
-                self.collapsed = None;
+                self.tab = Tab::Sound;
+                self.creating = None;
+                self.created = None;
+                self.deleting = None;
+                self.to_watch = None;
                 self.center = Center::Content;
                 self.invite = None;
                 self.tuned = None;
@@ -325,16 +351,21 @@ impl AppView {
             }
             Update::Voice(channel) => {
                 self.tuned = None;
+                self.moving = None;
                 self.voice = channel.map(|channel| VoiceUi { channel, connected: false, sharing: false });
                 self.model.speaking.clear();
                 if channel.is_none() {
                     self.stop_watching(cx);
-                    self.close_sharer();
                 }
             }
             Update::VoiceConnected => {
                 if let Some(v) = &mut self.voice {
                     v.connected = true;
+                }
+                if let Some(user) = self.to_watch.take()
+                    && self.model.voice.get(&user).is_some_and(|v| v.sharing && self.in_room(v.channel_id))
+                {
+                    self.watch(user, window, cx);
                 }
             }
             Update::Speaking { user, speaking } => {
@@ -356,7 +387,7 @@ impl AppView {
             }
             Update::ShareEnded(reason) => {
                 self.backend.send(Command::Share(None));
-                self.notify(format!("Демонстрация остановлена: {reason}"), cx);
+                self.notify(format!("Показ остановлен: {reason}"), cx);
             }
             Update::WatchEnded(reason) => {
                 self.stop_watching(cx);
@@ -404,6 +435,15 @@ impl AppView {
             _ => {}
         }
         let edited = matches!(event, ServerEvent::MessageUpdated { .. });
+        let created = match &event {
+            ServerEvent::ChannelCreated { channel }
+                if channel.kind == ChannelKind::Text && self.created.as_ref() == Some(&channel.name) =>
+            {
+                self.created = None;
+                Some(channel.id)
+            }
+            _ => None,
+        };
         self.model.apply(event);
         if self.tuned.is_some_and(|id| {
             self.model
@@ -416,11 +456,9 @@ impl AppView {
         if edited {
             self.list.remeasure();
         }
-        if self.selected.is_some_and(|id| self.model.channel(id).is_none()) {
-            self.selected = None;
-        }
-        self.open_history();
-        self.sync_list();
+        let selected = created.or(self.selected).filter(|id| self.model.channel(*id).is_some());
+        let first = || self.model.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id);
+        self.show_topic(selected.or_else(first));
     }
 
     fn notify(&mut self, text: String, cx: &mut Context<Self>) {
@@ -494,41 +532,44 @@ impl AppView {
         self.chat_hidden && self.watching.is_some() && self.center == Center::Content
     }
 
-    fn show_channels(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected.take() {
-            let text = self.fields.message.read(cx).value().to_string();
-            if !text.is_empty() {
-                self.drafts.insert(id, text);
-            }
+    /// There is always one, unless the server has none at all.
+    fn show_topic(&mut self, channel: Option<ChannelId>) {
+        if self.selected != channel {
+            self.selected = channel;
+            self.typing_sent = None;
+            self.listed.clear();
+            self.list.reset(0);
         }
-        self.chat_hidden = false;
-        self.deleting = None;
-        self.typing_sent = None;
-        cx.notify();
+        self.open_history();
+        self.sync_list();
     }
 
     fn select(&mut self, channel: ChannelId, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_channels(cx);
-        let draft = self.drafts.remove(&channel).unwrap_or_default();
-        self.fields.message.update(cx, |s, cx| s.set_value(draft, window, cx));
-        self.selected = Some(channel);
-        self.deleting = None;
-        self.open_history();
-        self.listed.clear();
-        self.list.reset(0);
-        self.sync_list();
+        self.chat_hidden = false;
+        self.show_topic(Some(channel));
         self.fields.message.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
-    /// The field says where the message goes.
+    /// The field says where the message goes, and every topic has a draft of its own.
     fn name_topic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let topic = self.selected.and_then(|id| self.model.channel(id)).map(|c| c.name.clone());
-        if self.topic != topic {
-            let hint = topic.as_ref().map_or("Сообщение".into(), |t| format!("Сообщение в «{t}»"));
-            self.fields.message.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
-            self.topic = topic;
+        let topic = self.selected.and_then(|id| self.model.channel(id)).map(|c| (c.id, c.name.clone()));
+        if self.topic == topic {
+            return;
         }
+        let id = |topic: &Option<(ChannelId, String)>| topic.as_ref().map(|t| t.0);
+        let (old, new) = (id(&self.topic), id(&topic));
+        if old != new {
+            let text = self.fields.message.read(cx).value().to_string();
+            if let Some(old) = old.filter(|_| !text.is_empty()) {
+                self.drafts.insert(old, text);
+            }
+            let draft = new.and_then(|id| self.drafts.remove(&id)).unwrap_or_default();
+            self.fields.message.update(cx, |s, cx| s.set_value(draft, window, cx));
+        }
+        let hint = topic.as_ref().map_or("Сообщение".into(), |(_, name)| format!("Сообщение в «{name}»"));
+        self.fields.message.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        self.topic = topic;
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -591,32 +632,88 @@ impl AppView {
 
     // ---- channels ----
 
+    /// Opens or closes the field for a name.
+    fn toggle_creating(&mut self, kind: ChannelKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.creating = (self.creating != Some(kind)).then_some(kind);
+        self.fields.channel.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn create_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.fields.channel.read(cx).value().trim().to_owned();
-        if let Some(kind) = self.creating.take()
-            && !name.is_empty()
-        {
+        if name.is_empty() {
+            return;
+        }
+        if let Some(kind) = self.creating.take() {
+            self.created = (kind == ChannelKind::Text).then(|| name.clone());
             self.backend.send(Command::CreateChannel { name, kind });
         }
-        self.adding = false;
         self.fields.channel.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
-    fn delete_channel(&mut self, channel: ChannelId) {
-        if self.deleting.take() == Some(channel) {
-            self.backend.send(Command::DeleteChannel(channel));
-        } else {
-            self.deleting = Some(channel);
+    /// The first click asks. The second one of a double click does not count as an answer.
+    fn delete(&mut self, what: Deleting, clicks: usize) {
+        if clicks > 1 {
+            return;
         }
+        if self.deleting.take() != Some(what) {
+            self.deleting = Some(what);
+            return;
+        }
+        self.backend.send(match what {
+            Deleting::Channel(id) => Command::DeleteChannel(id),
+            Deleting::Message(id) => Command::DeleteMessage(id),
+        });
+    }
+
+    /// Closes what was opened last. Neither the call nor the screen we watch: they are not
+    /// in the way of anything.
+    fn escape(&mut self) -> bool {
+        if self.deleting.is_some() || self.moving.is_some() {
+            (self.deleting, self.moving) = (None, None);
+        } else if self.tuned.is_some() {
+            self.tuned = None;
+        } else if self.creating.is_some() {
+            self.creating = None;
+        } else if self.center != Center::Content {
+            self.center = Center::Content;
+        } else {
+            return false;
+        }
+        true
     }
 
     // ---- voice ----
 
-    fn join_voice(&mut self, channel: ChannelId) {
-        if self.voice.as_ref().is_none_or(|v| v.channel != channel) {
-            self.backend.send(Command::JoinVoice(channel));
+    fn in_room(&self, channel: ChannelId) -> bool {
+        self.voice.as_ref().is_some_and(|v| v.channel == channel)
+    }
+
+    /// Goes to a room, and there opens somebody's screen.
+    fn join_voice(&mut self, channel: ChannelId, watch: Option<UserId>) {
+        if self.in_room(channel) {
+            return;
         }
+        if self.voice.as_ref().is_some_and(|v| v.sharing) {
+            self.moving = Some((channel, watch));
+            return;
+        }
+        self.move_to(channel, watch);
+    }
+
+    fn move_to(&mut self, channel: ChannelId, watch: Option<UserId>) {
+        self.moving = None;
+        self.to_watch = watch;
+        self.backend.send(Command::JoinVoice(channel));
+    }
+
+    fn leave_voice(&mut self) {
+        self.to_watch = None;
+        self.backend.send(Command::LeaveVoice);
     }
 
     fn toggle_muted(&mut self) {
@@ -635,32 +732,12 @@ impl AppView {
         self.backend.send(Command::SetMuted { muted: self.muted, deafened: self.deafened });
     }
 
-    fn toggle_share(&mut self, cx: &mut Context<Self>) {
-        if self.voice.as_ref().is_some_and(|v| v.sharing) {
-            return self.backend.send(Command::Share(None));
-        }
-        self.open_sharing(cx);
-    }
-
-    /// Where the user chooses what to show, or changes it while they do.
-    fn open_sharing(&mut self, cx: &mut Context<Self>) {
-        self.plugins = plugins::list();
-        let sharers = sharers(&self.settings.plugins);
-        // The one used last; at first the one that was switched on last.
-        let last = sharers.iter().find(|p| Some(&p.folder) == self.settings.sharer.as_ref());
-        match last.or(sharers.last()) {
-            Some(plugin) => self.open_sharer(&plugin.folder, cx),
-            None => self.notify(format!("Чтобы показать экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx),
-        }
-    }
-
     /// What we show with this plugin.
     fn shown_by(&self, plugin: &str) -> Option<&Request> {
         self.shown.as_ref().filter(|(by, _)| *by == plugin).map(|(_, request)| request)
     }
 
-    /// A plugin asks for it: on its page the user has chosen what to show, or has changed
-    /// that.
+    /// A plugin asks for it: the user has chosen there what to show, or has changed that.
     fn share(&mut self, folder: &'static str, request: Request, sounds: Sounds) {
         let plugin = sharers(&self.settings.plugins).into_iter().find(|p| p.folder == folder);
         let stream = plugin.and_then(|p| Stream::new(p, request.clone(), sounds.clone()));
@@ -670,10 +747,6 @@ impl AppView {
         }
         self.shown = Some((folder, request));
         self.backend.send(Command::Share(Some(stream)));
-        if self.settings.sharer.as_deref() != Some(folder) {
-            self.settings.sharer = Some(folder.to_owned());
-            self.save_settings();
-        }
     }
 
     fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
@@ -704,10 +777,19 @@ impl AppView {
         slider.clone()
     }
 
+    /// Opens somebody's screen, and goes to their room if we are not there.
     fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(watcher) = Watcher::find(&self.settings.plugins) else {
             return self.notify(format!("Чтобы смотреть экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx);
         };
+        let Some(room) = self.model.voice.get(&user).map(|v| v.channel_id) else { return };
+        if !self.in_room(room) {
+            return self.join_voice(room, Some(user));
+        }
+        if self.voice.as_ref().is_some_and(|v| !v.connected) {
+            self.to_watch = Some(user);
+            return;
+        }
         self.stop_watching(cx);
         self.center = Center::Content;
         match self.open_viewer(watcher, user, window, cx) {
@@ -750,7 +832,6 @@ impl AppView {
     }
 
     fn stop_watching(&mut self, cx: &mut Context<Self>) {
-        self.chat_hidden = false;
         self.watch_paused = false;
         self.picture = None;
         self.native = None;

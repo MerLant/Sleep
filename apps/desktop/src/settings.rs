@@ -67,8 +67,6 @@ pub struct Settings {
     pub username: String,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
-    /// The plugin that has shown the screen last.
-    pub sharer: Option<String>,
     /// Folders of the plugins the user allows to run.
     pub plugins: Vec<String>,
     /// From the microphone to the encoder, in this order.
@@ -86,7 +84,6 @@ impl Default for Settings {
             username: String::new(),
             input_device: None,
             output_device: None,
-            sharer: None,
             plugins: vec![],
             extensions: vec![],
             voices: vec![],
@@ -327,7 +324,6 @@ mod tests {
         s.extensions.reverse();
         s.extensions[0].on = false;
         s.extensions[0].values.insert("volume".into(), 70.0);
-        s.sharer = Some("video-mac".into());
         assert_eq!(parse(&toml::to_string_pretty(&s).unwrap()), s);
     }
 }

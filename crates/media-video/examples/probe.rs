@@ -10,7 +10,7 @@ use sleep_media_video::{Share, ShareEvent, Stream};
 use sleep_plugin::events::Listener;
 use sleep_plugin::loader::{self, Plugin};
 use sleep_plugin::ui::{Action, App, Client, Input, Setup};
-use sleep_plugin::video::PAGE;
+use sleep_plugin_kit::panel::PAGE;
 
 /// Time all threads of this process have spent on a CPU.
 #[cfg(unix)]
@@ -37,7 +37,7 @@ fn choose(plugin: &'static Plugin, wanted: &str) -> Result<Stream, String> {
     let data = std::env::temp_dir().join(format!("sleep-probe-{}", std::process::id()));
     let setup = Setup { directory: plugin.directory.clone(), data, client: Client::new(listener.events()) };
     let mut ui = plugin.exports.ui.ok_or("it shows nothing")?(setup)?;
-    let app = App { page: Some(PAGE.into()), ..App::default() };
+    let app = App { page: Some(PAGE.into()), room: Some(0), ..App::default() };
     // Whatever can be clicked, with its id.
     let mut sources = vec![];
     for part in &ui.view(&app) {

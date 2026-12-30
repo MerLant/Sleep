@@ -8,12 +8,6 @@ use std::sync::Arc;
 use crate::events::Events;
 use crate::ui::Image;
 
-/// The id of the [page](crate::ui::Place::Page) where the user chooses what to show. The
-/// client opens it, and the plugin starts with
-/// [`Client::share`](crate::ui::Client::share). A plugin that [shares](Video::share)
-/// needs it; `SharePage` of `sleep-plugin-kit` has it ready.
-pub const PAGE: &str = "share";
-
 /// Something that can be shown: a screen or a window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
@@ -35,7 +29,8 @@ pub enum Kind {
 /// The largest width and height of a [picture](Source::picture).
 pub const PREVIEW: (u32, u32) = (416, 234);
 
-/// What the user has chosen on the plugin's [page](PAGE). The stream should fit into the
+/// What the user has chosen in the plugin's [`Ui`](crate::ui::Ui), which starts it with
+/// [`Client::share`](crate::ui::Client::share). The stream should fit into the
 /// limits, keep the proportions, and have even sides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {

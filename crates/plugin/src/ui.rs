@@ -51,6 +51,7 @@ pub enum Action {
     Message { node: String, message: Box<dyn Any + Send> },
     ChooseFiles { id: String, prompt: String },
     Share { request: Request, sounds: Sounds },
+    StopSharing,
 }
 
 impl Client {
@@ -105,6 +106,12 @@ impl Client {
     /// [`App::shown`].
     pub fn share(&self, request: Request, sounds: Sounds) {
         self.0.send(Action::Share { request, sounds });
+    }
+
+    /// Ends what the plugin [shares](Self::share). It ends by itself when the user leaves
+    /// the room, and when the plugin is switched off or its [`Ui`] fails.
+    pub fn stop_sharing(&self) {
+        self.0.send(Action::StopSharing);
     }
 }
 

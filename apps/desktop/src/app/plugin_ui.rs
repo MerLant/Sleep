@@ -22,7 +22,6 @@ use sleep_media_audio::{Control, Extension, Track};
 use sleep_plugin::ui::{
     self, Action, Align, Color, Image, Input, Look, Pointer, Region, Shape, Side, Style, View, What,
 };
-use sleep_plugin::video::PAGE;
 use sleep_protocol::{ChannelId, ChannelKind};
 use sleep_ui::{color, icon};
 
@@ -133,21 +132,15 @@ impl AppView {
         {
             self.center = Center::Content;
         }
+        self.stop_orphaned_sharing();
         self.collect_parts();
         cx.notify();
     }
 
-    /// Opens the page where the user chooses what to show with this plugin.
-    pub fn open_sharer(&mut self, folder: &'static str, cx: &mut Cx) {
-        // One that has failed gets another chance.
-        self.sync_plugins(cx);
-        self.plugin_ui.page = PAGE.into();
-        self.center = Center::Page(folder);
-    }
-
-    pub fn close_sharer(&mut self) {
-        if matches!(self.center, Center::Page(_)) && self.plugin_ui.page == PAGE {
-            self.center = Center::Content;
+    /// Only the plugin has the button that stops it.
+    fn stop_orphaned_sharing(&self) {
+        if self.shown.as_ref().is_some_and(|(folder, _)| self.host(folder).is_none()) {
+            self.backend.send(Command::Share(None));
         }
     }
 
@@ -175,6 +168,7 @@ impl AppView {
             }
             UiEvent::Failed(e) => {
                 hosts.remove(i);
+                self.stop_orphaned_sharing();
                 self.collect_parts();
                 if self.center == Center::Page(folder) {
                     self.center = Center::Content;
@@ -214,6 +208,11 @@ impl AppView {
                 }
             }
             Action::Share { request, sounds } => self.share(folder, request, sounds),
+            Action::StopSharing => {
+                if self.shown_by(folder).is_some() {
+                    self.backend.send(Command::Share(None));
+                }
+            }
             Action::ChooseFiles { id, prompt } => {
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -440,16 +439,12 @@ impl AppView {
             Some((_, view)) => self.draw(Owner::Plugin(folder), &format!("{folder}-page-{page}"), view, false, cx),
             None => sleep_ui::empty("", "Загрузка…").into_any_element(),
         };
-        let sharing = page == PAGE;
-        let title = shown.map_or(if sharing { "Демонстрация экрана" } else { folder }, |(title, _)| title).to_owned();
-        let sharers = if sharing { self.sharers(folder, cx) } else { None };
-        let close = self.close_button(cx);
+        let title = shown.map_or(folder, |(title, _)| title).to_owned();
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(self.header(title, Some(close)))
-            .children(sharers)
+            .child(self.header(title, Some(self.close_button(cx))))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .into_any_element()
     }
@@ -512,8 +507,8 @@ impl AppView {
                     .disabled(!enabled)
                     .selected(*chosen);
                 let button = match look {
-                    Look::Outline => button.outline(),
-                    Look::Plain => button.ghost(),
+                    Look::Outline => super::view::opens(button.outline(), *chosen),
+                    Look::Plain => super::view::opens(button.ghost(), *chosen),
                     Look::Primary => button.primary(),
                     Look::Danger => button.danger(),
                 };

@@ -784,7 +784,7 @@ impl Actor {
             Err(e) => {
                 voice.stop_share();
                 self.update(Update::Sharing(false));
-                self.notice(format!("Демонстрация не запущена: {e}"));
+                self.notice(format!("Показ не запущен: {e}"));
             }
         }
         self.announce();

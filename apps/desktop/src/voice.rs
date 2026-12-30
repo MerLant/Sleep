@@ -540,7 +540,7 @@ fn hear(
         move |what: &str, e: String| {
             warn!("sound of the screen, {what}: {e}");
             if *live.lock() {
-                let _ = updates.send(Update::Notice(format!("Звук демонстрации не передаётся ({what}): {e}")));
+                let _ = updates.send(Update::Notice(format!("Звук показа не передаётся ({what}): {e}")));
             }
         }
     };

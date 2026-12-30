@@ -10,11 +10,10 @@ use gpui::{
     Window,
 };
 use sleep_media_audio::Track;
-use sleep_media_video::sharers;
 use sleep_plugin::ui::{Input, View};
 use sleep_protocol::ChannelKind;
 
-use super::{AppView, Center};
+use super::{AppView, Center, Tab};
 use crate::backend::Command;
 use crate::settings::Heard;
 
@@ -40,10 +39,10 @@ impl AppView {
             ("join", _) => {
                 let voice = self.model.channels.iter().find(|c| c.kind == ChannelKind::Voice).map(|c| c.id);
                 if let Some(id) = voice {
-                    self.join_voice(id);
+                    self.join_voice(id, None);
                 }
             }
-            ("leave", _) => self.backend.send(Command::LeaveVoice),
+            ("leave", _) => self.leave_voice(),
             ("watch", _) => {
                 let sharer = self.model.voice.values().find(|v| v.sharing && Some(v.user_id) != self.model.me);
                 if let Some(user) = sharer.map(|v| v.user_id) {
@@ -51,14 +50,6 @@ impl AppView {
                 }
             }
             ("unwatch", _) => self.stop_watching(cx),
-            ("picker", _) => self.toggle_share(cx),
-            ("mixer", _) => self.open_sharing(cx),
-            // `sharer:video-mac` opens the page of this plugin.
-            ("sharer", folder) => {
-                if let Some(plugin) = sharers(&self.settings.plugins).into_iter().find(|p| p.folder == folder) {
-                    self.open_sharer(&plugin.folder, cx);
-                }
-            }
             // Things of plugins: `click:Без звука` clicks the first one whose name begins
             // so, and `set:cursor=0` or `type:name=text` changes the one with this id.
             ("click", name) => {
@@ -100,16 +91,28 @@ impl AppView {
                     self.select(id, window, cx);
                 }
             }
-            ("add", _) => self.adding = !self.adding,
+            ("add", _) => self.toggle_creating(ChannelKind::Text, window, cx),
+            ("create", name) => {
+                self.fields.channel.update(cx, |s, cx| s.set_value(name.to_owned(), window, cx));
+                self.create_channel(window, cx);
+            }
+            ("escape", _) => drop(self.escape()),
             ("resize", to) => {
                 if let Some((w, h)) = to.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
                     window.resize(gpui::size(gpui::px(w), gpui::px(h)));
                 }
             }
-            ("rooms" | "channels", _) => self.show_channels(cx),
             ("people", _) => self.center = Center::People,
             ("hide-chat", _) => self.chat_hidden = true,
-            ("settings", _) => self.open_settings(),
+            // `settings:plugins` opens that tab.
+            ("settings", tab) => {
+                self.open_settings();
+                self.tab = match tab {
+                    "plugins" => Tab::Plugins,
+                    "account" => Tab::Account,
+                    _ => Tab::Sound,
+                };
+            }
             // `extension:1` switches the second row, `extension-up:1` moves it up.
             ("extension", i) => {
                 if let Some(i) = i.parse().ok().filter(|i| *i < self.settings.extensions.len()) {
@@ -125,27 +128,46 @@ impl AppView {
             ("plugin", name) => self.allow_plugin(name.to_owned(), cx),
             ("plugin-remove", name) => self.remove_plugin(name, cx),
             ("plugin-off", name) => self.forbid_plugin(name, cx),
+            // For a window that nobody sees: it is not drawn, so a screenshot is no help.
+            ("state", _) => {
+                let voice = self.voice.as_ref().map(|v| (v.channel.0, v.connected, v.sharing));
+                let watching = self.watching.map(|u| u.0);
+                let moving = self.moving.map(|(room, watch)| (room.0, watch.map(|u| u.0)));
+                tracing::info!(?voice, ?watching, ?moving, picture = ?self.picture, "state");
+            }
+            // `key:escape` presses the key.
+            ("key", key) => {
+                let key = gpui::Keystroke { key: key.into(), ..Default::default() };
+                window.defer(cx, move |window, cx| _ = window.dispatch_keystroke(key, cx));
+            }
+            // `double:100x300` is a double click.
             // `mouse:100x300-400x500` presses the button at the first point and lets it go at
             // the last one; with one point it is a click.
-            ("mouse", points) => {
+            (clicks @ ("mouse" | "double"), points) => {
                 let point = |p: &str| {
                     let (x, y) = p.split_once('x')?;
                     Some(gpui::point(gpui::px(x.parse().ok()?), gpui::px(y.parse().ok()?)))
                 };
+                let times = if clicks == "double" { 2 } else { 1 };
                 let points: Vec<_> = points.split('-').filter_map(point).collect();
                 window.defer(cx, move |window, cx| {
                     let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return };
                     let button = MouseButton::Left;
                     let moved = |position| MouseMoveEvent { position, pressed_button: None, ..Default::default() };
                     let held = |position| MouseMoveEvent { pressed_button: Some(button), ..moved(position) };
-                    let down = MouseDownEvent { button, position: first, click_count: 1, ..Default::default() };
-                    let up = MouseUpEvent { button, position: last, click_count: 1, ..Default::default() };
+                    window.draw(cx).clear(cx);
                     window.dispatch_event(PlatformInput::MouseMove(moved(first)), cx);
-                    window.dispatch_event(PlatformInput::MouseDown(down), cx);
-                    for position in points {
-                        window.dispatch_event(PlatformInput::MouseMove(held(position)), cx);
+                    for click_count in 1..=times {
+                        let down = MouseDownEvent { button, position: first, click_count, ..Default::default() };
+                        let up = MouseUpEvent { button, position: last, click_count, ..Default::default() };
+                        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                        for &position in &points {
+                            window.dispatch_event(PlatformInput::MouseMove(held(position)), cx);
+                        }
+                        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+                        // The second one hits what the first has changed.
+                        window.draw(cx).clear(cx);
                     }
-                    window.dispatch_event(PlatformInput::MouseUp(up), cx);
                 });
             }
             // Drops a file onto the window; `accept` agrees to install it.
