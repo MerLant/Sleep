@@ -7311,9 +7311,9 @@ dependencies = [
  "serde_json",
  "sleep-media-audio",
  "sleep-media-core",
- "sleep-media-video",
  "sleep-node-editor",
  "sleep-plugin",
+ "sleep-plugin-host",
  "sleep-plugin-kit",
  "sleep-plugin-package",
  "sleep-protocol",
@@ -7325,6 +7325,10 @@ dependencies = [
  "tracing-subscriber",
  "url",
 ]
+
+[[package]]
+name = "sleep-dsp"
+version = "0.1.0"
 
 [[package]]
 name = "sleep-graph"
@@ -7343,10 +7347,10 @@ dependencies = [
  "rtrb",
  "rubato",
  "serde",
+ "sleep-dsp",
  "sleep-graph",
  "sleep-media-core",
  "sleep-plugin",
- "sleep-plugin-kit",
  "thiserror 2.0.27",
  "tracing",
  "webrtc-audio-processing",
@@ -7381,15 +7385,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sleep-media-video"
-version = "0.1.0"
-dependencies = [
- "libc",
- "sleep-plugin",
- "sleep-plugin-kit",
-]
-
-[[package]]
 name = "sleep-node-editor"
 version = "0.1.0"
 dependencies = [
@@ -7402,9 +7397,6 @@ dependencies = [
 [[package]]
 name = "sleep-plugin"
 version = "0.1.0"
-dependencies = [
- "libloading",
-]
 
 [[package]]
 name = "sleep-plugin-gigaedge"
@@ -7417,9 +7409,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sleep-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libloading",
+ "serde_json",
+ "sleep-plugin",
+]
+
+[[package]]
 name = "sleep-plugin-kit"
 version = "0.1.0"
 dependencies = [
+ "sleep-dsp",
  "sleep-plugin",
 ]
 
@@ -7480,8 +7483,8 @@ dependencies = [
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
  "openh264",
- "sleep-media-video",
  "sleep-plugin",
+ "sleep-plugin-host",
  "sleep-plugin-kit",
 ]
 
@@ -7492,8 +7495,8 @@ dependencies = [
  "openh264",
  "pinray",
  "pipewire",
- "sleep-media-video",
  "sleep-plugin",
+ "sleep-plugin-host",
  "sleep-plugin-kit",
 ]
 
@@ -7502,8 +7505,8 @@ name = "sleep-plugin-video-windows"
 version = "0.1.0"
 dependencies = [
  "openh264",
- "sleep-media-video",
  "sleep-plugin",
+ "sleep-plugin-host",
  "sleep-plugin-kit",
  "windows 0.62.2",
  "windows-core 0.62.2",

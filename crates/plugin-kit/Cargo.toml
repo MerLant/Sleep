@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 sleep-plugin.workspace = true
+sleep-dsp.workspace = true

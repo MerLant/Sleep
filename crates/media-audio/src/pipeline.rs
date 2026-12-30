@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-use sleep_plugin::{Block, Event, Node, Samples, Source};
+use sleep_plugin::sound::{Block, Event, Node, Samples, Source};
 
 use crate::CHUNK;
 use crate::delay::{BINS, loudness};
@@ -283,7 +283,7 @@ impl Pipeline {
         for slot in &mut self.slots {
             // Nodes hear only those before them.
             let (before, own) = self.sounds.split_at_mut(slot.first);
-            let mut inputs = [SILENCE; sleep_plugin::MAX_PORTS];
+            let mut inputs = [SILENCE; sleep_plugin::sound::MAX_PORTS];
             inputs.iter_mut().zip(&slot.inputs).for_each(|(input, from)| *input = sum(before, from));
             let inputs = &inputs[..slot.inputs.len()];
             let outputs = &mut own[..slot.extension.outputs.len()];

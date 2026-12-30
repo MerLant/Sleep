@@ -6,7 +6,9 @@ mod page;
 
 use std::collections::VecDeque;
 
-use sleep_plugin::{Block, CHUNK, Control, Event, MONO, Node, Param, Plugin};
+use sleep_plugin::sound::{Block, CHUNK, Control, Event, Kind, MONO, Node, Param};
+
+use crate::page::Page;
 
 const ID: &str = "soundpad";
 
@@ -17,18 +19,20 @@ const PARAMS: &[Param] = &[Param {
     control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
 }];
 
-sleep_plugin::export! {
-    nodes: &[Plugin {
-        id: ID,
-        name: "Саундпад",
-        about: "Включает звуки в голосовой канал",
-        inputs: &[],
-        outputs: MONO,
-        params: PARAMS,
-        create: |_, _| Ok(Box::new(Soundpad::default())),
-    }],
-    ui: Some(page::open),
-}
+sleep_plugin::export!(|client| {
+    client.sound().offer(NODES);
+    Ok(Box::new(Page::new(client)))
+});
+
+const NODES: &[Kind] = &[Kind {
+    id: ID,
+    name: "Саундпад",
+    about: "Включает звуки в голосовой канал",
+    inputs: &[],
+    outputs: MONO,
+    params: PARAMS,
+    create: |_, _| Ok(Box::new(Soundpad::default())),
+}];
 
 /// From the page to the node.
 enum Message {
@@ -88,7 +92,7 @@ impl Node for Soundpad {
 
 #[cfg(test)]
 mod tests {
-    use sleep_plugin::Samples;
+    use sleep_plugin::sound::Samples;
 
     use super::*;
 

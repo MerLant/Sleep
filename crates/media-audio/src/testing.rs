@@ -1,10 +1,9 @@
-//! Nodes for tests, installed through the plugin interface.
+//! Nodes for tests, added like those of a plugin.
 
 use std::path::Path;
 use std::sync::{Mutex, Once};
 
-use sleep_plugin::export::Exports;
-use sleep_plugin::{Block, Control, Event, MONO, Node, Param, Plugin, Samples, Source, loader};
+use sleep_plugin::sound::{Block, Control, Event, Kind, MONO, Node, Param, Samples, Source};
 
 use crate::CHUNK;
 use crate::extension::add_nodes;
@@ -79,8 +78,8 @@ impl Node for Listener {
     }
 }
 
-static PLUGINS: &[Plugin] = &[
-    Plugin {
+static NODES: &[Kind] = &[
+    Kind {
         id: BEEPER,
         name: "Beeper",
         about: "",
@@ -94,7 +93,7 @@ static PLUGINS: &[Plugin] = &[
         }],
         create: |_, _| Ok(Box::<Beeper>::default()),
     },
-    Plugin {
+    Kind {
         id: MIXER,
         name: "Mixer",
         about: "",
@@ -103,7 +102,7 @@ static PLUGINS: &[Plugin] = &[
         params: &[],
         create: |_, _| Ok(Box::new(Mixer)),
     },
-    Plugin {
+    Kind {
         id: LISTENER,
         name: "Listener",
         about: "",
@@ -117,8 +116,7 @@ static PLUGINS: &[Plugin] = &[
 pub fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let exports = Exports { nodes: PLUGINS, ..Exports::NONE };
-        add_nodes(loader::Plugin::new(Path::new("/test"), exports).unwrap()).unwrap();
+        add_nodes("test", NODES, |kind, source| (kind.create)(Path::new("/test"), source)).unwrap();
     });
 }
 

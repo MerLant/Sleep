@@ -155,7 +155,7 @@ impl AppView {
             // For a window that nobody sees: it is not drawn, so a screenshot is no help.
             ("state", _) => {
                 let voice =
-                    self.session.voice.as_ref().map(|v| (v.channel.0, v.connected, self.session.shown.is_some()));
+                    self.session.voice.as_ref().map(|v| (v.channel.0, v.connected, self.session.streaming.is_some()));
                 let watching = self.watched().map(|u| u.0);
                 let moving = self.session.moving().map(|(room, watch)| (room.0, watch.map(|u| u.0)));
                 tracing::info!(?voice, ?watching, ?moving, picture = ?self.session.watching.as_ref().and_then(|w| w.size), "state");

@@ -1,5 +1,5 @@
-//! The sound that goes with a screen: the client's side of
-//! [`sleep_plugin::sound`]. Every program is captured apart, so that each can have a
+//! The sound of other programs, to go with a screen that the same plugin shows. It need
+//! not belong to what is shown. Every program is captured apart, so that each can have a
 //! volume of its own, and mixed here.
 
 use std::any::Any;
@@ -7,56 +7,80 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use sleep_plugin::SAMPLE_RATE;
-use sleep_plugin::loader::Plugin;
-pub use sleep_plugin::sound::{App, Listen, Sounds};
-use sleep_plugin::sound::{Sink, Sound, SoundEvent};
-use sleep_plugin_kit::soft_clip;
+use sleep_plugin::events;
+use sleep_plugin::sound::SAMPLE_RATE;
 
-use crate::Running;
+use crate::{attempt, soft_clip};
 
-/// A plugin that can capture the sound of programs.
-#[derive(Clone, Copy)]
-pub struct Listener {
-    plugin: &'static Plugin,
-    sound: Sound,
+/// A program whose sound can be captured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct App {
+    pub id: String,
+    pub name: String,
 }
 
-impl Listener {
-    pub fn of(plugin: &'static Plugin) -> Option<Self> {
-        Some(Self { plugin, sound: plugin.exports.sound? })
-    }
+/// What to capture. Never the client itself: the others would hear themselves.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Listen {
+    /// All that the computer plays, but not the client.
+    Everything,
+    /// One program, by the `id` of an [`App`].
+    App(String),
+}
 
-    /// Programs that can be captured. Slow, and may ask for permission.
-    pub fn apps(self) -> Result<Vec<App>, String> {
-        self.plugin.run(self.sound.apps)
-    }
+/// What is heard, and how loud: from 1 to 100 percent of what it is on the computer.
+/// Every one is captured apart, and mixed by [`Listening`].
+pub type Sounds = BTreeMap<Listen, u32>;
 
-    /// Hears nothing until it is told [what](Listening::set). Both functions run on any
-    /// thread: `on_samples` gets 48 kHz, left and right in turn, and `on_failed` what
-    /// cannot be captured, or not any more.
-    pub fn open(
-        self,
-        on_samples: impl FnMut(&[f32]) + Send + 'static,
-        on_failed: impl Fn(&Listen, String) + Send + Sync + 'static,
-    ) -> Listening {
-        let mixer = Mixer { inputs: BTreeMap::new(), on_samples: Box::new(on_samples) };
-        Listening {
-            listener: self,
-            captures: BTreeMap::new(),
-            mixer: Arc::new(Mutex::new(mixer)),
-            on_failed: Arc::new(on_failed),
+enum SoundEvent {
+    Samples(Vec<f32>),
+    Ended(String),
+}
+
+/// Takes the sound of one capture, from any thread. Silent once it is stopped.
+#[derive(Clone)]
+pub struct Sink(events::Events<SoundEvent>);
+
+impl Sink {
+    /// 48 kHz, left and right in turn, as it is captured. While nothing sounds,
+    /// send silence or nothing at all.
+    pub fn samples(&self, samples: Vec<f32>) {
+        if !samples.is_empty() {
+            self.0.send(SoundEvent::Samples(samples));
         }
     }
+
+    /// It is over, without having been stopped.
+    pub fn ended(&self, reason: &str) {
+        self.0.send(SoundEvent::Ended(reason.into()));
+    }
 }
 
-type Capture = Running<dyn Any + Send, SoundEvent>;
+/// The part of a plugin that captures sound.
+#[derive(Clone, Copy)]
+pub struct Sound {
+    /// Programs that can be captured, without the client itself. Runs on any
+    /// thread, may be slow and may ask the user for permission.
+    pub apps: fn() -> Result<Vec<App>, String>,
+    /// Which of these programs would be heard with another one of them anyway, such as a
+    /// game with its launcher. They are not captured apart, or they would be heard twice.
+    pub within: fn(&[String]) -> Vec<String>,
+    /// Captures until the result is dropped. Runs on any thread; several may exist at once.
+    pub start: fn(Listen, Sink) -> Result<Box<dyn Any + Send>, String>,
+}
+
+/// Dropping it silences the capture, and then stops it: fields are dropped in this order.
+struct Capture {
+    _listener: events::Listener<SoundEvent>,
+    _inner: Box<dyn Any + Send>,
+}
+
 type OnSamples = Box<dyn FnMut(&[f32]) + Send>;
 type OnFailed = Arc<dyn Fn(&Listen, String) + Send + Sync>;
 
-/// Sound that is being captured. Dropping it stops the plugin and waits for it.
+/// Sound that is being captured, until it is dropped.
 pub struct Listening {
-    listener: Listener,
+    sound: Sound,
     /// `None` for what has failed: it is tried again once it was switched off.
     captures: BTreeMap<Listen, Option<Capture>>,
     mixer: Arc<Mutex<Mixer>>,
@@ -64,6 +88,18 @@ pub struct Listening {
 }
 
 impl Listening {
+    /// Hears nothing until it is told [what](Self::set). Both functions run on any
+    /// thread: `on_samples` gets 48 kHz, left and right in turn, and `on_failed` what
+    /// cannot be captured, or not any more.
+    pub fn new(
+        sound: Sound,
+        on_samples: impl FnMut(&[f32]) + Send + 'static,
+        on_failed: impl Fn(&Listen, String) + Send + Sync + 'static,
+    ) -> Self {
+        let mixer = Mixer { inputs: BTreeMap::new(), on_samples: Box::new(on_samples) };
+        Self { sound, captures: BTreeMap::new(), mixer: Arc::new(Mutex::new(mixer)), on_failed: Arc::new(on_failed) }
+    }
+
     /// From now on, this is heard. A new volume applies at once; to start or stop a
     /// capture takes a while.
     pub fn set(&mut self, sounds: &Sounds) {
@@ -73,11 +109,11 @@ impl Listening {
         let apps: Vec<_> = sounds.keys().filter_map(app).collect();
         if apps.len() > 1 {
             // Without an answer they are only too loud.
-            let within = self.listener.plugin.run(|| Ok((self.listener.sound.within)(&apps))).unwrap_or_default();
+            let within = attempt(|| Ok((self.sound.within)(&apps))).unwrap_or_default();
             sounds.retain(|sound, _| app(sound).is_none_or(|id| !within.contains(&id)));
         }
         lock(&self.mixer).set(&sounds);
-        // Without the lock: this waits for the plugin, which may be about to send.
+        // Without the lock: this waits for the capture, which may be about to send.
         self.captures.retain(|sound, _| sounds.contains_key(sound));
         for sound in sounds.into_keys() {
             if !self.captures.contains_key(&sound) {
@@ -88,13 +124,14 @@ impl Listening {
     }
 
     fn start(&self, sound: &Listen) -> Result<Capture, String> {
-        let Listener { plugin, sound: Sound { start, .. } } = self.listener;
         let (mixer, on_failed, name) = (self.mixer.clone(), self.on_failed.clone(), sound.clone());
         let on_event = move |event| match event {
             SoundEvent::Samples(samples) => lock(&mixer).push(&name, &samples, Instant::now()),
             SoundEvent::Ended(reason) => on_failed(&name, reason),
         };
-        Running::start(plugin, on_event, |l| start(sound.clone(), Sink::new(l.events())))
+        let listener = events::Listener::new(on_event);
+        let inner = attempt(|| (self.sound.start)(sound.clone(), Sink(listener.events())))?;
+        Ok(Capture { _listener: listener, _inner: inner })
     }
 }
 
@@ -171,19 +208,15 @@ impl Mixer {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
-
-    use sleep_plugin::export::Exports;
-    use sleep_plugin::video::Video;
 
     use super::*;
 
     static STOPPED: AtomicU32 = AtomicU32::new(0);
 
-    struct Capture(Sink);
-    impl Drop for Capture {
+    struct Running(Sink);
+    impl Drop for Running {
         fn drop(&mut self) {
             STOPPED.fetch_add(1, Ordering::Relaxed);
             // Too late: must not reach the client.
@@ -199,7 +232,7 @@ mod tests {
             Listen::App(id) if id == "game" => Err("слышно дважды".into()),
             Listen::App(_) => {
                 sink.samples(vec![0.5; 2]);
-                Ok(Box::new(Capture(sink)))
+                Ok(Box::new(Running(sink)))
             }
         },
     };
@@ -210,14 +243,9 @@ mod tests {
 
     #[test]
     fn sound_lasts_until_it_is_switched_off() {
-        let video = Video { share: None, watch: Some(|_, _| Err("не сейчас".into())) };
-        let exports = Exports { video: Some(video), sound: Some(SOUND), ..Exports::NONE };
-        let listener = Listener::of(Plugin::new(Path::new("hearing"), exports).unwrap()).unwrap();
-        assert_eq!(listener.apps().unwrap()[0].name, "Плеер");
-
         let ((tx, samples), (failed, failures)) = (mpsc::channel(), mpsc::channel());
-        let mut listening =
-            listener.open(move |s| drop(tx.send(s.to_vec())), move |sound, e| drop(failed.send((sound.clone(), e))));
+        let on_failed = move |sound: &Listen, e| drop(failed.send((sound.clone(), e)));
+        let mut listening = Listening::new(SOUND, move |s| drop(tx.send(s.to_vec())), on_failed);
         listening.set(&Sounds::from([(app("1"), 100), (app("game"), 100), (app("silent"), 0)]));
         assert_eq!(samples.try_iter().collect::<Vec<_>>(), [[0.5; 2]]);
         // Another volume does not start it again.

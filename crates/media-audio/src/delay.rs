@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use sleep_plugin::Samples;
+use sleep_plugin::sound::Samples;
 
 use crate::graph::Track;
 

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use sleep_plugin::SAMPLE_RATE;
+use sleep_plugin::sound::SAMPLE_RATE;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::TrackType;
 use symphonia::core::formats::probe::Hint;

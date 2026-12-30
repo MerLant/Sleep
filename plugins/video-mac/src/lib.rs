@@ -11,22 +11,24 @@ mod sound;
 mod tests;
 mod view;
 
-use sleep_plugin::sound::Sound;
-use sleep_plugin::video::Video;
-use sleep_plugin::{Control, Param};
+use sleep_plugin::sound::{Control, Param};
 use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
+use sleep_plugin_kit::programs::Sound;
 
 const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: |_| vec![], start: sound::start });
 
 const CURSOR: Param =
     Param { id: "cursor", name: "Показывать курсор", initial: 1.0, control: Control::Switch };
-const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES, options: &[CURSOR] };
-
-sleep_plugin::export! {
-    video: Some(Video {
-        share: Some(capture::start),
-        watch: Some(|native, pictures| Ok(Box::new(codec::Viewer::new(native, pictures)?))),
-    }),
+const OFFER: Offer = Offer {
+    sources: capture::sources,
+    start: capture::start,
     sound: SOUND,
-    ui: Some(|setup| SharePage::open(OFFER, setup)),
-}
+    sizes: SIZES,
+    rates: RATES,
+    options: &[CURSOR],
+};
+
+sleep_plugin::export!(|client| {
+    client.stream().watch(|native, pictures| Ok(Box::new(codec::Viewer::new(native, pictures)?)));
+    Ok(Box::new(SharePage::new(OFFER, client)))
+});

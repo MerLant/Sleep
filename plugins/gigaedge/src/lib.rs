@@ -11,7 +11,7 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 
 use libloading::{Library, Symbol};
-use sleep_plugin::{Block, CHUNK, Control, MONO, Node, Param, Plugin, SAMPLE_RATE, Samples};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param, SAMPLE_RATE, Samples};
 use sleep_plugin_kit::loudness::{Weighting, factor, lufs};
 
 const LIBRARY: &str = if cfg!(target_os = "macos") {
@@ -23,33 +23,36 @@ const LIBRARY: &str = if cfg!(target_os = "macos") {
 };
 const MODEL: &str = "quality48/model.onnx";
 
-sleep_plugin::export! {
-    nodes: &[
-        Plugin {
-            id: "giga_edge",
-            name: "GigaEdge Enhance",
-            about: "Нейросетевое подавление шума, задержка 36 мс",
-            inputs: MONO,
-            outputs: MONO,
-            params: &[],
-            create: |directory, _| Ok(Box::new(Denoiser::new(directory)?)),
-        },
-        Plugin {
-            id: "loudness",
-            name: "Громкость (GigaEdge)",
-            about: "Выравнивает громкость голоса",
-            inputs: MONO,
-            outputs: MONO,
-            params: &[Param {
-                id: "target",
-                name: "Целевая громкость",
-                initial: -15.0,
-                control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "дБ" },
-            }],
-            create: |directory, _| Ok(Box::new(Loudness::new(directory)?)),
-        },
-    ],
-}
+sleep_plugin::export!(|client| {
+    client.sound().offer(NODES);
+    Ok(Box::new(()))
+});
+
+const NODES: &[Kind] = &[
+    Kind {
+        id: "giga_edge",
+        name: "GigaEdge Enhance",
+        about: "Нейросетевое подавление шума, задержка 36 мс",
+        inputs: MONO,
+        outputs: MONO,
+        params: &[],
+        create: |directory, _| Ok(Box::new(Denoiser::new(directory)?)),
+    },
+    Kind {
+        id: "loudness",
+        name: "Громкость (GigaEdge)",
+        about: "Выравнивает громкость голоса",
+        inputs: MONO,
+        outputs: MONO,
+        params: &[Param {
+            id: "target",
+            name: "Целевая громкость",
+            initial: -15.0,
+            control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "дБ" },
+        }],
+        create: |directory, _| Ok(Box::new(Loudness::new(directory)?)),
+    },
+];
 
 type Handle = *mut c_void;
 type Init = unsafe extern "C" fn(*const c_char, *mut Handle) -> c_int;

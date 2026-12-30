@@ -17,11 +17,12 @@ sleep-storage = { path = "crates/storage" }
 sleep-auth = { path = "crates/auth" }
 sleep-plugin = { path = "crates/plugin" }
 sleep-plugin-kit = { path = "crates/plugin-kit" }
+sleep-plugin-host = { path = "crates/plugin-host" }
 sleep-plugin-package = { path = "crates/plugin-package" }
 sleep-media-core = { path = "crates/media-core" }
 sleep-media-sfu = { path = "crates/media-sfu" }
 sleep-media-audio = { path = "crates/media-audio" }
-sleep-media-video = { path = "crates/media-video" }
+sleep-dsp = { path = "crates/dsp" }
 sleep-ui = { path = "crates/ui" }
 sleep-graph = { path = "crates/graph" }
 sleep-node-editor = { path = "crates/node-editor" }

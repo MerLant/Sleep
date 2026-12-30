@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use sleep_plugin::sound::{App, Listen, Sound, Sounds};
+use sleep_plugin::sound::{Control, Param};
 use sleep_plugin::ui::{
-    Align, App as Window, Client, Color, Image, Input, Look, Part, Region, Setup, Ui, View, button, choice, column,
-    icon, icon_button, image, note, param, row, section, slider, text, wrap,
+    Align, Color, Image, Input, Look, Part, Region, View, button, choice, column, icon, icon_button, image, note,
+    param, row, section, slider, text, wrap,
 };
-use sleep_plugin::video::{Kind, Request, Source};
-use sleep_plugin::{Control, Param};
+use sleep_plugin::{Client, Plugin};
+
+use crate::capture::{Kind, Request, Source, Start};
+use crate::programs::{App, Listen, Sound, Sounds};
+use crate::showing::Showing;
 
 /// The id of the page.
 pub const PAGE: &str = "share";
@@ -26,7 +29,8 @@ pub struct Offer {
     /// Everything that can be shown, screens first. May be slow and may ask the user
     /// for permission.
     pub sources: fn() -> Result<Vec<Source>, String>,
-    /// The same as the plugin exports.
+    pub start: Start,
+    /// Without it, nothing is heard.
     pub sound: Option<Sound>,
     /// Names with the largest width and height. At first, the first one is chosen.
     pub sizes: &'static [(&'static str, (u32, u32))],
@@ -41,7 +45,7 @@ pub fn option(options: &BTreeMap<String, String>, param: &Param) -> f32 {
     param.repair(options.get(param.id).and_then(|v| v.parse().ok()))
 }
 
-/// For `ui` in `export!`. A plugin with more to draw wraps it in a [`Ui`] of its own.
+/// Shows the screen, too. A plugin with more to draw wraps it in a [`Plugin`] of its own.
 pub struct SharePage {
     offer: Offer,
     client: Client,
@@ -50,40 +54,45 @@ pub struct SharePage {
     /// Only while the page is open: looking for windows takes a while, and may ask the
     /// user for permission.
     basics: Option<Basics>,
+    showing: Option<Showing>,
 }
 
 impl SharePage {
-    pub fn open(offer: Offer, setup: Setup) -> Result<Box<dyn Ui>, String> {
-        Ok(Box::new(Self { offer, client: setup.client, file: setup.data.join("share"), basics: None }))
+    pub fn new(offer: Offer, client: Client) -> Self {
+        let file = client.data().join("share");
+        Self { offer, client, file, basics: None, showing: None }
     }
 }
 
-impl Ui for SharePage {
-    fn view(&mut self, app: &Window) -> Vec<Part> {
-        let (shown, open) = (app.shown.is_some(), app.page.as_deref() == Some(PAGE));
+impl Plugin for SharePage {
+    fn view(&mut self) -> Vec<Part> {
+        let state = self.client.state();
+        // Never goes on in another room.
+        self.showing.take_if(|s| s.is_over() || state.room != Some(s.room()));
+        let (shown, open) = (self.showing.as_ref().map(Showing::shown), state.page.as_deref() == Some(PAGE));
         // It never stops anything by itself: that is on the page it opens.
-        let tooltip = if shown {
+        let tooltip = if shown.is_some() {
             "Вы показываете экран: настроить или остановить"
         } else {
             "Показать экран"
         };
-        let switch = icon_button("open", "monitor-up", tooltip).chosen(open).enabled(app.connected);
-        let switch = if shown { switch.look(Look::Danger) } else { switch };
+        let switch = icon_button("open", "monitor-up", tooltip).chosen(open).enabled(state.connected);
+        let switch = if shown.is_some() { switch.look(Look::Danger) } else { switch };
         let switch = Part::before(Region::Switches, switch);
         if !open {
             self.basics = None;
             return vec![switch];
         }
-        if app.room.is_none() {
-            self.client.close();
+        if state.room.is_none() {
+            self.client.ui().close();
         }
-        let new = || Basics::open(self.offer, &read(&self.file), app.shown.as_ref());
+        let new = || Basics::open(self.offer, &read(&self.file), shown.as_ref());
         let basics = self.basics.get_or_insert_with(new);
-        let label = if shown { "Переключить показ" } else { "Начать показ" };
-        let news = basics.request().is_some_and(|r| app.shown.as_ref() != Some(&r));
+        let label = if shown.is_some() { "Переключить показ" } else { "Начать показ" };
+        let news = basics.request().is_some_and(|r| shown.as_ref() != Some(&r));
         let start = button("start", label).look(Look::Primary).enabled(news);
-        let hint = shown.then(|| note("Качество и звук меняются сразу, другое окно — по кнопке"));
-        let stop = shown.then(|| button("stop", "Остановить").with_icon("monitor-off").look(Look::Danger));
+        let hint = shown.is_some().then(|| note("Качество и звук меняются сразу, другое окно — по кнопке"));
+        let stop = shown.is_some().then(|| button("stop", "Остановить").with_icon("monitor-off").look(Look::Danger));
         let buttons = row(stop.into_iter().chain([start])).justify(Align::End);
         let bottom = column(hint.into_iter().chain([buttons])).padding(16.0);
         let line = row([]).height(1.0).background(Color::Line);
@@ -92,21 +101,28 @@ impl Ui for SharePage {
         vec![switch, Part::page(PAGE, "Показ экрана", page)]
     }
 
-    fn input(&mut self, id: &str, input: Input, app: &Window) {
+    fn input(&mut self, id: &str, input: Input) {
+        let state = self.client.state();
         match id {
-            "open" if app.page.as_deref() == Some(PAGE) => return self.client.close(),
-            "open" => return self.client.open(PAGE),
+            "open" if state.page.as_deref() == Some(PAGE) => return self.client.ui().close(),
+            "open" => return self.client.ui().open(PAGE),
             "stop" => {
-                self.client.stop_sharing();
-                return self.client.close();
+                self.showing = None;
+                return self.client.ui().close();
             }
             _ => {}
         }
         let Some(basics) = &mut self.basics else { return };
         if id == "start" {
-            if let Some(request) = basics.request() {
-                self.client.share(request, basics.sounds());
-                self.client.close();
+            let (Some(request), Some(room)) = (basics.request(), state.room) else { return };
+            let sounds = basics.sounds();
+            self.client.ui().close();
+            match &self.showing {
+                Some(showing) => showing.change(request, sounds),
+                None => {
+                    let Offer { start, sound, .. } = self.offer;
+                    self.showing = Some(Showing::start(&self.client, room, start, sound, request, sounds));
+                }
             }
             return;
         }
@@ -116,11 +132,12 @@ impl Ui for SharePage {
         if values != known {
             write(&self.file, &values);
         }
-        if let Some(shown) = &app.shown {
+        if let Some(showing) = &self.showing {
             // The quality and the sound change at once. Another window waits for a click on
             // the button, or a slip would show the others something private.
+            let shown = showing.shown();
             let same = basics.request().filter(|r| r.source == shown.source);
-            self.client.share(same.unwrap_or_else(|| shown.clone()), basics.sounds());
+            showing.change(same.unwrap_or(shown), basics.sounds());
         }
     }
 }
@@ -480,16 +497,26 @@ pub fn add_pictures(sources: &mut [Source], pictures: &Receiver<(usize, Image)>)
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use sleep_plugin::events::Listener;
-    use sleep_plugin::ui::{Action, What};
+    use sleep_plugin::Action;
+    use sleep_plugin::ui::{self, What};
 
     use super::*;
+    use crate::testing::{Desk, until};
 
     static CLOSED: AtomicBool = AtomicBool::new(false);
 
+    /// What was asked for, in order.
+    static STARTED: Mutex<Vec<Request>> = Mutex::new(vec![]);
+
     const OPEN: Offer = Offer {
+        start: |request, sink| {
+            STARTED.lock().unwrap().push(request);
+            sink.packet(0, &[1]);
+            Ok(Box::new(sink))
+        },
         sources: || {
             let source = |id: &str, kind| Source { id: id.into(), title: id.into(), kind, picture: None };
             Ok(vec![
@@ -568,24 +595,15 @@ mod tests {
     #[test]
     fn the_page_starts_and_changes_what_is_shown() {
         let data = std::env::temp_dir().join(format!("sleep-share-{}", std::process::id()));
-        let (tx, actions) = std::sync::mpsc::channel();
-        let listener = Listener::new(move |a| drop(tx.send(a)));
-        let open = || {
-            let client = Client::new(listener.events());
-            SharePage::open(OPEN, Setup { directory: data.clone(), data: data.clone(), client }).unwrap()
-        };
-        let shared = || match actions.try_recv() {
-            Ok(Action::Share { request, sounds }) => (request, sounds),
-            _ => panic!("nothing is shared"),
-        };
-        let mut page = open();
-        let mut app = Window { room: Some(1), ..Window::default() };
+        let desk = Desk::new(data.clone());
+        let mut page = SharePage::new(OPEN, desk.client.clone());
         // It does not look for windows before it is open.
-        assert_eq!(page.view(&app).len(), 1);
-        page.input("open", Input::Click, &app);
-        assert!(matches!(actions.try_recv(), Ok(Action::Open(page)) if page == PAGE));
-        page.input("source:window:1", Input::Click, &app);
-        app.page = Some(PAGE.into());
+        assert_eq!(page.view().len(), 1);
+        page.input("open", Input::Click);
+        assert!(matches!(desk.next(), Action::Ui(ui::Action::Open(page)) if page == PAGE));
+        page.input("source:window:1", Input::Click);
+        let opened = |state: &mut sleep_plugin::state::State| state.page = Some(PAGE.into());
+        desk.show(opened);
         let enabled = |parts: &[Part]| {
             let mut enabled = None;
             parts[1].view.walk(&mut |v| {
@@ -595,42 +613,62 @@ mod tests {
             });
             enabled.unwrap()
         };
-        assert!(!enabled(&page.view(&app)));
-        page.input("start", Input::Click, &app);
+        assert!(!enabled(&page.view()));
+        page.input("start", Input::Click);
         for id in ["source:window:1", "mute:app:a", "mute:app:b"] {
-            page.input(id, Input::Click, &app);
+            page.input(id, Input::Click);
         }
-        page.input("cursor", Input::Value(0.0), &app);
-        assert!(enabled(&page.view(&app)) && actions.try_recv().is_err());
-        page.input("start", Input::Click, &app);
-        let (request, sounds) = shared();
-        assert_eq!((request.source.as_str(), sounds.len()), ("window:1", 2));
+        page.input("cursor", Input::Value(0.0));
+        assert!(enabled(&page.view()) && desk.wants_nothing() && page.showing.is_none());
+        page.input("start", Input::Click);
+        assert!(desk.closes_the_page());
+        let feed = desk.feed();
+        // The sound has no permission; the picture goes on.
+        assert!([desk.notice(), desk.notice()].iter().all(|n| n.contains("не сейчас")));
+        let asked = |n: usize| {
+            until(|| STARTED.lock().unwrap().len() >= n);
+            STARTED.lock().unwrap()[n - 1].clone()
+        };
+        let request = asked(1);
+        assert_eq!((request.source.as_str(), request.max_height), ("window:1", 1080));
         assert_eq!(option(&request.options, &OPEN.options[0]), 0.0);
-        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
 
-        // Open again, by a plugin that has been started anew.
-        let mut page = open();
-        app.shown = Some(request.clone());
-        assert!(!enabled(&page.view(&app)));
-        page.input("size:1", Input::Click, &app);
-        let (better, same) = shared();
-        assert_eq!((better.source.as_str(), better.max_height, same), ("window:1", 1440, sounds));
-        // Another window waits for the button; the sound does not.
-        page.input("source:window:2", Input::Click, &app);
-        assert_eq!(shared().0, request);
-        page.input("mute:app:b", Input::Click, &app);
-        assert_eq!(shared(), (request, Sounds::from([(self::app("a"), 100)])));
-        assert!(enabled(&page.view(&app)));
-        page.input("start", Input::Click, &app);
-        assert_eq!(shared().0.source, "window:2");
-        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
-        page.input("stop", Input::Click, &app);
-        assert!(matches!(actions.try_recv(), Ok(Action::StopSharing)));
-        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
-        // There is nobody to show it to.
-        app.room = None;
-        page.view(&app);
-        assert!(matches!(actions.try_recv(), Ok(Action::Close)));
+        // Open again: the quality changes at once.
+        desk.show(|_| {});
+        page.view();
+        desk.show(opened);
+        assert!(!enabled(&page.view()));
+        page.input("size:1", Input::Click);
+        let better = asked(2);
+        assert_eq!((better.source.as_str(), better.max_height), ("window:1", 1440));
+        until(|| page.showing.as_ref().unwrap().shown() == better);
+        // Another window waits for the button.
+        page.input("source:window:2", Input::Click);
+        page.input("mute:app:b", Input::Click);
+        assert!(enabled(&page.view()));
+        assert_eq!(STARTED.lock().unwrap().len(), 2);
+        page.input("start", Input::Click);
+        assert_eq!(asked(3).source, "window:2");
+        assert!(desk.closes_the_page());
+        page.input("stop", Input::Click);
+        assert!(desk.ends(&feed) && desk.closes_the_page());
+
+        // The user leaves, or goes to another room.
+        for room in [None, Some(9)] {
+            desk.show(opened);
+            page.view();
+            page.input("source:window:1", Input::Click);
+            page.input("start", Input::Click);
+            assert!(desk.closes_the_page());
+            let feed = desk.feed();
+            desk.show(|state| state.room = room);
+            page.view();
+            assert!(page.showing.is_none());
+            until(|| match desk.next() {
+                Action::Stream(sleep_plugin::stream::Action::End(id)) => id == feed.id(),
+                _ => false,
+            });
+        }
         std::fs::remove_dir_all(&data).unwrap();
     }
 

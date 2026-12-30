@@ -21,8 +21,8 @@ use pw::spa;
 use pw::spa::utils::dict::DictRef;
 use pw::stream::{StreamFlags, StreamRc};
 use pw::types::ObjectType;
-use sleep_plugin::SAMPLE_RATE;
-use sleep_plugin::sound::{App, Listen, Sink};
+use sleep_plugin::sound::SAMPLE_RATE;
+use sleep_plugin_kit::programs::{App, Listen, Sink};
 
 fn text(e: impl std::fmt::Display) -> String {
     format!("PipeWire: {e}")

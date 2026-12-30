@@ -4,7 +4,6 @@ mod app;
 mod assets;
 mod backend;
 mod model;
-mod plugin_ui;
 mod plugins;
 mod settings;
 mod voice;

@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
-use sleep_plugin::video::{self, Pictures};
+use sleep_plugin::stream::{self, Pictures};
 use sleep_plugin_kit::annexb::{NAL_SPS, nal_type, nals};
 use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -38,7 +38,7 @@ impl Viewer {
     }
 }
 
-impl video::Viewer for Viewer {
+impl stream::Viewer for Viewer {
     fn decode(&mut self, data: &[u8], time: u64) -> std::result::Result<(), String> {
         let decoder = match self.decoder.take() {
             Some(decoder) => decoder,

@@ -18,9 +18,8 @@ sleep-ui.workspace = true
 sleep-node-editor.workspace = true
 sleep-media-core.workspace = true
 sleep-media-audio.workspace = true
-sleep-media-video.workspace = true
-sleep-plugin = { workspace = true, features = ["loader"] }
-sleep-plugin-kit.workspace = true
+sleep-plugin-host.workspace = true
+sleep-plugin.workspace = true
 sleep-plugin-package.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
@@ -42,6 +41,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+sleep-plugin-kit.workspace = true
 # The examples encode test pictures.
 openh264.workspace = true
 opus.workspace = true

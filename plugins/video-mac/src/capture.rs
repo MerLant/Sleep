@@ -28,9 +28,9 @@ use objc2_screen_capture_kit::{
     SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use sleep_plugin::ui::Image;
-use sleep_plugin::video::{Kind, PREVIEW, Request, Share, Sink, Source};
+use sleep_plugin_kit::capture::{self, Kind, PREVIEW, Request, Sink, Source};
+use sleep_plugin_kit::encoding::{Encoding, Frames, fit};
 use sleep_plugin_kit::panel::{add_pictures, option};
-use sleep_plugin_kit::sharing::{Encoding, Frames, fit};
 
 use crate::CURSOR;
 use crate::codec::{Encoder, Frame};
@@ -362,9 +362,9 @@ fn completion(done: Sender<Result<(), String>>) -> RcBlock<dyn Fn(*mut NSError)>
     })
 }
 
-pub fn start(request: Request, bitrate: u32, sink: Sink) -> Result<Box<dyn Share>, String> {
+pub fn start(request: Request, sink: Sink) -> Result<capture::Capture, String> {
     let (filter, content) = find(&request.source)?;
-    let (encoding, frames) = Encoding::start(&request, bitrate, sink.clone(), Encoder::new)?;
+    let (encoding, frames) = Encoding::start(&request, sink.clone(), Encoder::new)?;
     let output = Output { request, sink, frames, size: Mutex::default() };
     let size = output.fit(content);
     let configuration = configuration(size, &output.request);

@@ -8,10 +8,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::Plugin;
-use crate::sound::Sound;
-use crate::ui;
-use crate::video::Video;
+use crate::Open;
 
 /// Identifies the compiler and the source of this crate.
 pub const BUILD: [u8; 16] = *env!("SLEEP_PLUGIN_BUILD").as_bytes().as_array().unwrap();
@@ -24,46 +21,40 @@ pub const SYMBOL: &str = "SLEEP_PLUGIN";
 #[repr(C)]
 pub struct Header {
     pub build: [u8; 16],
-    pub exports: &'static Exports,
+    pub exports: Exports,
 }
 
-/// Everything a plugin offers; see [`export!`](crate::export).
 #[derive(Clone, Copy)]
 pub struct Exports {
-    pub nodes: &'static [Plugin],
-    pub video: Option<Video>,
-    pub sound: Option<Sound>,
-    /// What it draws in the window.
-    pub ui: Option<ui::Open>,
+    pub open: Open,
     /// Runs the closure with the plugin's own standard library, and returns
-    /// whether it got to its end. Not for plugins to set.
+    /// whether it got to its end.
     pub guard: fn(&mut dyn FnMut()) -> bool,
 }
 
 impl Exports {
-    pub const NONE: Self = Self { nodes: &[], video: None, sound: None, ui: None, guard };
+    pub const fn new(open: Open) -> Self {
+        Self { open, guard }
+    }
 }
 
 fn guard(f: &mut dyn FnMut()) -> bool {
     catch_unwind(AssertUnwindSafe(f)).is_ok()
 }
 
-/// Makes a `cdylib` a plugin. Takes the fields of
-/// [`Exports`](crate::export::Exports) it has something for:
+/// Makes a `cdylib` a plugin. Takes a function that [opens](crate::Open) it:
 ///
 /// ```
-/// sleep_plugin::export! {
-///     nodes: &[],
-///     video: None,
-/// }
+/// sleep_plugin::export!(|client| {
+///     client.ui().notify("Привет");
+///     Ok(Box::new(()))
+/// });
 /// ```
 #[macro_export]
 macro_rules! export {
-    ($($field:ident: $value:expr),+ $(,)?) => {
+    ($open:expr) => {
         #[unsafe(no_mangle)]
-        pub static SLEEP_PLUGIN: $crate::export::Header = $crate::export::Header {
-            build: $crate::export::BUILD,
-            exports: &$crate::export::Exports { $($field: $value,)+ ..$crate::export::Exports::NONE },
-        };
+        pub static SLEEP_PLUGIN: $crate::export::Header =
+            $crate::export::Header { build: $crate::export::BUILD, exports: $crate::export::Exports::new($open) };
     };
 }

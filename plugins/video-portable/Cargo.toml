@@ -23,4 +23,4 @@ pipewire.workspace = true
 
 # The tests go through the client's side of the interface.
 [dev-dependencies]
-sleep-media-video.workspace = true
+sleep-plugin-host.workspace = true

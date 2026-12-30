@@ -7,42 +7,38 @@ mod codec;
 #[cfg(target_os = "linux")]
 mod sound;
 
-use sleep_plugin::sound::Sound;
-use sleep_plugin::video::Video;
 use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
+use sleep_plugin_kit::programs::Sound;
 
 #[cfg(target_os = "linux")]
 const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: |_| vec![], start: sound::start });
 #[cfg(not(target_os = "linux"))]
 const SOUND: Option<Sound> = None;
 
-const OFFER: Offer = Offer { sources: capture::sources, sound: SOUND, sizes: SIZES, rates: RATES, options: &[] };
+const OFFER: Offer =
+    Offer { sources: capture::sources, start: capture::start, sound: SOUND, sizes: SIZES, rates: RATES, options: &[] };
 
-sleep_plugin::export! {
-    video: Some(Video {
-        share: Some(capture::start),
-        // The client draws the pictures.
-        watch: Some(|_, pictures| Ok(Box::new(codec::Viewer::new(pictures)?))),
-    }),
-    sound: SOUND,
-    ui: Some(|setup| SharePage::open(OFFER, setup)),
-}
+sleep_plugin::export!(|client| {
+    // The client draws the pictures.
+    client.stream().watch(|_, pictures| Ok(Box::new(codec::Viewer::new(pictures)?)));
+    Ok(Box::new(SharePage::new(OFFER, client)))
+});
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, mpsc};
 
-    use sleep_media_video::{Shown, Watcher};
-    use sleep_plugin::loader::Plugin;
-    use sleep_plugin_kit::sharing::{Encoder as _, EncoderConfig};
+    use sleep_plugin_host::loader::Plugin;
+    use sleep_plugin_host::viewer::{Shown, Watcher};
+    use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig};
 
     use super::codec::{Encoder, Frame};
 
     #[test]
     fn round_trip_with_scaling_and_true_colours() {
         let watcher =
-            Watcher::of(Plugin::new(Path::new("video-portable"), *super::SLEEP_PLUGIN.exports).unwrap()).unwrap();
+            Watcher::of(Plugin::new(Path::new("video-portable"), super::SLEEP_PLUGIN.exports).unwrap()).unwrap();
         // Left half red, right half blue, with a gap after each row.
         let row: Vec<u8> = (0..1280)
             .flat_map(|x| if x < 640 { [30, 30, 220, 255] } else { [220, 40, 40, 255] })

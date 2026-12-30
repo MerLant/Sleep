@@ -1,0 +1,110 @@
+//! Who may use whom. A crate that is not in the table, or uses something that is not in its
+//! line, fails the test: either the code belongs elsewhere, or the table is to be changed
+//! on purpose, together with the one in the README.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
+
+use serde_json::Value;
+
+/// All that a plugin may use of ours.
+const PLUGIN: &[&str] = &["sleep-plugin", "sleep-plugin-kit"];
+
+/// Crates of the client and the server with those of ours that they may use. Tests and
+/// examples may use more.
+const ALLOWED: &[(&str, &[&str])] = &[
+    // Knows nobody.
+    ("sleep-dsp", &[]),
+    ("sleep-graph", &[]),
+    ("sleep-protocol", &[]),
+    ("sleep-ui", &[]),
+    ("sleep-auth", &[]),
+    ("sleep-media-core", &[]),
+    // What the client and plugins have agreed on.
+    ("sleep-plugin", &[]),
+    // For plugins only: nothing of the client may use it.
+    ("sleep-plugin-kit", &["sleep-plugin", "sleep-dsp"]),
+    // Runs plugins, and is the only one that opens their libraries.
+    ("sleep-plugin-host", &["sleep-plugin"]),
+    ("sleep-plugin-package", &["sleep-plugin"]),
+    ("sleep-plugin-tool", &["sleep-plugin", "sleep-plugin-package"]),
+    // The client. Sound knows what a node is, but not where it comes from.
+    ("sleep-media-audio", &["sleep-dsp", "sleep-graph", "sleep-plugin"]),
+    ("sleep-node-editor", &["sleep-graph", "sleep-ui"]),
+    (
+        "sleep-desktop",
+        &[
+            "sleep-media-audio",
+            "sleep-media-core",
+            "sleep-node-editor",
+            "sleep-plugin",
+            "sleep-plugin-host",
+            "sleep-plugin-package",
+            "sleep-protocol",
+            "sleep-ui",
+        ],
+    ),
+    // The server knows nothing of plugins.
+    ("sleep-storage", &["sleep-protocol"]),
+    ("sleep-media-sfu", &["sleep-media-core", "sleep-protocol"]),
+    ("sleep-server", &["sleep-auth", "sleep-media-core", "sleep-media-sfu", "sleep-protocol", "sleep-storage"]),
+];
+
+struct Crate {
+    name: String,
+    is_plugin: bool,
+    /// Also those for other systems, but not those for tests.
+    uses: BTreeSet<String>,
+}
+
+fn crates() -> Vec<Crate> {
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.args(["metadata", "--no-deps", "--format-version", "1"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+    let metadata: Value = serde_json::from_slice(&cargo.output().unwrap().stdout).unwrap();
+    let plugins = format!("{}/plugins/", metadata["workspace_root"].as_str().unwrap().replace('\\', "/"));
+    let packages = metadata["packages"].as_array().unwrap().iter();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    packages
+        .map(|package| Crate {
+            name: text(&package["name"]),
+            is_plugin: text(&package["manifest_path"]).replace('\\', "/").starts_with(&plugins),
+            uses: package["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["kind"] != "dev")
+                .map(|d| text(&d["name"]))
+                .collect(),
+        })
+        .collect()
+}
+
+#[test]
+fn every_crate_uses_only_what_it_may() {
+    let crates = crates();
+    let ours: BTreeSet<_> = crates.iter().map(|c| c.name.as_str()).collect();
+    let allowed: BTreeMap<_, _> = ALLOWED.iter().copied().collect();
+    let mut wrong = vec![];
+    for Crate { name, is_plugin, uses } in &crates {
+        let Some(may) = (if *is_plugin { Some(PLUGIN) } else { allowed.get(name.as_str()).copied() }) else {
+            wrong.push(format!("{name} is not in the table"));
+            continue;
+        };
+        let uses: BTreeSet<_> = uses.iter().map(String::as_str).collect();
+        let forbidden = uses.intersection(&ours).filter(|used| !may.contains(used));
+        wrong.extend(forbidden.map(|used| format!("{name} must not use {used}")));
+        if !is_plugin && uses.contains("libloading") && name != "sleep-plugin-host" {
+            wrong.push(format!("{name} must not open libraries: that is for sleep-plugin-host"));
+        }
+    }
+    // Nor may the table allow what is not there any more.
+    for (name, may) in ALLOWED {
+        match crates.iter().find(|c| c.name == *name) {
+            None => wrong.push(format!("there is no {name}")),
+            Some(c) => {
+                wrong.extend(may.iter().filter(|m| !c.uses.contains(**m)).map(|m| format!("{name} does not use {m}")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "see the table in {}:\n{}", file!(), wrong.join("\n"));
+}

@@ -1,24 +1,27 @@
 //! Brings all voices to the same loudness.
 
-use sleep_plugin::{Block, CHUNK, Control, MONO, Node, Param, Plugin};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param};
 use sleep_plugin_kit::loudness::{Weighting, factor, lufs};
 
-sleep_plugin::export! {
-    nodes: &[Plugin {
-        id: "level",
-        name: "Ровная громкость",
-        about: "Тихих делает громче, громких тише, смягчает крики",
-        inputs: MONO,
-        outputs: MONO,
-        params: &[Param {
-            id: "target",
-            name: "Целевая громкость",
-            initial: -20.0,
-            control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
-        }],
-        create: |_, _| Ok(Box::new(Level::new())),
+sleep_plugin::export!(|client| {
+    client.sound().offer(NODES);
+    Ok(Box::new(()))
+});
+
+const NODES: &[Kind] = &[Kind {
+    id: "level",
+    name: "Ровная громкость",
+    about: "Тихих делает громче, громких тише, смягчает крики",
+    inputs: MONO,
+    outputs: MONO,
+    params: &[Param {
+        id: "target",
+        name: "Целевая громкость",
+        initial: -20.0,
+        control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
     }],
-}
+    create: |_, _| Ok(Box::new(Level::new())),
+}];
 
 /// Only speech counts, so pauses are not raised to the loudness of speech.
 struct Level {

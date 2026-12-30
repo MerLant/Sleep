@@ -26,8 +26,8 @@ use gpui::{
     px, rgb, rgba, size,
 };
 use openh264_plugin::{Encoder, Frame};
-use sleep_media_video::{Picture, Shown, Viewer, Watcher};
-use sleep_plugin_kit::sharing::{Encoder as _, EncoderConfig, suggested_bitrate};
+use sleep_plugin_host::viewer::{Picture, Shown, Viewer, Watcher};
+use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig, suggested_bitrate};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// The examples have to encode pictures of their own, not a screen.
@@ -271,7 +271,7 @@ impl Render for Player {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let folder = Path::new(args.first().context("usage: player <video plugin folder> [option]...")?);
-    let plugin = sleep_plugin::loader::load(folder).map_err(|e| anyhow!(e))?;
+    let plugin = sleep_plugin_host::loader::load(folder).map_err(|e| anyhow!(e))?;
     let watcher = Watcher::of(plugin).context("the plugin cannot show what others share")?;
     let has = |name: &str| args.iter().any(|a| a == name);
     let seconds: Option<u64> = args.iter().skip(1).find_map(|a| a.parse().ok());

@@ -5,14 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[features]
-# For the client: opens the libraries of plugins.
-loader = ["dep:libloading"]
-
-[dependencies]
-libloading = { workspace = true, optional = true }
-
-# The smallest plugin; `tests/library.rs` loads it.
+# The smallest plugin; `sleep-plugin-host` loads both in its tests.
 [[example]]
 name = "gain"
 crate-type = ["cdylib"]
@@ -21,7 +14,3 @@ crate-type = ["cdylib"]
 [[example]]
 name = "paint"
 crate-type = ["cdylib"]
-
-[[test]]
-name = "library"
-required-features = ["loader"]

@@ -1,6 +1,6 @@
 //! Loudness as in ITU-R BS.1770: what the ear finds loud, not what a meter shows.
 
-use sleep_plugin::Samples;
+use sleep_plugin::sound::Samples;
 
 use crate::filter::Biquad;
 

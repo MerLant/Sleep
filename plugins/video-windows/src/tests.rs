@@ -3,12 +3,11 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use openh264_plugin::Frame;
-use sleep_media_video::{Picture, Shown, Viewer, Watcher};
 use sleep_plugin::export::Exports;
-use sleep_plugin::loader::Plugin;
 use sleep_plugin::ui::Image;
-use sleep_plugin::video::Video;
-use sleep_plugin_kit::sharing::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
+use sleep_plugin_host::loader::Plugin;
+use sleep_plugin_host::viewer::{Picture, Shown, Viewer, Watcher};
+use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use super::gpu::{Gpu, Usage};
@@ -56,11 +55,12 @@ impl Codec {
     }
 
     fn viewer(self) -> (Viewer, mpsc::Receiver<Picture>) {
-        let software =
-            Video { share: None, watch: Some(|_, pictures| Ok(Box::new(openh264_plugin::Viewer::new(pictures)?))) };
         let exports = match self {
-            Hardware => *super::SLEEP_PLUGIN.exports,
-            Software => Exports { video: Some(software), ..Exports::NONE },
+            Hardware => super::SLEEP_PLUGIN.exports,
+            Software => Exports::new(|client| {
+                client.stream().watch(|_, pictures| Ok(Box::new(openh264_plugin::Viewer::new(pictures)?)));
+                Ok(Box::new(()))
+            }),
         };
         let plugin = Plugin::new(Path::new("test"), exports).unwrap();
         let (tx, pictures) = mpsc::channel();

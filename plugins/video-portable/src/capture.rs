@@ -10,8 +10,8 @@ use pinray::{
     CaptureEvent, CaptureSession, CaptureSource, CursorMode, FrameData, PinrayError, PixelFormat, SourceId,
     VideoCaptureTarget,
 };
-use sleep_plugin::video::{Kind, Request, Share, Sink, Source};
-use sleep_plugin_kit::sharing::{Encoding, Frames};
+use sleep_plugin_kit::capture::{self, Kind, Request, Sink, Source};
+use sleep_plugin_kit::encoding::{Encoding, Frames};
 
 use crate::codec::{Encoder, Frame};
 
@@ -56,13 +56,13 @@ impl Drop for Capture {
     }
 }
 
-pub fn start(request: Request, bitrate: u32, sink: Sink) -> Result<Box<dyn Share>, String> {
+pub fn start(request: Request, sink: Sink) -> Result<capture::Capture, String> {
     let target = match request.source.split_once(':') {
         Some(("display", id)) => VideoCaptureTarget::Display(SourceId::new(id)),
         Some(("window", id)) => VideoCaptureTarget::Window(SourceId::new(id)),
         _ => return Err("неизвестный источник".into()),
     };
-    let (encoding, frames) = Encoding::start(&request, bitrate, sink.clone(), Encoder::new)?;
+    let (encoding, frames) = Encoding::start(&request, sink.clone(), Encoder::new)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let thread = std::thread::Builder::new()

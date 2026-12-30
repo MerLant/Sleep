@@ -45,4 +45,4 @@ windows = { workspace = true, features = [
 # The tests go through the client's side of the interface.
 [target.'cfg(windows)'.dev-dependencies]
 openh264.workspace = true
-sleep-media-video.workspace = true
+sleep-plugin-host.workspace = true

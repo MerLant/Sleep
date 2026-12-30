@@ -20,8 +20,8 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::*;
-use sleep_plugin::video::{self, Pictures};
-use sleep_plugin_kit::sharing::{self, EncoderConfig, OnPacket};
+use sleep_plugin::stream::{self, Pictures};
+use sleep_plugin_kit::encoding::{self, EncoderConfig, OnPacket};
 
 use crate::view::{Layer, View};
 use sleep_plugin_kit::annexb::{NAL_IDR, NAL_PPS, NAL_SPS, START_CODE, nal_type, nals};
@@ -125,7 +125,7 @@ impl Encoder {
             encoder.set(kVTCompressionPropertyKey_MaxKeyFrameInterval, CFNumber::new_i32(i32::MAX).as_ref());
             encoder.set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4.as_ref());
         }
-        sharing::Encoder::set_rate(&mut encoder, config.bitrate, config.fps);
+        encoding::Encoder::set_rate(&mut encoder, config.bitrate, config.fps);
         Ok(encoder)
     }
 
@@ -156,7 +156,7 @@ pub struct Frame(pub CFRetained<CVPixelBuffer>);
 // SAFETY: a pixel buffer may be used from any thread, and nobody changes this one.
 unsafe impl Send for Frame {}
 
-impl sharing::Encoder for Encoder {
+impl encoding::Encoder for Encoder {
     type Frame = Frame;
 
     /// A picture that already is what the encoder works on is neither copied
@@ -341,7 +341,7 @@ impl Viewer {
     }
 }
 
-impl video::Viewer for Viewer {
+impl stream::Viewer for Viewer {
     fn decode(&mut self, data: &[u8], time: u64) -> Result<(), String> {
         self.decoder.decode(data, time)
     }

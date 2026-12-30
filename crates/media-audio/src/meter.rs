@@ -186,7 +186,7 @@ impl Meter {
 
 #[cfg(test)]
 mod tests {
-    use sleep_plugin::Source;
+    use sleep_plugin::sound::Source;
 
     use super::*;
     use crate::CHUNK;

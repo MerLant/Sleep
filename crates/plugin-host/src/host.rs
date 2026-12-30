@@ -1,20 +1,24 @@
-//! Runs what plugins draw in our window: the client's side of [`sleep_plugin::ui`].
+//! Runs a plugin while it is switched on: tells it what there is, and passes on what it
+//! draws and wants.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
-use sleep_plugin::loader::{Owned, Plugin, loaded};
-use sleep_plugin::ui::{Action, App, Client, Input, Open, Part, Place, Region, Setup, Side, View};
+use sleep_plugin::state::State;
+use sleep_plugin::ui::{self, Input, Part, Place, Region, Side, View};
+use sleep_plugin::{Action, Client};
 
-use crate::plugins;
+use crate::loader::{Owned, Plugin};
 
 /// Animations are drawn this often at most.
 const FRAME: Duration = Duration::from_millis(16);
 
-pub enum UiEvent {
+pub enum Event {
     /// Everything it shows from now on.
     Shown(Vec<Part>),
     Action(Action),
@@ -23,7 +27,7 @@ pub enum UiEvent {
 }
 
 enum Message {
-    App(Box<App>),
+    State(Arc<State>),
     Input(String, Input),
     Redraw,
     /// What was shown last is on the screen.
@@ -31,18 +35,13 @@ enum Message {
     Close,
 }
 
-/// Plugins of these folders that draw something, in the same order.
-pub fn drawing(folders: &[String]) -> Vec<(&'static Plugin, Open)> {
-    loaded(folders).into_iter().filter_map(|p| Some((p, p.exports.ui?))).collect()
-}
-
-/// The UI of one plugin, on a thread of its own. Dropping it silences the plugin at
+/// One plugin, on a thread of its own. Dropping it silences the plugin at
 /// once, without waiting for it.
 pub struct Host {
     inbox: Sender<Message>,
-    _events: Listener<UiEvent>,
+    _events: Listener<Event>,
     /// What the plugin has been told, so that it is not told twice.
-    told: Option<App>,
+    told: Option<Arc<State>>,
     parts: Vec<Shown>,
     /// The plugin does not know yet that they are on the screen.
     fresh: bool,
@@ -54,8 +53,8 @@ struct Shown {
 }
 
 impl Host {
-    /// `on_event` runs on any thread.
-    pub fn start(plugin: &'static Plugin, open: Open, on_event: impl FnMut(UiEvent) + Send + 'static) -> Self {
+    /// `data` is where the plugin keeps files of its own. `on_event` runs on any thread.
+    pub fn start(plugin: &'static Plugin, data: PathBuf, on_event: impl FnMut(Event) + Send + 'static) -> Self {
         let listener = Listener::new(on_event);
         let events = listener.events();
         let (inbox, messages) = channel();
@@ -64,19 +63,16 @@ impl Host {
             let answers = events.clone();
             // Dropped with the plugin's part: whatever it still wants is ignored.
             let actions = Listener::new(move |action| match action {
-                Action::Redraw => drop(redraw.send(Message::Redraw)),
-                action => answers.send(UiEvent::Action(action)),
+                Action::Ui(ui::Action::Redraw) => drop(redraw.send(Message::Redraw)),
+                action => answers.send(Event::Action(action)),
             });
-            let data = match plugins::data(&plugin.folder) {
-                Ok(data) => data,
-                Err(e) => return events.send(UiEvent::Failed(e.to_string())),
+            let client = Client::new(actions.events(), plugin.directory.clone(), data);
+            let own = client.clone();
+            let mut running = match Owned::new(plugin, || (plugin.exports.open)(own)) {
+                Ok(running) => running,
+                Err(e) => return events.send(Event::Failed(e)),
             };
-            let setup = Setup { directory: plugin.directory.clone(), data, client: Client::new(actions.events()) };
-            let mut ui = match Owned::new(plugin, || open(setup)) {
-                Ok(ui) => ui,
-                Err(e) => return events.send(UiEvent::Failed(e)),
-            };
-            let mut app = None;
+            let mut knows = false;
             let mut shown = None;
             // An animation goes on once its last picture is on the screen, so it rests
             // while the window is hidden.
@@ -85,15 +81,18 @@ impl Host {
                 let start = Instant::now();
                 let mut news = false;
                 for message in std::iter::once(first).chain(messages.try_iter()) {
-                    match (message, &app) {
-                        (Message::App(new), _) => (app, news) = (Some(new), true),
-                        (Message::Input(id, input), Some(app)) => {
-                            let done = ui.run(|ui| {
-                                ui.input(&id, input, app);
+                    match (message, knows) {
+                        (Message::State(state), _) => {
+                            client.set_state(state);
+                            (knows, news) = (true, true);
+                        }
+                        (Message::Input(id, input), true) => {
+                            let done = running.run(|plugin| {
+                                plugin.input(&id, input);
                                 Ok(())
                             });
                             if let Err(e) = done {
-                                events.send(UiEvent::Failed(e));
+                                events.send(Event::Failed(e));
                                 break 'open;
                             }
                             news = true;
@@ -101,40 +100,40 @@ impl Host {
                         (Message::Close, _) => break 'open,
                         (Message::Redraw, _) => wanted = true,
                         (Message::Drawn, _) => waiting = false,
-                        (Message::Input(..), None) => {}
+                        (Message::Input(..), false) => {}
                     }
                 }
                 // It begins once it knows what there is.
-                let Some(app) = &app else { continue };
-                if !news && (waiting || !wanted) {
+                if !knows || (!news && (waiting || !wanted)) {
                     continue;
                 }
                 wanted = false;
-                match ui.run(|ui| Ok(ui.view(app))) {
+                match running.run(|plugin| Ok(plugin.view())) {
                     Ok(parts) if shown.as_ref() == Some(&parts) => {}
                     Ok(parts) => {
                         shown = Some(parts.clone());
                         waiting = true;
-                        events.send(UiEvent::Shown(parts));
+                        events.send(Event::Shown(parts));
                     }
                     Err(e) => {
-                        events.send(UiEvent::Failed(e));
+                        events.send(Event::Failed(e));
                         break;
                     }
                 }
                 std::thread::sleep(FRAME.saturating_sub(start.elapsed()));
             }
         };
-        if let Err(e) = std::thread::Builder::new().name("plugin-ui".into()).spawn(work) {
-            listener.events().send(UiEvent::Failed(e.to_string()));
+        if let Err(e) = std::thread::Builder::new().name("plugin".into()).spawn(work) {
+            listener.events().send(Event::Failed(e.to_string()));
         }
         Self { inbox, _events: listener, told: None, parts: vec![], fresh: false }
     }
 
-    pub fn tell(&mut self, app: App) {
-        if self.told.as_ref() != Some(&app) {
-            let _ = self.inbox.send(Message::App(Box::new(app.clone())));
-            self.told = Some(app);
+    pub fn tell(&mut self, state: State) {
+        if self.told.as_deref() != Some(&state) {
+            let state = Arc::new(state);
+            let _ = self.inbox.send(Message::State(state.clone()));
+            self.told = Some(state);
         }
     }
 
@@ -233,7 +232,8 @@ mod tests {
     use std::sync::mpsc;
 
     use sleep_plugin::export::Exports;
-    use sleep_plugin::ui::{Ui, text};
+    use sleep_plugin::ui::text;
+    use sleep_plugin::{Open, Plugin as Draws};
 
     use super::*;
 
@@ -241,30 +241,29 @@ mod tests {
 
     /// Shows how often it has been clicked, and who we are.
     struct Counter(Client, u32);
-    impl Ui for Counter {
-        fn view(&mut self, app: &App) -> Vec<Part> {
+    impl Draws for Counter {
+        fn view(&mut self) -> Vec<Part> {
             vec![
-                Part::after(Region::Strip, text(format!("{:?} {}", app.me, self.1))),
+                Part::after(Region::Strip, text(format!("{:?} {}", self.0.state().me, self.1))),
                 Part::page("page", "Страница", text("")),
             ]
         }
-        fn input(&mut self, id: &str, _: Input, _: &App) {
+        fn input(&mut self, id: &str, _: Input) {
             assert!(id != "bad", "expected in this test");
             self.1 += 1;
-            self.0.notify("нажато");
+            self.0.ui().notify("нажато");
         }
     }
 
     fn start(open: Open) -> (Host, impl Fn() -> Result<Vec<Part>, String>) {
-        let exports = Exports { ui: Some(open), ..Exports::NONE };
-        let plugin = Plugin::new(Path::new("/plugins/counter"), exports).unwrap();
+        let plugin = Plugin::new(Path::new("/plugins/counter"), Exports::new(open)).unwrap();
         let (tx, events) = mpsc::channel();
-        let host = Host::start(plugin, open, move |e| drop(tx.send(e)));
+        let host = Host::start(plugin, PathBuf::new(), move |e| drop(tx.send(e)));
         let next = move || loop {
             match events.recv_timeout(WAIT).expect("an answer") {
-                UiEvent::Shown(parts) => return Ok(parts),
-                UiEvent::Failed(e) => return Err(e),
-                UiEvent::Action(action) => assert!(matches!(action, Action::Notify(t) if t == "нажато")),
+                Event::Shown(parts) => return Ok(parts),
+                Event::Failed(e) => return Err(e),
+                Event::Action(action) => assert!(matches!(action, Action::Ui(ui::Action::Notify(t)) if t == "нажато")),
             }
         };
         (host, next)
@@ -272,10 +271,10 @@ mod tests {
 
     #[test]
     fn a_plugin_draws_until_it_fails() {
-        let (mut host, next) = start(|setup| Ok(Box::new(Counter(setup.client, 0))));
+        let (mut host, next) = start(|client| Ok(Box::new(Counter(client, 0))));
         // Before it knows anything it is not asked.
         host.input("early", Input::Click);
-        host.tell(App { me: Some(7), ..App::default() });
+        host.tell(State { me: Some(7), ..State::default() });
         let label = |parts: &[Part]| parts[0].view.label().unwrap().to_owned();
         assert_eq!(label(&next().unwrap()), "Some(7) 0");
         host.input("good", Input::Click);
@@ -294,24 +293,23 @@ mod tests {
 
     /// Shows a new number every time it is asked, as fast as it can.
     struct Animation(Client, u32);
-    impl Ui for Animation {
-        fn view(&mut self, _: &App) -> Vec<Part> {
+    impl Draws for Animation {
+        fn view(&mut self) -> Vec<Part> {
             self.1 += 1;
-            self.0.redraw();
+            self.0.ui().redraw();
             vec![Part::window(text(self.1.to_string()))]
         }
-        fn input(&mut self, _: &str, _: Input, _: &App) {}
     }
 
     #[test]
     fn an_animation_rests_while_nobody_sees_it() {
-        let exports = Exports { ui: Some(|setup| Ok(Box::new(Animation(setup.client, 0)))), ..Exports::NONE };
+        let exports = Exports::new(|client| Ok(Box::new(Animation(client, 0))));
         let plugin = Plugin::new(Path::new("/plugins/animation"), exports).unwrap();
         let (tx, events) = mpsc::channel();
-        let mut host = Host::start(plugin, exports.ui.unwrap(), move |e| drop(tx.send(e)));
-        host.tell(App::default());
+        let mut host = Host::start(plugin, PathBuf::new(), move |e| drop(tx.send(e)));
+        host.tell(State::default());
         for expected in ["1", "2", "3"] {
-            let Ok(UiEvent::Shown(parts)) = events.recv_timeout(WAIT) else { panic!("no picture") };
+            let Ok(Event::Shown(parts)) = events.recv_timeout(WAIT) else { panic!("no picture") };
             assert_eq!(parts[0].view.label(), Some(expected));
             assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
             host.show(parts);

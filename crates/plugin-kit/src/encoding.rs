@@ -1,14 +1,16 @@
-//! What sharing a screen takes besides capturing and encoding it, for plugins in
-//! Rust: when to encode, at which size and with how many bits.
+//! What encoding a captured screen takes besides the encoder: when to encode, at which size
+//! and with how many bits.
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use sleep_plugin::video::{Request, Share, Sink};
+use sleep_plugin::stream::Needs;
+
+use crate::capture::{Request, Sink};
 
 const MIN_BITRATE: u32 = 500_000;
 /// A frame in motion gets few bits. Once the screen is still, the last one is
@@ -63,8 +65,15 @@ pub fn suggested_bitrate(width: u32, height: u32, fps: u32) -> u32 {
 
 /// As few bits per second as a stream may be brought down to for the sake of slow
 /// viewers: enough for the lowest frame rate.
-pub fn least_bitrate(width: u32, height: u32, fps: u32) -> u32 {
+fn least_bitrate(width: u32, height: u32, fps: u32) -> u32 {
     suggested_bitrate(width, height, fps.min(LOWEST_RATE))
+}
+
+/// What a stream of this size should be given.
+fn needs(request: &Request, (width, height): (u32, u32)) -> Needs {
+    let most = suggested_bitrate(width, height, request.fps);
+    let least = if request.adaptive { least_bitrate(width, height, request.fps).min(most) } else { most };
+    Needs { most, least }
 }
 
 /// 0.06 bit per pixel.
@@ -138,13 +147,6 @@ impl Pace {
     }
 }
 
-struct Control {
-    stop: AtomicBool,
-    keyframe: AtomicBool,
-    /// What the network takes, bits per second.
-    bitrate: AtomicU32,
-}
-
 /// Takes captured frames with their size.
 pub struct Frames<F>(SyncSender<(F, (u32, u32))>);
 
@@ -165,31 +167,26 @@ impl<F> Frames<F> {
 /// Encodes captured frames on a thread of its own, until it is dropped.
 pub struct Encoding {
     capture: Option<Box<dyn Any + Send>>,
-    control: Arc<Control>,
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Encoding {
-    /// `bitrate` is what the network takes at first. `open` is called for the first frame, and whenever their size changes.
+    /// `open` is called for the first frame, and whenever their size changes.
     pub fn start<E: Encoder + 'static>(
         request: &Request,
-        bitrate: u32,
         sink: Sink,
         open: impl Fn(EncoderConfig, OnPacket) -> Result<E, String> + Send + 'static,
     ) -> Result<(Self, Frames<E::Frame>), String> {
-        let control = Arc::new(Control {
-            stop: AtomicBool::new(false),
-            keyframe: AtomicBool::new(true),
-            bitrate: AtomicU32::new(bitrate),
-        });
+        let stop = Arc::new(AtomicBool::new(false));
         let (tx, frames) = sync_channel(1);
-        let (shared, request) = (control.clone(), request.clone());
+        let (shared, request) = (stop.clone(), request.clone());
         let thread = std::thread::Builder::new().name("video-encode".into()).spawn(move || {
             if let Err(e) = encode(&frames, &shared, &request, &sink, open) {
                 sink.ended(&e);
             }
         });
-        Ok((Self { capture: None, control, thread: Some(thread.map_err(|e| e.to_string())?) }, Frames(tx)))
+        Ok((Self { capture: None, stop, thread: Some(thread.map_err(|e| e.to_string())?) }, Frames(tx)))
     }
 
     /// Keeps the capture. It is dropped first, which has to stop it.
@@ -199,20 +196,10 @@ impl Encoding {
     }
 }
 
-impl Share for Encoding {
-    fn set_bitrate(&mut self, bitrate: u32) {
-        self.control.bitrate.store(bitrate, Ordering::Relaxed);
-    }
-
-    fn request_keyframe(&mut self) {
-        self.control.keyframe.store(true, Ordering::Relaxed);
-    }
-}
-
 impl Drop for Encoding {
     fn drop(&mut self) {
         drop(self.capture.take());
-        self.control.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -222,7 +209,7 @@ impl Drop for Encoding {
 /// Returns when the capture is over, or if no encoder can be opened.
 fn encode<E: Encoder>(
     frames: &Receiver<(E::Frame, (u32, u32))>,
-    control: &Control,
+    stop: &AtomicBool,
     request: &Request,
     sink: &Sink,
     open: impl Fn(EncoderConfig, OnPacket) -> Result<E, String>,
@@ -235,7 +222,7 @@ fn encode<E: Encoder>(
     let mut pace = Pace::new(request);
     // What the encoder counts on.
     let mut told = request.fps;
-    while !control.stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) {
         let fresh = match frames.recv_timeout(Duration::from_millis(50)) {
             Ok(frame) => Some(frame),
             Err(RecvTimeoutError::Timeout) => None,
@@ -248,16 +235,16 @@ fn encode<E: Encoder>(
         last = fresh.or(last);
         let Some((frame, size)) = &last else { continue };
 
-        let budget = |wanted| control.bitrate.load(Ordering::Relaxed).clamp(MIN_BITRATE, wanted);
+        let budget = |wanted| sink.bitrate().clamp(MIN_BITRATE, wanted);
         if encoder.as_ref().is_none_or(|(_, _, s)| s != size) {
             let (width, height) = fit(size.0, size.1, request.max_width, request.max_height);
             let wanted = suggested_bitrate(width, height, request.fps);
             let config = EncoderConfig { width, height, fps: request.fps, bitrate: budget(wanted) };
             // Two at once may be more than the hardware can take.
             drop(encoder.take());
-            sink.format(width, height, wanted);
+            sink.needs(needs(request, (width, height)));
             let packets = sink.clone();
-            let opened = open(config, Box::new(move |time, keyframe, data| packets.packet(time, keyframe, data)));
+            let opened = open(config, Box::new(move |time, _, data| packets.packet(time, data)));
             encoder = Some((opened?, config, *size));
             told = config.fps;
         }
@@ -271,7 +258,7 @@ fn encode<E: Encoder>(
             encoder.set_rate(bitrate, told);
         }
 
-        let keyframe = control.keyframe.swap(false, Ordering::Relaxed);
+        let keyframe = sink.wants_keyframe();
         // If the last one before the picture stands still is skipped, a refinement shows it.
         let due = if is_fresh { pace.takes(now) } else { refinements > 0 };
         if due || keyframe {
@@ -302,6 +289,16 @@ mod tests {
         let source = String::new();
         let (max_width, max_height) = HD;
         Pace::new(&Request { source, max_width, max_height, fps, adaptive, options: Default::default() })
+    }
+
+    #[test]
+    fn slow_viewers_do_not_bring_it_down_to_nothing() {
+        let needs = |adaptive| {
+            let (source, options) = (String::new(), Default::default());
+            super::needs(&Request { source, max_width: 1920, max_height: 1080, fps: 60, adaptive, options }, HD)
+        };
+        assert_eq!(needs(true), Needs { most: 7_464_960, least: 1_866_240 });
+        assert_eq!(needs(false).least, needs(false).most);
     }
 
     #[test]

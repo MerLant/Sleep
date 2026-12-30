@@ -3,7 +3,8 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
-use sleep_plugin::SAMPLE_RATE;
+/// All sound in the client is at 48 kHz.
+const SAMPLE_RATE: u32 = 48_000;
 
 #[derive(Clone)]
 pub struct Biquad {

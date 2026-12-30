@@ -1,12 +1,11 @@
-//! Plugins in this process. The one place that opens their libraries; what they
-//! export is run by the crates for sound and video.
+//! Plugins in this process. The one place that opens their libraries.
 
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
-use crate::PLUGIN_FILE;
-use crate::export::{BUILD, Exports, Header, SYMBOL};
+use sleep_plugin::PLUGIN_FILE;
+use sleep_plugin::export::{BUILD, Exports, Header, SYMBOL};
 
 /// A plugin that is loaded, and stays so until the client exits.
 pub struct Plugin {
@@ -41,12 +40,6 @@ pub fn load(directory: &Path) -> Result<&'static Plugin, String> {
     let plugin = unsafe { exports(library) }.and_then(|exports| Plugin::new(directory, exports));
     loaded.push(Loaded { folder, plugin: plugin.clone() });
     plugin
-}
-
-/// Adds a plugin that is linked in, for tests.
-pub fn add(plugin: &'static Plugin) {
-    let mut loaded = LOADED.write().unwrap_or_else(PoisonError::into_inner);
-    loaded.push(Loaded { folder: plugin.folder.clone(), plugin: Ok(plugin) });
 }
 
 /// Those of these plugins that are loaded, in the given order.
@@ -86,18 +79,13 @@ unsafe fn check(header: *const Header) -> Result<Exports, String> {
         if (&raw const (*header).build).read() != BUILD {
             return Err("плагин собран для другой версии Sleep, его нужно пересобрать".into());
         }
-        Ok(*(*header).exports)
+        Ok((*header).exports)
     }
 }
 
 impl Plugin {
     /// Leaks, as plugins are never unloaded.
     pub fn new(directory: &Path, exports: Exports) -> Result<&'static Self, String> {
-        let video = exports.video.is_some_and(|v| v.share.is_some() || v.watch.is_some());
-        // Sound alone is of no use: it goes with a screen.
-        if exports.nodes.is_empty() && exports.ui.is_none() && !video {
-            return Err("в плагине ничего нет".into());
-        }
         Ok(Box::leak(Box::new(Self { folder: folder_of(directory)?, directory: directory.to_owned(), exports })))
     }
 
@@ -155,24 +143,15 @@ impl<T: ?Sized> Drop for Owned<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::video::Video;
 
     #[test]
-    fn useless_libraries_are_refused() {
-        const WATCHER: Exports = Exports {
-            video: Some(Video { share: None, watch: Some(|_, _| Err("не сейчас".into())) }),
-            ..Exports::NONE
-        };
+    fn libraries_that_were_built_otherwise_are_refused() {
+        let exports = Exports::new(|_| Ok(Box::new(())));
         // SAFETY: a header that outlives the call.
-        let checked = |build| unsafe { check(&Header { build, exports: &WATCHER }) };
+        let checked = |build| unsafe { check(&Header { build, exports }) };
         assert!(checked(BUILD).is_ok());
         assert!(checked([b'0'; 16]).err().unwrap().contains("пересобрать"));
-
-        let new = |exports| Plugin::new(Path::new("/plugins/one"), exports).map(|p| p.folder.as_str());
-        assert_eq!(new(WATCHER), Ok("one"));
-        assert!(new(Exports::NONE).unwrap_err().contains("ничего"));
-        let nothing = Exports { video: Some(Video { share: None, watch: None }), ..Exports::NONE };
-        assert!(new(nothing).unwrap_err().contains("ничего"));
+        assert_eq!(Plugin::new(Path::new("/plugins/one"), exports).unwrap().folder, "one");
     }
 
     #[test]

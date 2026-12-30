@@ -4,7 +4,6 @@
 use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +13,9 @@ use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{AudioEngine, Check, Meters};
 use sleep_media_core::{PeerEvent, local_ip_towards};
-use sleep_media_video::{Picture, Request, Shown, Sounds, Stream, Viewer};
+use sleep_plugin::stream::Feed;
+use sleep_plugin_host::host;
+use sleep_plugin_host::viewer::{Picture, Shown, Viewer};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -22,7 +23,6 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::plugin_ui::UiEvent;
 use crate::settings::{self, Heard, Settings};
 use crate::voice::{Voice, alone};
 
@@ -62,10 +62,8 @@ pub enum Command {
         check: Option<Check>,
     },
     ListDevices,
-    /// While something is shown, this takes its place.
-    Share(Option<Stream>),
-    /// What is heard with our screen from now on.
-    ShareSounds(Sounds),
+    /// What a plugin shows to the room, in place of what has been shown before.
+    Stream(Option<Feed>),
     /// The viewer is part of the window, if that can show it.
     Watch(Option<(UserId, Viewer)>),
     Configure(Box<Settings>),
@@ -91,13 +89,11 @@ pub enum Update {
         speaking: bool,
     },
     /// What the plugin with this folder draws in the window, or wants.
-    PluginUi(&'static str, UiEvent),
+    Plugin(&'static str, host::Event),
     Devices {
         inputs: Vec<String>,
         outputs: Vec<String>,
     },
-    Sharing(Option<(&'static str, Request)>),
-    ShareEnded(String),
     /// Somebody's screen can no longer be shown.
     WatchEnded(String),
     /// A new picture is waiting in the [`Screen`].
@@ -144,9 +140,9 @@ impl Backend {
     }
 
     /// Passes on what the plugin draws, or wants.
-    pub fn on_plugin_ui(&self, plugin: &'static str) -> impl FnMut(UiEvent) + Send + 'static {
+    pub fn on_plugin(&self, plugin: &'static str) -> impl FnMut(host::Event) + Send + 'static {
         let updates = self.updates.clone();
-        move |event| drop(updates.send(Update::PluginUi(plugin, event)))
+        move |event| drop(updates.send(Update::Plugin(plugin, event)))
     }
 
     /// Passes on what a viewer of this user's screen reports. Pictures are left in
@@ -269,11 +265,6 @@ enum Internal {
     Peer {
         generation: u64,
         event: PeerEvent,
-    },
-    /// The plugin has begun to show our screen, or could not.
-    ShareStarted {
-        number: u64,
-        result: Result<(), String>,
     },
     /// The pause after a lost connection is over.
     Rejoin(u64),
@@ -451,24 +442,15 @@ impl Actor {
                     let _ = updates.send(Update::Devices { inputs, outputs });
                 });
             }
-            Command::Share(what) => self.share(what),
-            Command::ShareSounds(sounds) => {
-                if let Some(voice) = &self.voice {
-                    voice.set_sounds(sounds);
-                }
-            }
+            Command::Stream(feed) => self.stream(feed),
             Command::Watch(viewer) => self.watch(viewer),
             Command::Configure(settings) => {
                 self.settings = *settings;
                 let forbidden = |p: &str| !self.settings.plugins.iter().any(|allowed| allowed == p);
-                let sharing = self.voice.as_ref().and_then(Voice::share_plugin).is_some_and(forbidden);
                 let watching = self.voice.as_ref().and_then(Voice::watch_plugin).is_some_and(forbidden);
                 if watching {
                     self.watch(None);
                     self.update(Update::WatchEnded("видеоплагин выключен".into()));
-                }
-                if sharing {
-                    self.share(None);
                 }
                 self.apply_audio();
             }
@@ -567,7 +549,6 @@ impl Actor {
             Internal::Event(event) => self.server_event(event),
             Internal::Resolved { generation, result } if generation == self.generation => self.start_voice(result),
             Internal::Peer { generation, event } if generation == self.generation => self.peer_event(event),
-            Internal::ShareStarted { number, result } => self.share_started(number, result),
             Internal::Rejoin(generation) if generation == self.generation => self.join(),
             Internal::Peer { .. } | Internal::Resolved { .. } | Internal::Rejoin(_) => {}
         }
@@ -745,7 +726,7 @@ impl Actor {
                 // While they listen to themself, the others hear nothing.
                 muted: self.muted || self.deafened || self.check.is_some(),
                 deafened: self.deafened,
-                sharing: v.sharing(),
+                sharing: v.streaming(),
             });
         }
     }
@@ -763,45 +744,15 @@ impl Actor {
         self.to_server(ClientCommand::VoiceWatch { user_id: watched });
     }
 
-    fn share(&mut self, stream: Option<Stream>) {
+    fn stream(&mut self, feed: Option<Feed>) {
         let Some(voice) = &mut self.voice else { return };
-        let Some(stream) = stream else {
-            voice.stop_share();
-            self.update(Update::Sharing(None));
-            return self.announce();
-        };
-        if voice.switch_share(&stream) {
-            return;
-        }
-        static NUMBER: AtomicU64 = AtomicU64::new(1);
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-        let internal = self.internal.clone();
-        let shown = (stream.plugin(), stream.request.clone());
-        let started = voice.share(number, stream, move |result| {
-            drop(internal.send(Internal::ShareStarted { number, result }));
-        });
-        // Before it has started, so that the user can change their mind. The
-        // others hear of it when there is something to watch.
-        match started {
-            Ok(()) => self.update(Update::Sharing(Some(shown))),
-            Err(e) => {
-                self.update(Update::Sharing(None));
-                self.notice(format!("Показ не запущен: {e}"));
-                self.announce();
+        match feed {
+            Some(feed) => {
+                if let Err(e) = voice.stream(feed) {
+                    self.notice(format!("Показ не запущен: {e:#}"));
+                }
             }
-        }
-    }
-
-    fn share_started(&mut self, number: u64, result: Result<(), String>) {
-        // Unless it has been stopped in the meantime.
-        let Some(voice) = self.voice.as_mut().filter(|v| v.share_number() == Some(number)) else { return };
-        match result {
-            Ok(()) => voice.share_started(),
-            Err(e) => {
-                voice.stop_share();
-                self.update(Update::Sharing(None));
-                self.notice(format!("Показ не запущен: {e}"));
-            }
+            None => voice.stop_streaming(),
         }
         self.announce();
     }

@@ -22,7 +22,6 @@ mod jitter;
 mod meter;
 mod nodes;
 mod pipeline;
-mod plugin;
 mod readings;
 mod screen;
 #[cfg(test)]
@@ -37,12 +36,12 @@ pub use meter::{Meters, NodeMeter, Timing};
 pub use pipeline::Health;
 pub use readings::{Lag, Readings, Way};
 pub use screen::ScreenEncoder;
-pub use sleep_plugin::{Control, MONO, Param};
+pub use sleep_plugin::sound::{Control, MONO, Param};
 
 /// Everything between the device layer and the codec is at 48 kHz.
-pub const SAMPLE_RATE: u32 = sleep_plugin::SAMPLE_RATE;
+pub const SAMPLE_RATE: u32 = sleep_plugin::sound::SAMPLE_RATE;
 /// 10 ms: the unit of RNNoise, the echo canceller and the mixer.
-pub(crate) const CHUNK: usize = sleep_plugin::CHUNK;
+pub(crate) const CHUNK: usize = sleep_plugin::sound::CHUNK;
 /// 20 ms: one Opus packet.
 pub(crate) const FRAME: usize = 960;
 

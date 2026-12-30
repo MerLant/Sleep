@@ -8,8 +8,8 @@ use openh264::encoder::{
 };
 use openh264::formats::{YUVBuffer, YUVSource};
 
-use sleep_plugin::video::{self, Pictures};
-use sleep_plugin_kit::sharing::{self, EncoderConfig, OnPacket};
+use sleep_plugin::stream::{self, Pictures};
+use sleep_plugin_kit::encoding::{self, EncoderConfig, OnPacket};
 
 /// Rows of `stride` bytes, 8-bit BGRA. Clones share them.
 #[derive(Clone)]
@@ -45,7 +45,7 @@ fn open(config: &EncoderConfig) -> Result<H264Encoder, String> {
     H264Encoder::with_api_config(OpenH264API::from_source(), settings).map_err(text)
 }
 
-impl sharing::Encoder for Encoder {
+impl encoding::Encoder for Encoder {
     type Frame = Frame;
 
     /// Reopens the encoder, so the next frame is a keyframe. Callers should
@@ -127,7 +127,7 @@ impl Viewer {
     }
 }
 
-impl video::Viewer for Viewer {
+impl stream::Viewer for Viewer {
     fn decode(&mut self, data: &[u8], _time: u64) -> Result<(), String> {
         let Some(yuv) = self.inner.decode(data).map_err(text)? else { return Ok(()) };
         let (width, height) = yuv.dimensions();

@@ -1,8 +1,8 @@
 //! The nodes built into the client.
 
 use nnnoiseless::DenoiseState;
-use sleep_plugin::{Block, Node};
-use sleep_plugin_kit::filter::Biquad;
+use sleep_dsp::filter::Biquad;
+use sleep_plugin::sound::{Block, Node};
 
 use crate::CHUNK;
 

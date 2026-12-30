@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use sleep_graph::{Node, Refusal};
 pub use sleep_graph::{Port, Wire};
-use sleep_plugin::MAX_PORTS;
+use sleep_plugin::sound::MAX_PORTS;
 
 use crate::extension::{CLARITY, Extension, RNNOISE, Values, extensions};
 

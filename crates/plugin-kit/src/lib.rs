@@ -1,32 +1,25 @@
-//! Helps to write plugins, and is used by the client as well. It is no part of the
-//! interface between the two: each has a copy of its own, and these may differ.
+//! Helps to write plugins. The client does not use it, and it is no part of the
+//! interface between the two: every plugin has a copy of its own, and these may differ.
+//!
+//! Sharing a screen is all here: [`panel`] lets the user choose, [`showing`] captures it
+//! and sends it to the room, with [`programs`] for the sound and [`encoding`] for the
+//! picture. A plugin brings the [capture](capture::Start) and the
+//! [encoder](encoding::Encoder).
 
 pub mod annexb;
+pub mod capture;
 pub mod clock;
-pub mod filter;
+pub mod encoding;
 pub mod loudness;
 pub mod panel;
-pub mod sharing;
-
-/// Transparent below 0.8, then bends smoothly towards 1.0, so several loud
-/// sounds do not produce hard clipping.
-pub fn soft_clip(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
-    let a = x.abs();
-    if a <= KNEE {
-        return x;
-    }
-    x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
-}
-
+pub mod programs;
+pub mod showing;
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod testing;
 
-    #[test]
-    fn soft_clip_is_transparent_then_bounded() {
-        assert_eq!(soft_clip(0.5), 0.5);
-        assert!(soft_clip(4.0) <= 1.0 && soft_clip(-4.0) >= -1.0);
-        assert!(soft_clip(0.9) < soft_clip(1.2));
-    }
+pub use sleep_dsp::{filter, soft_clip};
+
+/// A panic becomes an error.
+fn attempt<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("паника в плагине".into()))
 }

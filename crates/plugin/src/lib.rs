@@ -1,26 +1,35 @@
-//! The one interface for everything that has to do with sound. A node takes sound at its
-//! inputs and leaves sound at its outputs; whether that is the user's voice or somebody
-//! else's is up to the user, who wires all nodes up as they like.
+//! All that the client and its plugins know of each other.
 //!
-//! The client's own nodes implement [`Node`]; so do those of plugins, which are
-//! libraries that say what they have with [`export!`]. Plugins that show screens
-//! are described in [`video`], and the sound of programs that goes with it in [`sound`]. What plugins draw in the window
-//! is described in [`ui`].
+//! A plugin is a library with one function, [`Open`], which [`export!`] exports. It gets a
+//! [`Client`] and returns a [`Plugin`]. Whatever a plugin wants goes through one of the
+//! doors of the client, and each has a module of its own:
+//!
+//! | Door | What for |
+//! | --- | --- |
+//! | [`Client::state`] | what the user sees: rooms, people, messages |
+//! | [`Client::ui`] | drawing in the window |
+//! | [`Client::sound`] | nodes that make, change or hear sound |
+//! | [`Client::stream`] | a picture with sound for the room, and showing those of others |
+//!
+//! The client knows no feature of any plugin. If a plugin lacks something, a door gets
+//! something general that others can use as well; the feature itself stays in the plugin.
 //!
 //! Only what both sides have to agree on belongs here: any change in this crate makes
 //! all plugins that exist useless until they are rebuilt. What merely helps to write
-//! one is in `sleep-plugin-kit`.
+//! one is in `sleep-plugin-kit`, and what runs them in `sleep-plugin-host`.
 
 pub mod events;
 pub mod export;
-#[cfg(feature = "loader")]
-pub mod loader;
 pub mod sound;
+pub mod state;
+pub mod stream;
 pub mod ui;
-pub mod video;
 
-use std::any::Any;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use events::Events;
+use state::State;
 
 /// File name of the library in a plugin's folder.
 pub const PLUGIN_FILE: &str = if cfg!(target_os = "macos") {
@@ -31,125 +40,102 @@ pub const PLUGIN_FILE: &str = if cfg!(target_os = "macos") {
     "plugin.so"
 };
 
-pub const SAMPLE_RATE: u32 = 48_000;
-/// Samples in a block: 10 ms.
-pub const CHUNK: usize = 480;
-/// Of inputs, and of outputs.
-pub const MAX_PORTS: usize = 8;
+/// Lives as long as the plugin is switched on, on a thread of its own: everything here
+/// may be slow, only the plugin's own elements wait for it. `()` is a plugin that draws
+/// nothing.
+pub trait Plugin: Send {
+    /// Everything there is to show now. Asked anew after every input, whenever the
+    /// [state](Client::state) has changed, and after [`Ui::redraw`](ui::Ui::redraw).
+    fn view(&mut self) -> Vec<ui::Part> {
+        vec![]
+    }
 
-/// 10 ms of sound, nominally -1 to 1. Mono: a node for stereo has two inputs and two
-/// outputs.
-pub type Samples = [f32; CHUNK];
-
-/// Names of [ports](Plugin::inputs). Every port carries one channel.
-pub type Ports = &'static [&'static str];
-pub const MONO: Ports = &["моно"];
-pub const STEREO: Ports = &["Л", "П"];
-
-/// What a node works on: 10 ms at each of its inputs and outputs.
-pub struct Block<'a> {
-    /// As many as [`Plugin::inputs`]. What several wires bring is added up; silence if
-    /// there is none.
-    pub inputs: &'a [Samples],
-    /// As many as [`Plugin::outputs`]. Silent until the node writes to them.
-    pub outputs: &'a mut [Samples],
-    /// Probability that somebody speaks, 0 to 1.
-    pub speech: f32,
+    /// `id` is that of the element.
+    fn input(&mut self, _id: &str, _input: ui::Input) {}
 }
 
-impl Block<'_> {
-    /// Copies the first input to the first output, for nodes that change it in place.
-    pub fn through(&mut self) -> &mut Samples {
-        self.outputs[0] = self.inputs[0];
-        &mut self.outputs[0]
+impl Plugin for () {}
+
+/// Called whenever the plugin is switched on, on the same thread as the [`Plugin`]. What
+/// it offers can be used once it has returned.
+pub type Open = fn(Client) -> Result<Box<dyn Plugin>, String>;
+
+/// The client, as a plugin sees it. Can be used from any thread, and is deaf once the
+/// plugin is off.
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+struct Inner {
+    actions: Events<Action>,
+    state: Mutex<Arc<State>>,
+    directory: PathBuf,
+    data: PathBuf,
+}
+
+/// What a plugin asks for, by door.
+pub enum Action {
+    Ui(ui::Action),
+    Sound(sound::Action),
+    Stream(stream::Action),
+}
+
+impl From<ui::Action> for Action {
+    fn from(action: ui::Action) -> Self {
+        Self::Ui(action)
     }
 }
 
-pub enum Event {
-    /// From the plugin's [`Ui`](ui::Ui), by [`Client::message`](ui::Client::message).
-    Message(Box<dyn Any + Send>),
-    /// Fall silent; also sent when the user mutes.
-    Stop,
-}
-
-/// Handles the sound of one [`Source`]. Voices are not mixed before they get here: a node
-/// that is wired to several people exists once for each of them. So signal state belongs
-/// in the node, never in a `static`.
-pub trait Node: Send {
-    /// All parameter values in declared order. First called before `process`.
-    fn configure(&mut self, _values: &[f32]) {}
-    /// Runs on the audio thread, too.
-    fn event(&mut self, _event: Event) {}
-    /// Runs on the audio thread and must take far less than 10 ms. After an
-    /// error the node is switched off.
-    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String>;
-}
-
-/// Whose sound a node gets. Most nodes do not care; a transcript does. Ids are those of
-/// [`ui::Person`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Source {
-    /// The user, and nodes without an input.
-    Microphone,
-    /// The voice of somebody else.
-    Voice(i64),
-    /// What somebody else plays beside their voice.
-    Sounds(i64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Control {
-    /// The value is 0 or 1.
-    Switch,
-    Range {
-        min: f32,
-        max: f32,
-        step: f32,
-        unit: &'static str,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Param {
-    /// Identifies the value in settings; never changes.
-    pub id: &'static str,
-    pub name: &'static str,
-    pub initial: f32,
-    pub control: Control,
-}
-
-impl Param {
-    /// Makes any stored value usable.
-    pub fn repair(&self, value: Option<f32>) -> f32 {
-        let value = value.filter(|v| v.is_finite()).unwrap_or(self.initial);
-        match self.control {
-            Control::Switch => f32::from(value != 0.0),
-            Control::Range { min, max, .. } => value.max(min).min(max),
-        }
+impl From<sound::Action> for Action {
+    fn from(action: sound::Action) -> Self {
+        Self::Sound(action)
     }
 }
 
-pub type Create = fn(&Path, Source) -> Result<Box<dyn Node>, String>;
+impl From<stream::Action> for Action {
+    fn from(action: stream::Action) -> Self {
+        Self::Stream(action)
+    }
+}
 
-/// A kind of node that a plugin offers; see [`export!`].
-pub struct Plugin {
-    /// Unique among all plugins; never changes. Lower-case Latin letters,
-    /// digits, `_` and `-`.
-    pub id: &'static str,
-    pub name: &'static str,
-    pub about: &'static str,
-    /// Its inputs and outputs: [`MONO`], [`STEREO`], or names of your own, short ones, as
-    /// the user reads them next to the wires. How many there are is all the client needs to
-    /// know: with one of each, a node changes what goes through it; without an input it brings
-    /// sound of its own; without an output it only listens, and cannot change anything.
-    /// Up to [`MAX_PORTS`] each, and not none at all. While a node is off or loads, every input
-    /// goes to the output with the same number.
-    ///
-    /// The user puts nodes where they want them. Only those without an input are wired up
-    /// at once, to the room and to the speakers.
-    pub inputs: Ports,
-    pub outputs: Ports,
-    pub params: &'static [Param],
-    /// Gets the plugin's folder. Runs on a thread of its own, may be slow.
-    pub create: Create,
+impl Client {
+    /// For the client, and for tests.
+    pub fn new(actions: Events<Action>, directory: PathBuf, data: PathBuf) -> Self {
+        Self(Arc::new(Inner { actions, state: Mutex::default(), directory, data }))
+    }
+
+    /// For the client, and for tests.
+    pub fn set_state(&self, state: Arc<State>) {
+        *self.0.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+
+    fn ask(&self, action: impl Into<Action>) {
+        self.0.actions.send(action.into());
+    }
+
+    /// What the user sees. Does not change during a call of [`Plugin`].
+    pub fn state(&self) -> Arc<State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn ui(&self) -> ui::Ui<'_> {
+        ui::Ui(self)
+    }
+
+    pub fn sound(&self) -> sound::Sound<'_> {
+        sound::Sound(self)
+    }
+
+    pub fn stream(&self) -> stream::Stream<'_> {
+        stream::Stream(self)
+    }
+
+    /// The plugin's folder. An update replaces it.
+    pub fn directory(&self) -> &Path {
+        &self.0.directory
+    }
+
+    /// For the plugin's own files. Stays when the plugin is updated; may not exist yet.
+    pub fn data(&self) -> &Path {
+        &self.0.data
+    }
 }

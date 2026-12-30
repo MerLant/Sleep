@@ -14,8 +14,8 @@ use futures_util::{SinkExt, StreamExt};
 use openh264_plugin::{Encoder, Frame};
 use sleep_media_audio::ScreenEncoder;
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_media_video::{Shown, Watcher};
-use sleep_plugin_kit::sharing::{Encoder as _, EncoderConfig};
+use sleep_plugin_host::viewer::{Shown, Watcher};
+use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
     let [_, server, token, plugin, rest @ ..] = args.as_slice() else {
         bail!("usage: bot <host:port> <token> <video plugin folder> [seconds]")
     };
-    let plugin = sleep_plugin::loader::load(Path::new(plugin)).map_err(|e| anyhow!(e))?;
+    let plugin = sleep_plugin_host::loader::load(Path::new(plugin)).map_err(|e| anyhow!(e))?;
     let watcher = Watcher::of(plugin).context("the plugin cannot show what others share")?;
     let seconds = rest.first().map_or(Ok(3600), |s| s.parse())?;
 

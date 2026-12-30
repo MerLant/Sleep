@@ -5,13 +5,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sleep_plugin::ui::{
-    App, Client, Color, Image, Input, Look, Part, Pointer, Region, Setup, Shape, Ui, View, button, canvas, column,
-    field, icon_button, image, note, row, section, slider, space, text,
+    Color, Image, Input, Look, Part, Pointer, Region, Shape, View, button, canvas, column, field, icon_button, image,
+    note, row, section, slider, space, text,
 };
+use sleep_plugin::{Client, Plugin};
 
-sleep_plugin::export! {
-    ui: Some(|setup: Setup| Ok(Box::new(Paint::new(setup.client)))),
-}
+sleep_plugin::export!(|client| Ok(Box::new(Paint::new(client))));
 
 const SHEET: (f32, f32) = (400.0, 200.0);
 const COLORS: [Color; 4] = [Color::Moon, Color::Voice, Color::Danger, Color::Rgba(0x7aa2f7ff)];
@@ -90,8 +89,9 @@ fn mark(name: &str) -> View {
     text(name).cut().text_size(10.0).color(Color::Panel).background(Color::Voice).radius(4.0).paddings(4.0, 0.0)
 }
 
-impl Ui for Paint {
-    fn view(&mut self, app: &App) -> Vec<Part> {
+impl Plugin for Paint {
+    fn view(&mut self) -> Vec<Part> {
+        let app = self.client.state();
         let open = icon_button("open", "sliders-vertical", "Рисовать").small().chosen(app.page.is_some());
         let mut parts = vec![Part::page("paint", "Рисование", self.page()), Part::before(Region::TopBar, open)];
         if !self.marks {
@@ -120,19 +120,19 @@ impl Ui for Paint {
             }),
         );
         parts.push(Part::window(self.clock()));
-        self.client.redraw();
+        self.client.ui().redraw();
         parts
     }
 
-    fn input(&mut self, id: &str, input: Input, app: &App) {
+    fn input(&mut self, id: &str, input: Input) {
         match (id.split_once(':').unwrap_or((id, "")), input) {
-            (("open", _), _) if app.page.is_some() => self.client.close(),
-            (("open", _), _) => self.client.open("paint"),
+            (("open", _), _) if self.client.state().page.is_some() => self.client.ui().close(),
+            (("open", _), _) => self.client.ui().open("paint"),
             (("color", i), _) => self.color = i.parse().ok().and_then(|i: usize| COLORS.get(i).copied()).unwrap(),
             (("size", _), Input::Value(size)) => self.size = size,
             (("title", _), Input::Text(title)) => self.title = title,
             (("title", _), Input::Enter(title)) => {
-                self.client.notify(format!("Подпись: {title}"));
+                self.client.ui().notify(format!("Подпись: {title}"));
                 self.title.clear();
             }
             (("marks", _), _) => self.marks = !self.marks,

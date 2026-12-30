@@ -5,8 +5,8 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 use sleep_plugin::ui::Image;
-use sleep_plugin::video::PREVIEW;
-use sleep_plugin_kit::sharing::fit;
+use sleep_plugin_kit::capture::PREVIEW;
+use sleep_plugin_kit::encoding::fit;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureSession};
 use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, ID3D11Texture2D};

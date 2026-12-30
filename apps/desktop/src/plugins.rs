@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use sleep_plugin::PLUGIN_FILE;
-use sleep_plugin::loader;
+use sleep_plugin_host::loader;
 use sleep_plugin_package::{Manifest, Package};
 
 use crate::settings::Settings;
@@ -67,7 +67,7 @@ fn list_in(plugins: &Path) -> Vec<Installed> {
 
 pub fn load(name: &str) -> Result<()> {
     let folder = directory()?.join(name);
-    loader::load(&folder).and_then(sleep_media_audio::add_nodes).map_err(|e| anyhow!(e))
+    loader::load(&folder).map(drop).map_err(|e| anyhow!(e))
 }
 
 /// A package the user is asked about.

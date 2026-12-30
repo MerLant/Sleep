@@ -18,7 +18,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
-use sleep_media_video::{Picture, Request, Sounds, Stream, Viewer, Watcher, sharers};
+use sleep_plugin_host::viewer::{Picture, Viewer, Watcher};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -128,8 +128,8 @@ struct Session {
     chat_hidden: bool,
     /// The sliders of volumes, made when they are first shown.
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
-    /// What we show, and with which plugin.
-    shown: Option<(&'static str, Request)>,
+    /// The plugin that shows something to the others, and the id of its stream.
+    streaming: Option<(&'static str, u64)>,
     watching: Option<Watching>,
 }
 
@@ -343,7 +343,7 @@ impl AppView {
                 }
                 self.session.voice = channel.map(|channel| VoiceUi { channel, connected: false });
                 self.model.speaking.clear();
-                self.session.shown = None;
+                self.session.streaming = None;
                 self.clear_viewer(cx);
             }
             Update::VoiceConnected => {
@@ -364,12 +364,7 @@ impl AppView {
                 }
             }
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
-            Update::PluginUi(plugin, event) => self.plugin_event(plugin, event, cx),
-            Update::Sharing(shown) => self.session.shown = shown,
-            Update::ShareEnded(reason) => {
-                self.backend.send(Command::Share(None));
-                self.notify(format!("Показ остановлен: {reason}"), cx);
-            }
+            Update::Plugin(plugin, event) => self.plugin_event(plugin, event, cx),
             Update::WatchEnded(reason) => {
                 self.clear_viewer(cx);
                 self.notify(format!("Просмотр остановлен: {reason}"), cx);
@@ -645,7 +640,7 @@ impl AppView {
         if self.in_room(channel) {
             return;
         }
-        if self.session.shown.is_some() {
+        if self.session.streaming.is_some() {
             self.session.pending = Some(Pending::Move(channel, watch));
             return;
         }
@@ -682,25 +677,6 @@ impl AppView {
         self.backend.send(Command::SetMuted { muted: self.muted, deafened: self.deafened });
     }
 
-    /// What we show with this plugin.
-    fn shown_by(&self, plugin: &str) -> Option<&Request> {
-        self.session.shown.as_ref().filter(|(by, _)| *by == plugin).map(|(_, request)| request)
-    }
-
-    /// A plugin asks for it: the user has chosen there what to show, or has changed that.
-    fn share(&mut self, folder: &'static str, request: Request, sounds: Sounds) {
-        if self.session.voice.is_none() {
-            return;
-        }
-        if self.shown_by(folder) == Some(&request) {
-            return self.backend.send(Command::ShareSounds(sounds));
-        }
-        let plugin = sharers(&self.settings.plugins).into_iter().find(|p| p.folder == folder);
-        if let Some(stream) = plugin.and_then(|p| Stream::new(p, request, sounds)) {
-            self.backend.send(Command::Share(Some(stream)));
-        }
-    }
-
     fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
         self.settings.set_volume(user, heard, percent);
         // The next one starts at the new volume.
@@ -731,7 +707,7 @@ impl AppView {
 
     /// Opens somebody's screen, and goes to their room if we are not there.
     fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(watcher) = Watcher::find(&self.settings.plugins) else {
+        let Some(watcher) = self.watcher() else {
             return self.notify(format!("Чтобы смотреть экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx);
         };
         let Some(room) = self.model.voice.get(&user).map(|v| v.channel_id) else { return };
@@ -824,7 +800,6 @@ impl AppView {
             Ok(()) => {
                 self.settings.plugins.retain(|p| *p != name);
                 self.settings.plugins.push(name);
-                self.settings.sound.complete();
                 self.save_settings();
                 self.sync_plugins(cx);
             }

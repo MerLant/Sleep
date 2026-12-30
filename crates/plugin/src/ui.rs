@@ -1,119 +1,61 @@
 //! What a plugin draws in the client's window, and where.
 //!
-//! A [`Ui`] describes its elements as [`View`]s and puts them into [`Place`]s; the
-//! client draws them, and reports what the user does with them. For whatever the
-//! elements cannot do there is a [`canvas`]. The plugin never sees the client's GUI
-//! library, so it needs no rebuild when that changes, and cannot hold up the window.
+//! A [`Plugin`](crate::Plugin) describes its elements as [`View`]s and puts them into
+//! [`Place`]s; the client draws them, and reports what the user does with them. For
+//! whatever the elements cannot do there is a [`canvas`]. The plugin never sees the
+//! client's GUI library, so it needs no rebuild when that changes, and cannot hold up the
+//! window.
 
-use std::any::Any;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::events::Events;
-use crate::sound::Sounds;
-use crate::video::Request;
-use crate::{Control, Param};
+use crate::Client;
+use crate::sound::{Control, Param};
 
-// ---- the plugin's side ----
+// ---- what a plugin asks for ----
 
-/// Lives as long as the plugin is switched on, on a thread of its own: everything
-/// here may be slow, only the plugin's own elements wait for it.
-pub trait Ui: Send {
-    /// Everything there is to show now. Asked anew after every input, whenever
-    /// something in [`App`] has changed, and after [`Client::redraw`].
-    fn view(&mut self, app: &App) -> Vec<Part>;
-    /// `id` is that of the element.
-    fn input(&mut self, id: &str, input: Input, app: &App);
-}
-
-/// What a plugin gets for its [`Ui`].
-pub struct Setup {
-    /// The plugin's folder. An update replaces it.
-    pub directory: PathBuf,
-    /// For the plugin's own files. Stays when the plugin is updated; may not exist yet.
-    pub data: PathBuf,
-    pub client: Client,
-}
-
-pub type Open = fn(Setup) -> Result<Box<dyn Ui>, String>;
-
-/// Asks the client for something, from any thread. Silent once the plugin is off.
-#[derive(Clone)]
-pub struct Client(Events<Action>);
+/// See [`Client::ui`].
+pub struct Ui<'a>(pub(crate) &'a Client);
 
 pub enum Action {
     Redraw,
     Notify(String),
     Open(String),
     Close,
-    Configure { node: String, param: String, value: f32 },
-    Message { node: String, message: Box<dyn Any + Send> },
     ChooseFiles { id: String, prompt: String },
-    Share { request: Request, sounds: Sounds },
-    StopSharing,
 }
 
-impl Client {
-    /// For the client.
-    pub fn new(events: Events<Action>) -> Self {
-        Self(events)
-    }
-
-    /// Has [`Ui::view`] called again, for what changes by itself. For an animation,
-    /// call it from `view`: that gives up to 60 pictures per second, and none while the
-    /// window is hidden.
+impl Ui<'_> {
+    /// Has [`Plugin::view`](crate::Plugin::view) called again, for what changes by itself.
+    /// For an animation, call it from `view`: that gives up to 60 pictures per second, and
+    /// none while the window is hidden.
     pub fn redraw(&self) {
-        self.0.send(Action::Redraw);
+        self.0.ask(Action::Redraw);
     }
 
     /// Shows a message for some seconds.
     pub fn notify(&self, text: impl Into<String>) {
-        self.0.send(Action::Notify(text.into()));
+        self.0.ask(Action::Notify(text.into()));
     }
 
     /// Opens one of the plugin's own [pages](Place::Page).
     pub fn open(&self, page: impl Into<String>) {
-        self.0.send(Action::Open(page.into()));
+        self.0.ask(Action::Open(page.into()));
     }
 
     /// Closes the page, if it is one of the plugin's.
     pub fn close(&self) {
-        self.0.send(Action::Close);
-    }
-
-    /// Changes a parameter of the plugin's node for the microphone. The new value
-    /// comes back in [`App::nodes`].
-    pub fn configure(&self, node: impl Into<String>, param: impl Into<String>, value: f32) {
-        self.0.send(Action::Configure { node: node.into(), param: param.into(), value });
-    }
-
-    /// Hands something to the plugin's node for the microphone, as
-    /// [`Event::Message`](crate::Event::Message). Lost while there is none, or while
-    /// the user is muted.
-    pub fn message(&self, node: impl Into<String>, message: impl Any + Send) {
-        self.0.send(Action::Message { node: node.into(), message: Box::new(message) });
+        self.0.ask(Action::Close);
     }
 
     /// Lets the user choose files. They come as [`Input::Files`] with this id, unless
     /// the user changes their mind.
     pub fn choose_files(&self, id: impl Into<String>, prompt: impl Into<String>) {
-        self.0.send(Action::ChooseFiles { id: id.into(), prompt: prompt.into() });
-    }
-
-    /// Shows this to the others in the room, with this sound. If the plugin shows
-    /// something already, changes it without a pause. What is shown comes back in
-    /// [`App::shown`].
-    pub fn share(&self, request: Request, sounds: Sounds) {
-        self.0.send(Action::Share { request, sounds });
-    }
-
-    /// Ends what the plugin [shares](Self::share). It ends by itself when the user leaves
-    /// the room, and when the plugin is switched off or its [`Ui`] fails.
-    pub fn stop_sharing(&self) {
-        self.0.send(Action::StopSharing);
+        self.0.ask(Action::ChooseFiles { id: id.into(), prompt: prompt.into() });
     }
 }
+
+// ---- what the user does ----
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
@@ -125,7 +67,7 @@ pub enum Input {
     Text(String),
     /// Enter was pressed in a field with this text.
     Enter(String),
-    /// The answer to [`Client::choose_files`].
+    /// The answer to [`Ui::choose_files`].
     Files(Vec<PathBuf>),
     /// On a canvas, in its own coordinates.
     Pointer { pointer: Pointer, x: f32, y: f32 },
@@ -137,83 +79,6 @@ pub enum Pointer {
     /// Over the canvas, or anywhere while the button is held.
     Move,
     Up,
-}
-
-// ---- what the client tells ----
-
-/// What the user sees. Ids are the server's.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct App {
-    /// The user. `None` until they have signed in.
-    pub me: Option<i64>,
-    pub people: Vec<Person>,
-    pub rooms: Vec<Channel>,
-    pub topics: Vec<Channel>,
-    /// The room the user is in or joining.
-    pub room: Option<i64>,
-    /// Others can hear the user.
-    pub connected: bool,
-    pub muted: bool,
-    pub deafened: bool,
-    /// The topic that is open, and the messages of it that are loaded.
-    pub topic: Option<i64>,
-    pub messages: Arc<[Message]>,
-    /// Whose screen is watched.
-    pub watching: Option<i64>,
-    /// Which of the plugin's own pages is open.
-    pub page: Option<String>,
-    /// What the user shows with this plugin.
-    pub shown: Option<Request>,
-    /// The plugin's own nodes that the user has added, now or before.
-    pub nodes: Vec<Node>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Person {
-    pub id: i64,
-    pub name: String,
-    pub online: bool,
-    pub voice: Option<Voice>,
-}
-
-/// Somebody who is in a room.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Voice {
-    pub room: i64,
-    pub speaking: bool,
-    pub muted: bool,
-    pub deafened: bool,
-    pub sharing: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Channel {
-    pub id: i64,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    pub id: i64,
-    pub author: i64,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Node {
-    pub id: String,
-    /// Whether it is among the user's nodes now.
-    pub on: bool,
-    /// Of every parameter, by id.
-    pub values: BTreeMap<String, f32>,
-}
-
-impl App {
-    /// The plugin's node with this id. If the user has added it more than once, the first.
-    pub fn node(&self, id: &str) -> Option<&Node> {
-        let mut all = self.nodes.iter().filter(|n| n.id == id);
-        all.clone().find(|n| n.on).or_else(|| all.next())
-    }
 }
 
 // ---- where ----
@@ -228,7 +93,7 @@ pub struct Part {
 pub enum Place {
     /// Next to something of the client's.
     At(Region, Side),
-    /// A page of the plugin's own, in the middle of the window. [`Client::open`]
+    /// A page of the plugin's own, in the middle of the window. [`Ui::open`]
     /// opens it. Let the view [grow](View::grow) to fill it.
     Page { id: String, title: String },
     /// Above the whole window; use [`View::at`]. Clicks beside the elements go

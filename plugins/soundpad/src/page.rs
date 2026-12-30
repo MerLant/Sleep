@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 
+use sleep_plugin::state::State;
 use sleep_plugin::ui::{
-    self, Align, App, Client, Color, Input, Look, Part, Region, Setup, View, button, column, icon_button, note, param,
-    row, text, wrap,
+    Align, Color, Input, Look, Part, Region, View, button, column, icon_button, note, param, row, text, wrap,
 };
+use sleep_plugin::{Client, Plugin};
 
 use crate::{ID, Message, PARAMS, clip, files};
 
@@ -20,11 +21,12 @@ pub struct Page {
     removing: Option<String>,
 }
 
-pub fn open(setup: Setup) -> Result<Box<dyn ui::Ui>, String> {
-    Ok(Box::new(Page { client: setup.client, folder: setup.data, files: vec![], removing: None }))
-}
-
 impl Page {
+    pub fn new(client: Client) -> Self {
+        let folder = client.data().to_owned();
+        Self { client, folder, files: vec![], removing: None }
+    }
+
     fn sound(&self, file: &str, playable: bool) -> View {
         let label = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
         let sure = self.removing.as_deref() == Some(file);
@@ -34,13 +36,13 @@ impl Page {
         row([button(format!("play:{file}"), label).enabled(playable), bin]).gap(4.0)
     }
 
-    fn page(&self, app: &App) -> View {
-        let node = app.node(ID);
-        let hint = if app.room.is_none() || !app.connected {
+    fn page(&self, state: &State) -> View {
+        let node = state.node(ID);
+        let hint = if state.room.is_none() || !state.connected {
             Some("Зайдите в голосовой канал, чтобы включать звуки")
         } else if node.is_none_or(|n| !n.on) {
             Some("Добавьте узел «Саундпад» в настройках звука")
-        } else if app.muted || app.deafened {
+        } else if state.muted || state.deafened {
             Some("Микрофон выключен: звуки тоже не слышны")
         } else {
             None
@@ -65,9 +67,9 @@ impl Page {
 
     fn play(&self, file: &str) {
         match clip::load(&self.folder.join(file)) {
-            Ok(clip) => self.client.message(ID, Message::Play(clip)),
+            Ok(clip) => self.client.sound().message(ID, Message::Play(clip)),
             // Put into the folder by hand, or damaged since.
-            Err(e) => self.client.notify(format!("{file}: {e}")),
+            Err(e) => self.client.ui().notify(format!("{file}: {e}")),
         }
     }
 
@@ -79,7 +81,7 @@ impl Page {
         });
         let failed: Vec<_> = failed.collect();
         if !failed.is_empty() {
-            self.client.notify(failed.join("\n"));
+            self.client.ui().notify(failed.join("\n"));
         }
         self.files = files::list(&self.folder);
     }
@@ -89,36 +91,37 @@ impl Page {
             return self.removing = Some(file.to_owned());
         }
         if let Err(e) = std::fs::remove_file(self.folder.join(file)) {
-            self.client.notify(format!("{file}: {e}"));
+            self.client.ui().notify(format!("{file}: {e}"));
         }
         self.files = files::list(&self.folder);
     }
 }
 
-impl ui::Ui for Page {
-    fn view(&mut self, app: &App) -> Vec<Part> {
-        let open = app.page.as_deref() == Some(PAGE);
-        let mut parts = vec![Part::page(PAGE, "Саундпад", self.page(app))];
-        if app.node(ID).is_some_and(|n| n.on) {
+impl Plugin for Page {
+    fn view(&mut self) -> Vec<Part> {
+        let state = self.client.state();
+        let open = state.page.as_deref() == Some(PAGE);
+        let mut parts = vec![Part::page(PAGE, "Саундпад", self.page(&state))];
+        if state.node(ID).is_some_and(|n| n.on) {
             parts.push(Part::after(Region::Switches, icon_button("open", "music", "Саундпад").chosen(open)));
         }
         parts
     }
 
-    fn input(&mut self, id: &str, input: Input, app: &App) {
+    fn input(&mut self, id: &str, input: Input) {
         match (id.split_once(':').unwrap_or((id, "")), input) {
-            (("open", _), _) if app.page.is_some() => self.client.close(),
+            (("open", _), _) if self.client.state().page.is_some() => self.client.ui().close(),
             (("open", _), _) => {
                 self.removing = None;
                 self.files = files::list(&self.folder);
-                self.client.open(PAGE);
+                self.client.ui().open(PAGE);
             }
             (("play", file), _) => self.play(file),
             (("remove", file), _) => self.remove(file),
             (("add", _), Input::Files(new)) => self.add(&new),
-            (("add", _), _) => self.client.choose_files("add", "Добавить"),
-            (("stop", _), _) => self.client.message(ID, Message::Stop),
-            ((param, _), Input::Value(value)) => self.client.configure(ID, param, value),
+            (("add", _), _) => self.client.ui().choose_files("add", "Добавить"),
+            (("stop", _), _) => self.client.sound().message(ID, Message::Stop),
+            ((param, _), Input::Value(value)) => self.client.sound().configure(ID, param, value),
             _ => {}
         }
     }
@@ -128,8 +131,11 @@ impl ui::Ui for Page {
 mod tests {
     use std::sync::mpsc;
 
+    use sleep_plugin::Action;
     use sleep_plugin::events::Listener;
-    use sleep_plugin::ui::{Action, Node, What};
+    use sleep_plugin::state::Node;
+    use sleep_plugin::ui::What;
+    use sleep_plugin::{sound, ui};
 
     use super::*;
 
@@ -141,17 +147,23 @@ mod tests {
         std::fs::write(&file, clip::tests::wav(48_000, 1, 0.1)).unwrap();
         let (tx, actions) = mpsc::channel();
         let listener = Listener::new(move |a| drop(tx.send(a)));
-        let client = Client::new(listener.events());
-        let mut page = open(Setup { directory: root.clone(), data: root.join("data"), client }).unwrap();
+        let client = Client::new(listener.events(), root.clone(), root.join("data"));
+        let mut page = Page::new(client.clone());
 
         let node = |on| Node { id: ID.into(), on, values: [("volume".into(), 70.0)].into() };
-        let mut app = App { room: Some(1), connected: true, nodes: vec![node(true)], ..App::default() };
-        page.input("open", Input::Click, &app);
-        assert!(matches!(actions.try_recv(), Ok(Action::Open(p)) if p == PAGE));
-        page.input("add", Input::Files(vec![file.clone(), root.join("Нет.wav")]), &app);
-        assert!(matches!(actions.try_recv(), Ok(Action::Notify(e)) if e.contains("Нет.wav") && !e.contains("Гонг")));
+        let show = |on| {
+            let state = State { room: Some(1), connected: true, nodes: vec![node(on)], ..State::default() };
+            client.set_state(state.into());
+        };
+        show(true);
+        page.input("open", Input::Click);
+        assert!(matches!(actions.try_recv(), Ok(Action::Ui(ui::Action::Open(p))) if p == PAGE));
+        page.input("add", Input::Files(vec![file.clone(), root.join("Нет.wav")]));
+        assert!(
+            matches!(actions.try_recv(), Ok(Action::Ui(ui::Action::Notify(e))) if e.contains("Нет.wav") && !e.contains("Гонг"))
+        );
 
-        let parts = page.view(&app);
+        let parts = page.view();
         assert_eq!((parts.len(), parts[0].view.find(|t| t == "Гонг")), (2, Some("play:Гонг.wav")));
         let volume = |parts: &[Part]| {
             let mut found = None;
@@ -163,18 +175,20 @@ mod tests {
             found
         };
         assert_eq!(volume(&parts), Some(70.0));
-        page.input("play:Гонг.wav", Input::Click, &app);
-        let Ok(Action::Message { node: to, message }) = actions.try_recv() else { panic!("no sound") };
+        page.input("play:Гонг.wav", Input::Click);
+        let Ok(Action::Sound(sound::Action::Message { node: to, message })) = actions.try_recv() else {
+            panic!("no sound")
+        };
         assert!(to == ID && matches!(*message.downcast().unwrap(), Message::Play(clip) if !clip.is_empty()));
 
-        page.input("remove:Гонг.wav", Input::Click, &app);
-        assert!(page.view(&app)[0].view.find(|t| t == "Гонг").is_some());
-        page.input("remove:Гонг.wav", Input::Click, &app);
-        assert!(page.view(&app)[0].view.find(|t| t == "Гонг").is_none());
+        page.input("remove:Гонг.wav", Input::Click);
+        assert!(page.view()[0].view.find(|t| t == "Гонг").is_some());
+        page.input("remove:Гонг.wav", Input::Click);
+        assert!(page.view()[0].view.find(|t| t == "Гонг").is_none());
 
         // Without the node there is nothing to open.
-        app.nodes = vec![node(false)];
-        assert_eq!(page.view(&app).len(), 1);
+        show(false);
+        assert_eq!(page.view().len(), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
