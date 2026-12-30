@@ -11,7 +11,7 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 
 use libloading::{Library, Symbol};
-use sleep_plugin::{Block, CHUNK, Control, Node, Param, Place, Plugin, SAMPLE_RATE};
+use sleep_plugin::{Block, CHUNK, Control, MONO, Node, Param, Plugin, SAMPLE_RATE};
 
 const LIBRARY: &str = if cfg!(target_os = "macos") {
     "lib/libgiga-edge-enhance.dylib"
@@ -28,26 +28,24 @@ sleep_plugin::export! {
             id: "giga_edge",
             name: "GigaEdge Enhance",
             about: "Нейросетевое подавление шума, задержка 36 мс",
-            place: Place::BeforeGate,
-            max_channels: 1,
-            on_by_default: None,
+            inputs: MONO,
+            outputs: MONO,
             params: &[],
-            create: |directory| Ok(Box::new(Denoiser::new(directory)?)),
+            create: |directory, _| Ok(Box::new(Denoiser::new(directory)?)),
         },
         Plugin {
             id: "loudness",
             name: "Громкость (GigaEdge)",
             about: "Выравнивает громкость голоса",
-            place: Place::Anywhere,
-            max_channels: 1,
-            on_by_default: None,
+            inputs: MONO,
+            outputs: MONO,
             params: &[Param {
                 id: "target",
                 name: "Целевая громкость",
                 initial: -15.0,
                 control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "дБ" },
             }],
-            create: |directory| Ok(Box::new(Loudness::new(directory, -15.0)?)),
+            create: |directory, _| Ok(Box::new(Loudness::new(directory, -15.0)?)),
         },
     ],
 }
@@ -202,9 +200,8 @@ impl Denoiser {
 }
 
 impl Node for Denoiser {
-    fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        let samples = &mut block.samples[0];
-        self.input.extend_from_slice(samples);
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        self.input.extend_from_slice(&block.inputs[0]);
         while self.input.len() >= self.hop {
             // SAFETY: both handles are alive, and the sizes match the buffers.
             collect(&self.input[..self.hop], &mut self.output, |data, len, out, out_len| unsafe {
@@ -214,10 +211,8 @@ impl Node for Denoiser {
         }
         // Silence until the model has a chunk ready. This happens only at the
         // start and settles the delay.
-        if self.output.len() < CHUNK {
-            samples.fill(0.0);
-        } else {
-            samples.iter_mut().zip(self.output.drain(..CHUNK)).for_each(|(s, o)| *s = o);
+        if self.output.len() >= CHUNK {
+            block.outputs[0].iter_mut().zip(self.output.drain(..CHUNK)).for_each(|(s, o)| *s = o);
         }
         Ok(())
     }
@@ -268,16 +263,13 @@ impl Node for Loudness {
         }
     }
 
-    fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        let samples = &mut block.samples[0];
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         // SAFETY: the handle is alive, and the size matches the buffer.
-        collect(samples, &mut self.output, |data, len, out, out_len| unsafe {
+        collect(&block.inputs[0], &mut self.output, |data, len, out, out_len| unsafe {
             (self.leveller.process)(self.leveller.handle, data, len, out, out_len)
         })?;
-        if self.output.len() < CHUNK {
-            samples.fill(0.0);
-        } else {
-            samples.iter_mut().zip(self.output.drain(..CHUNK)).for_each(|(s, o)| *s = o);
+        if self.output.len() >= CHUNK {
+            block.outputs[0].iter_mut().zip(self.output.drain(..CHUNK)).for_each(|(s, o)| *s = o);
         }
         Ok(())
     }
@@ -394,13 +386,15 @@ mod tests {
         let (mut out, mut total, mut worst) = (vec![], Duration::ZERO, Duration::ZERO);
         let chunks = seconds * 100;
         for c in 0..chunks {
-            let mut block = Block::mono(std::array::from_fn(|i| signal(c * CHUNK + i)), 1.0);
+            let input = [std::array::from_fn(|i| signal(c * CHUNK + i))];
+            let mut output = [[0.0; CHUNK]];
+            let mut block = Block { inputs: &input, outputs: &mut output, speech: 1.0 };
             let start = Instant::now();
             node.process(&mut block).unwrap();
             let took = start.elapsed();
             total += took;
             worst = worst.max(took);
-            out.extend(block.samples[0]);
+            out.extend(output[0]);
         }
         (out, total / chunks as u32, worst)
     }

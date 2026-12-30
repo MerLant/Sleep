@@ -1,8 +1,9 @@
 //! Voice pipeline: microphone → echo cancellation → nodes → Opus, and
 //! Opus → jitter buffer → nodes → mix → speakers. The nodes are the user's
-//! choice, see [`extensions`]; every received voice has its own.
+//! choice, see [`extensions`], and wired up as they like, all in one [`graph`]; every
+//! received voice has its own.
 //!
-//! Clips that nodes put beside the microphone are a track of their own, so that
+//! Clips that nodes play beside the microphone are a track of their own, so that
 //! every listener can set their volume apart from the voice.
 //!
 //! The sound of a shared screen goes its own way, in stereo and without nodes: it
@@ -11,11 +12,14 @@
 //! Device callbacks only move samples through lock-free rings. All processing
 //! happens on one worker thread, which owns every codec and buffer.
 
+mod delay;
 mod device;
 mod dsp;
 mod engine;
 mod extension;
+pub mod graph;
 mod jitter;
+mod meter;
 mod nodes;
 mod pipeline;
 mod plugin;
@@ -23,11 +27,15 @@ mod screen;
 #[cfg(test)]
 mod testing;
 
+pub use delay::Delay;
 pub use device::{input_devices, output_devices};
-pub use engine::{AudioEngine, AudioEvent, Gains, Nodes, Settings};
-pub use extension::{Active, CLARITY, Extension, GATE, RNNOISE, Values, add_nodes, extensions};
+pub use engine::{AudioEngine, AudioEvent, Check, Gains, Nodes, Settings};
+pub use extension::{CLARITY, Extension, RNNOISE, Values, add_nodes, extensions};
+pub use graph::Track;
+pub use meter::{Meters, NodeMeter, Timing};
+pub use pipeline::Health;
 pub use screen::ScreenEncoder;
-pub use sleep_plugin::{Control, Param, Place, Track};
+pub use sleep_plugin::{Control, MONO, Param};
 
 /// Everything between the device layer and the codec is at 48 kHz.
 pub const SAMPLE_RATE: u32 = sleep_plugin::SAMPLE_RATE;

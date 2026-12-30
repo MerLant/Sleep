@@ -31,32 +31,9 @@ impl RnNoise {
 }
 
 impl Node for RnNoise {
-    fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        self.run(&block.samples[0]);
-        block.samples[0] = self.output;
-        Ok(())
-    }
-}
-
-/// Sends only speech: opens at once, closes after a hangover so word endings
-/// are not clipped.
-#[derive(Default)]
-pub struct Gate {
-    hold: u32,
-}
-
-impl Gate {
-    const OPEN_AT: f32 = 0.6;
-    /// 300 ms of blocks.
-    const HANGOVER: u32 = 30;
-}
-
-impl Node for Gate {
-    fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        self.hold = if block.speech >= Self::OPEN_AT { Self::HANGOVER } else { self.hold.saturating_sub(1) };
-        if self.hold == 0 {
-            block.flags &= !Block::ACTIVE;
-        }
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        self.run(&block.inputs[0]);
+        block.outputs[0] = self.output;
         Ok(())
     }
 }
@@ -84,8 +61,8 @@ impl Node for Clarity {
         self.filters.iter_mut().zip(&tuned).for_each(|(f, t)| f.retune(t));
     }
 
-    fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        for s in &mut block.samples[0] {
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        for s in block.through() {
             *s = self.filters.iter_mut().fold(f64::from(*s), |x, f| f.run(x)) as f32;
         }
         Ok(())
@@ -95,20 +72,7 @@ impl Node for Clarity {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn gate_holds_then_closes() {
-        let mut gate = Gate::default();
-        let mut open = |speech| {
-            let mut block = Block::mono([0.0; CHUNK], speech);
-            gate.process(&mut block).unwrap();
-            block.has(Block::ACTIVE)
-        };
-        assert!(!open(0.1));
-        assert!(open(0.9));
-        let held = (0..100).take_while(|_| open(0.0)).count();
-        assert_eq!(held as u32, Gate::HANGOVER - 1);
-    }
+    use crate::testing::run;
 
     #[test]
     fn clarity_removes_rumble_and_lifts_consonants() {
@@ -118,9 +82,8 @@ mod tests {
             let mut peak = 0.0f32;
             for b in 0..50 {
                 let turn = |n: usize| ((b * CHUNK + n) as f32 * hz / 48_000.0).fract() * std::f32::consts::TAU;
-                let mut block = Block::mono(std::array::from_fn(|n| turn(n).sin() * 0.1), 1.0);
-                clarity.process(&mut block).unwrap();
-                peak = block.samples[0].iter().fold(0.0, |m, s| m.max(s.abs()));
+                let input = std::array::from_fn(|n| turn(n).sin() * 0.1);
+                peak = run(&mut clarity, &input).iter().fold(0.0, |m, s| m.max(s.abs()));
             }
             let out = 20.0 * (peak / 0.1).log10();
             assert!((out - expected).abs() < 1.0, "{hz} Hz: {out} dB");

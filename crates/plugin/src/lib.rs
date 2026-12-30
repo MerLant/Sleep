@@ -1,5 +1,6 @@
-//! The one interface for everything that changes sound: between the microphone
-//! and its encoder, and between a received voice and the speakers.
+//! The one interface for everything that has to do with sound. A node takes sound at its
+//! inputs and leaves sound at its outputs; whether that is the user's voice or somebody
+//! else's is up to the user, who wires all nodes up as they like.
 //!
 //! The client's own nodes implement [`Node`]; so do those of plugins, which are
 //! libraries that say what they have with [`export!`]. Plugins that show screens
@@ -33,55 +34,34 @@ pub const PLUGIN_FILE: &str = if cfg!(target_os = "macos") {
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Samples in a block: 10 ms.
 pub const CHUNK: usize = 480;
-pub const MAX_CHANNELS: usize = 2;
+/// Of inputs, and of outputs.
+pub const MAX_PORTS: usize = 8;
 
-/// 10 ms of a track, the microphone or a received voice. Channels are kept
-/// apart, not interleaved; beyond `channels` they mean nothing.
-#[derive(Clone)]
-pub struct Block {
-    /// Changed in place, nominally -1 to 1.
-    pub samples: [[f32; CHUNK]; MAX_CHANNELS],
-    /// Sound for the others that is not the track itself, such as a clip: add to it,
-    /// and set the sounds flag. It is sent beside the voice, no other node changes
-    /// it, and every listener sets its volume apart. Microphone only.
-    pub sounds: [[f32; CHUNK]; MAX_CHANNELS],
-    /// Sound for the user's own speakers: add to it, and set the monitor flag.
-    pub monitor: [[f32; CHUNK]; MAX_CHANNELS],
-    /// 1 or 2, never more than the plugin's `max_channels`. Not for nodes to
-    /// change.
-    pub channels: u32,
-    /// Probability that somebody speaks in this track, 0 to 1.
+/// 10 ms of sound, nominally -1 to 1. Mono: a node for stereo has two inputs and two
+/// outputs.
+pub type Samples = [f32; CHUNK];
+
+/// Names of [ports](Plugin::inputs). Every port carries one channel.
+pub type Ports = &'static [&'static str];
+pub const MONO: Ports = &["моно"];
+pub const STEREO: Ports = &["Л", "П"];
+
+/// What a node works on: 10 ms at each of its inputs and outputs.
+pub struct Block<'a> {
+    /// As many as [`Plugin::inputs`]. What several wires bring is added up; silence if
+    /// there is none.
+    pub inputs: &'a [Samples],
+    /// As many as [`Plugin::outputs`]. Silent until the node writes to them.
+    pub outputs: &'a mut [Samples],
+    /// Probability that somebody speaks, 0 to 1.
     pub speech: f32,
-    /// Active, monitor, sounds. They matter for the microphone only; a received
-    /// voice is just played.
-    pub flags: u32,
 }
 
-impl Block {
-    /// `samples` will be sent. The gate clears it while nobody speaks. A node
-    /// that sets it where it was clear must overwrite `samples`: they still
-    /// hold what the gate stopped.
-    pub const ACTIVE: u32 = 1;
-    /// `monitor` holds something.
-    pub const MONITOR: u32 = 2;
-    /// `sounds` holds something, and will be sent.
-    pub const SOUNDS: u32 = 4;
-
-    /// A block as it leaves a microphone.
-    pub fn mono(samples: [f32; CHUNK], speech: f32) -> Self {
-        let silence = [0.0; CHUNK];
-        Self {
-            samples: [samples, silence],
-            sounds: [silence; 2],
-            monitor: [silence; 2],
-            channels: 1,
-            speech,
-            flags: Self::ACTIVE,
-        }
-    }
-
-    pub fn has(&self, flag: u32) -> bool {
-        self.flags & flag != 0
+impl Block<'_> {
+    /// Copies the first input to the first output, for nodes that change it in place.
+    pub fn through(&mut self) -> &mut Samples {
+        self.outputs[0] = self.inputs[0];
+        &mut self.outputs[0]
     }
 }
 
@@ -92,8 +72,9 @@ pub enum Event {
     Stop,
 }
 
-/// Handles one track. Every track has a node of its own, and several may exist
-/// at once: signal state belongs in the node, never in a `static`.
+/// Handles the sound of one [`Source`]. Voices are not mixed before they get here: a node
+/// that is wired to several people exists once for each of them. So signal state belongs
+/// in the node, never in a `static`.
 pub trait Node: Send {
     /// All parameter values in declared order. First called before `process`.
     fn configure(&mut self, _values: &[f32]) {}
@@ -101,28 +82,19 @@ pub trait Node: Send {
     fn event(&mut self, _event: Event) {}
     /// Runs on the audio thread and must take far less than 10 ms. After an
     /// error the node is switched off.
-    fn process(&mut self, block: &mut Block) -> Result<(), String>;
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String>;
 }
 
-/// The kinds of sound that have a chain of nodes.
+/// Whose sound a node gets. Most nodes do not care; a transcript does. Ids are those of
+/// [`ui::Person`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Track {
-    /// The user's microphone, on its way to the others.
+pub enum Source {
+    /// The user, and nodes without an input.
     Microphone,
-    /// The others, on their way to the speakers. One list for all, but every
-    /// voice has nodes of its own.
-    Voices,
-}
-
-/// Where a node usually belongs. The user may still move it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Place {
-    Anywhere,
-    BeforeGate,
-    /// For nodes that bring [sounds](Block::sounds) of their own: neither the gate nor
-    /// the order matters to them. They are offered for the microphone only, not for
-    /// received voices.
-    Beside,
+    /// The voice of somebody else.
+    Voice(i64),
+    /// What somebody else plays beside their voice.
+    Sounds(i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,6 +129,8 @@ impl Param {
     }
 }
 
+pub type Create = fn(&Path, Source) -> Result<Box<dyn Node>, String>;
+
 /// A kind of node that a plugin offers; see [`export!`].
 pub struct Plugin {
     /// Unique among all plugins; never changes. Lower-case Latin letters,
@@ -164,12 +138,18 @@ pub struct Plugin {
     pub id: &'static str,
     pub name: &'static str,
     pub about: &'static str,
-    pub place: Place,
-    /// 1 or 2. The node is left out of tracks with more channels.
-    pub max_channels: u32,
-    /// Where the node runs as soon as the user allows the plugin.
-    pub on_by_default: Option<Track>,
+    /// Its inputs and outputs: [`MONO`], [`STEREO`], or names of your own, short ones, as
+    /// the user reads them next to the wires. How many there are is all the client needs to
+    /// know: with one of each, a node changes what goes through it; without an input it brings
+    /// sound of its own; without an output it only listens, and cannot change anything.
+    /// Up to [`MAX_PORTS`] each, and not none at all. While a node is off or loads, every input
+    /// goes to the output with the same number.
+    ///
+    /// The user puts nodes where they want them. Only those without an input are wired up
+    /// at once, to the room and to the speakers.
+    pub inputs: Ports,
+    pub outputs: Ports,
     pub params: &'static [Param],
     /// Gets the plugin's folder. Runs on a thread of its own, may be slow.
-    pub create: fn(&Path) -> Result<Box<dyn Node>, String>,
+    pub create: Create,
 }

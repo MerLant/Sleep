@@ -188,7 +188,7 @@ pub fn start(settings: &mut Settings) -> Vec<String> {
             notices.push(format!("Плагин «{name}» не загрузился: {e}"));
         }
     }
-    settings.complete_extensions();
+    settings.complete_nodes();
     notices
 }
 

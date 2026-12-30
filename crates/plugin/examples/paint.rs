@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use sleep_plugin::Track;
 use sleep_plugin::ui::{
     App, Client, Color, Image, Input, Look, Part, Pointer, Region, Setup, Shape, Ui, View, button, canvas, column,
     field, icon_button, image, note, row, section, slider, space, text,
@@ -109,7 +108,7 @@ impl Ui for Paint {
             (Region::Field, "Field"),
             (Region::Screen, "Screen"),
             (Region::Settings, "Settings"),
-            (Region::Node(Track::Microphone, "rn_noise".into()), "Node"),
+            (Region::Node("rn_noise".into()), "Node"),
         ];
         parts.extend(regions.map(|(region, name)| Part::after(region, row([mark(name)]))));
         parts.extend(app.rooms.iter().map(|r| Part::after(Region::Room(r.id), row([mark("Room")]))));

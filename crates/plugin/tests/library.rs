@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use sleep_plugin::events::Listener;
 use sleep_plugin::ui::{App, Client, Input, Place, Setup};
-use sleep_plugin::{Block, CHUNK, PLUGIN_FILE, loader};
+use sleep_plugin::{Block, CHUNK, MONO, PLUGIN_FILE, Source, loader};
 
 /// Cargo builds the examples together with the tests.
 fn example(name: &str) -> PathBuf {
@@ -51,12 +51,14 @@ fn a_library_is_loaded_and_its_panics_stay_inside() {
     assert!(std::fs::remove_dir_all(&dir).is_ok() || cfg!(windows));
 
     let [gain] = plugin.exports.nodes else { panic!("one node") };
+    assert_eq!((gain.inputs, gain.outputs), (MONO, MONO));
     assert_eq!((gain.name, gain.params[0].id), ("Усиление", "gain"));
-    let mut node = plugin.run(|| (gain.create)(Path::new("/"))).unwrap();
+    let mut node = plugin.run(|| (gain.create)(Path::new("/"), Source::Microphone)).unwrap();
     node.configure(&[6.0]);
-    let mut block = Block::mono([0.1; CHUNK], 0.0);
+    let mut output = [[0.0; CHUNK]];
+    let mut block = Block { inputs: &[[0.1; CHUNK]], outputs: &mut output, speech: 0.0 };
     node.process(&mut block).unwrap();
-    assert!(block.samples[0].iter().all(|s| (s - 0.19953).abs() < 1e-4));
+    assert!(block.outputs[0].iter().all(|s| (s - 0.19953).abs() < 1e-4));
 
     // It relies on getting a value. Its panic is not one of ours: outside of
     // `run` it would abort the process.

@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::Track;
+use sleep_media_audio::{AudioEngine, Check, Meters};
 use sleep_media_core::{PeerEvent, local_ip_towards};
 use sleep_media_video::{Picture, Shown, Sounds, Stream, Viewer};
 use sleep_protocol::*;
@@ -24,7 +24,7 @@ use url::Url;
 
 use crate::plugin_ui::UiEvent;
 use crate::settings::{self, Heard, Settings};
-use crate::voice::Voice;
+use crate::voice::{Voice, alone};
 
 pub struct Credentials {
     pub server: String,
@@ -63,6 +63,11 @@ pub enum Command {
         muted: bool,
         deafened: bool,
     },
+    /// Whether the user looks at the nodes, and whether they listen to themself.
+    Look {
+        metered: bool,
+        check: Option<Check>,
+    },
     ListDevices,
     /// While something is shown, this takes its place.
     Share(Option<Stream>),
@@ -70,7 +75,7 @@ pub enum Command {
     ShareSounds(Sounds),
     /// The viewer is part of the window, if that can show it.
     Watch(Option<(UserId, Viewer)>),
-    Configure(Settings),
+    Configure(Box<Settings>),
     /// From a plugin to its node for the microphone.
     Message {
         node: String,
@@ -113,6 +118,8 @@ pub enum Update {
     Drawn(UserId, (u32, u32)),
     Invite(String),
     Notice(String),
+    /// Of the nodes, while the user looks at them.
+    Meters(Meters),
 }
 
 /// The newest picture of a viewer that does not draw by itself. The UI takes it;
@@ -297,6 +304,10 @@ struct Actor {
     settings: Settings,
     muted: bool,
     deafened: bool,
+    metered: bool,
+    check: Option<Check>,
+    /// Runs for the check while there is no `voice`.
+    alone: Option<AudioEngine>,
     updates: UnboundedSender<Update>,
     internal: UnboundedSender<Internal>,
     inbox: Option<UnboundedReceiver<Internal>>,
@@ -319,6 +330,9 @@ impl Actor {
             settings,
             muted: false,
             deafened: false,
+            metered: false,
+            check: None,
+            alone: None,
             updates,
             internal,
             inbox: Some(inbox),
@@ -445,6 +459,14 @@ impl Actor {
                 self.apply_audio();
                 self.announce();
             }
+            Command::Look { metered, check } => {
+                let quiet = self.check.is_some() != check.is_some();
+                (self.metered, self.check) = (metered, check);
+                self.apply_audio();
+                if quiet {
+                    self.announce();
+                }
+            }
             Command::ListDevices => {
                 let updates = self.updates.clone();
                 tokio::task::spawn_blocking(move || {
@@ -460,7 +482,7 @@ impl Actor {
             }
             Command::Watch(viewer) => self.watch(viewer),
             Command::Configure(settings) => {
-                self.settings = settings;
+                self.settings = *settings;
                 let forbidden = |p: &str| !self.settings.plugins.iter().any(|allowed| allowed == p);
                 let sharing = self.voice.as_ref().and_then(Voice::share_plugin).is_some_and(forbidden);
                 let watching = self.voice.as_ref().and_then(Voice::watch_plugin).is_some_and(forbidden);
@@ -639,6 +661,8 @@ impl Actor {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();
+        // Two engines would fight for the devices.
+        self.alone = None;
         let started = server.and_then(|server| {
             Voice::start(server, channel, self.audio_settings(), self.updates.clone(), me, move |event| {
                 drop(internal.send(Internal::Peer { generation, event }))
@@ -655,6 +679,7 @@ impl Actor {
                 self.wanted = None;
                 self.update(Update::Voice(None));
                 self.notice(format!("Не удалось войти в канал: {e:#}"));
+                self.apply_audio();
             }
         }
     }
@@ -665,6 +690,7 @@ impl Actor {
             self.update(Update::Sharing(false));
         }
         self.update(Update::Voice(None));
+        self.apply_audio();
     }
 
     fn peer_event(&mut self, event: PeerEvent) {
@@ -710,26 +736,39 @@ impl Actor {
         sleep_media_audio::Settings {
             input: self.settings.input_device.clone(),
             output: self.settings.output_device.clone(),
-            extensions: self.settings.active_extensions(Track::Microphone),
-            voices: self.settings.active_extensions(Track::Voices),
+            graph: self.settings.running(),
+            only_speech: self.settings.only_speech,
             gains: self.settings.gains(),
             screen_gain: gain(self.voice.as_ref().and_then(Voice::watched), Heard::Screen),
             monitor_gain: gain(self.login.as_ref().and_then(|l| l.me), Heard::Sounds),
             muted: self.muted || self.deafened,
             deafened: self.deafened,
+            metered: self.metered,
+            check: self.check,
         }
     }
 
-    fn apply_audio(&self) {
+    fn apply_audio(&mut self) {
         if let Some(v) = &self.voice {
             v.configure_audio(self.audio_settings());
+        } else if self.check.is_none() || self.wanted.is_some() {
+            // On the way to a room the devices are left alone.
+            self.alone = None;
+        } else if let Some(alone) = &self.alone {
+            alone.apply(self.audio_settings());
+        } else {
+            match alone(self.audio_settings(), self.updates.clone()) {
+                Ok(engine) => self.alone = Some(engine),
+                Err(e) => self.notice(format!("Звук: {e:#}")),
+            }
         }
     }
 
     fn announce(&self) {
         if let Some(v) = &self.voice {
             self.to_server(ClientCommand::VoiceUpdate {
-                muted: self.muted || self.deafened,
+                // While they listen to themself, the others hear nothing.
+                muted: self.muted || self.deafened || self.check.is_some(),
                 deafened: self.deafened,
                 sharing: v.sharing(),
             });

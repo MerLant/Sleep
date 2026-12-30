@@ -18,6 +18,7 @@ sleep-plugin = { workspace = true, features = ["loader"] }
 sleep-plugin-kit.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 webrtc-audio-processing = { workspace = true, optional = true }

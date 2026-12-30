@@ -8,15 +8,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
-use sleep_plugin::{Block, MAX_CHANNELS};
+use sleep_plugin::Source;
 use sleep_plugin_kit::soft_clip;
 use tracing::{debug, error, warn};
 
+use crate::delay::Delays;
 use crate::device::{Input, Output, open_input, open_output};
 use crate::dsp::{EchoCanceller, Resampler};
-use crate::extension::{Active, CLARITY, GATE, RNNOISE};
+use crate::graph::{self, Graph, Track};
 use crate::jitter::{JitterBuffer, Playout};
-use crate::pipeline::{Monitor, Pipeline};
+use crate::meter::{Meter, Meters};
+use crate::pipeline::{Health, Hold, Monitor, Pipeline, audible, peak};
 use crate::{AudioError, CHUNK, FRAME, SAMPLE_RATE};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -25,6 +27,8 @@ const REOPEN_AFTER: Duration = Duration::from_secs(1);
 const VOICE_BITRATE: i32 = 48_000;
 /// Mono as well, but music.
 const SOUNDS_BITRATE: i32 = 64_000;
+/// Probability from which on it is speech.
+const SPEECH: f32 = 0.6;
 /// Longest Opus packet: 120 ms.
 const MAX_DECODED: usize = 5760;
 
@@ -32,10 +36,10 @@ const MAX_DECODED: usize = 5760;
 pub struct Settings {
     pub input: Option<String>,
     pub output: Option<String>,
-    /// The nodes from the microphone to the encoder, in this order.
-    pub extensions: Vec<Active>,
-    /// The nodes every received voice goes through.
-    pub voices: Vec<Active>,
+    /// What happens to all sound but that of screens.
+    pub graph: Graph,
+    /// The voice is sent while the user speaks. Otherwise always.
+    pub only_speech: bool,
     /// How loud everyone is. Who is missing stays as they are.
     pub gains: HashMap<i64, Gains>,
     /// The same for the watched screen,
@@ -44,23 +48,35 @@ pub struct Settings {
     pub monitor_gain: f32,
     pub muted: bool,
     pub deafened: bool,
+    /// Somebody looks at the nodes: [`AudioEvent::Meters`] are wanted.
+    pub metered: bool,
+    pub check: Option<Check>,
+}
+
+/// The user listens to themself. Nothing is sent in the meantime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Check {
+    /// After the nodes on the way to the room. Otherwise after those of a received voice
+    /// as well, as if somebody else spoke.
+    pub as_other: bool,
+    /// Otherwise it is only measured.
+    pub hear: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let chain =
-            |ids: &[&str]| ids.iter().map(|id| Active { id: (*id).into(), values: Default::default() }).collect();
-        let (extensions, voices) = (chain(&[RNNOISE, GATE]), chain(&[CLARITY]));
         Self {
             input: None,
             output: None,
-            extensions,
-            voices,
+            graph: Graph::default(),
+            only_speech: true,
             gains: HashMap::new(),
             screen_gain: 1.0,
             monitor_gain: 1.0,
             muted: false,
             deafened: false,
+            metered: false,
+            check: None,
         }
     }
 }
@@ -90,6 +106,8 @@ pub enum AudioEvent {
     DeviceError(String),
     /// A node stopped working; the signal now passes it by.
     NodeError(String),
+    /// Ten times a second for the user and for the others, if they are [wanted](Settings::metered).
+    Meters(Meters),
 }
 
 enum Control {
@@ -159,8 +177,8 @@ impl AudioEngine {
 pub struct Nodes(mpsc::Sender<Control>);
 
 impl Nodes {
-    /// Hands something to an extension of the microphone. Ignored while the
-    /// extension is off or the user is muted.
+    /// Hands something to a node on the user's side, by the id of its extension. Ignored
+    /// while it is not wired up, or the user is muted.
     pub fn message(&self, id: String, message: Box<dyn Any + Send>) {
         let _ = self.0.send(Control::Message { id, message });
     }
@@ -214,7 +232,22 @@ struct Uplink {
     /// What nodes put beside the voice.
     sounds: Outgoing,
     pipeline: Pipeline,
+    /// Open while somebody speaks, and while a clip sounds.
+    holds: [Hold; 2],
+    only_speech: bool,
+    /// What the user hears of their own nodes.
     monitor: Monitor,
+    monitored: Hold,
+    check: Option<Check>,
+    /// The nodes of a received voice, for the check.
+    echo: Option<Pipeline>,
+    /// The voice of the user, for the check.
+    own: Monitor,
+    meter: Meter,
+    /// Of the last block: how likely it was speech, and how loud the voice was before and
+    /// after `echo`.
+    speech: f32,
+    echoed: [f32; 2],
     muted: bool,
     time: u64,
     was_sending: bool,
@@ -222,42 +255,83 @@ struct Uplink {
 
 impl Uplink {
     fn new(settings: &Settings) -> Result<Self, AudioError> {
-        Ok(Self {
+        let mut new = Self {
             voice: Outgoing::new(Application::Voip, Signal::Voice, VOICE_BITRATE)?,
             sounds: Outgoing::new(Application::Audio, Signal::Music, SOUNDS_BITRATE)?,
-            pipeline: Pipeline::new(&settings.extensions),
+            pipeline: Pipeline::new(Track::Microphone, Source::Microphone, &settings.graph, settings.only_speech),
+            holds: Default::default(),
+            only_speech: settings.only_speech,
             monitor: Monitor::default(),
-            muted: settings.muted,
+            monitored: Hold::default(),
+            check: None,
+            echo: None,
+            own: Monitor::default(),
+            meter: Meter::new(Track::Microphone),
+            speech: 0.0,
+            echoed: [0.0; 2],
+            muted: false,
             time: 0,
             was_sending: false,
-        })
+        };
+        new.configure(settings);
+        Ok(new)
     }
 
     fn configure(&mut self, settings: &Settings) {
-        self.muted = settings.muted;
-        self.pipeline.configure(&settings.extensions);
-        if self.muted {
-            self.stop();
+        self.only_speech = settings.only_speech;
+        self.pipeline.configure(&settings.graph, settings.only_speech);
+        self.pipeline.probing = settings.metered;
+        if settings.check != self.check {
+            self.check = settings.check;
+            self.own = Monitor::default();
         }
-    }
-
-    fn stop(&mut self) {
-        self.pipeline.stop();
-        self.monitor = Monitor::default();
+        if self.check.is_some_and(|c| c.as_other) {
+            let new = || Pipeline::new(Track::Voices, Source::Microphone, &settings.graph, false);
+            let echo = self.echo.get_or_insert_with(new);
+            echo.configure(&settings.graph, false);
+            echo.probing = settings.metered;
+        } else {
+            self.echo = None;
+        }
+        // Not with every change, or a clip would end when the user moves a slider.
+        if settings.muted && !self.muted {
+            self.pipeline.stop();
+            self.monitor = Monitor::default();
+        }
+        self.muted = settings.muted;
     }
 
     /// Processes one 10 ms chunk; every second call may emit packets.
     fn push(&mut self, chunk: &[f32; CHUNK], emit: &mut dyn FnMut(AudioEvent)) {
-        let block = self.pipeline.process(chunk, |e| emit(AudioEvent::NodeError(e)));
-        self.monitor.push(&block);
-        self.voice.push(&block.samples[0], block.has(Block::ACTIVE));
+        let out = self.pipeline.process(chunk, |e| emit(AudioEvent::NodeError(e)));
+        self.speech = out.speech;
+        let monitored = self.monitored.open(audible(&out.speakers));
+        self.monitor.push(monitored.then_some(&out.speakers));
+        let (voice, sounds) = (&out.voice, &out.sounds);
+        let [speaking, sounding] = &mut self.holds;
+        let speaks = speaking.open(out.speech >= SPEECH) || !self.only_speech;
+        let speaks = speaks && self.pipeline.has_voice();
+        let sounding = sounding.open(audible(sounds));
+        self.listen(if speaks { *voice } else { [0.0; CHUNK] }, emit);
+        if self.pipeline.probing {
+            let voice = if speaks { peak(voice) } else { 0.0 };
+            let levels = [
+                (graph::MICROPHONE, peak(chunk)),
+                (graph::VOICE, voice),
+                (graph::SOUNDS, peak(sounds)),
+                (graph::SPEAKERS, peak(&out.speakers)),
+            ];
+            levels.into_iter().for_each(|(at, peak)| self.meter.level(at, peak));
+        }
+        self.voice.push(voice, speaks);
         // Several clips at once may be too loud together.
-        self.sounds.push(&block.sounds[0].map(soft_clip), block.has(Block::SOUNDS));
+        self.sounds.push(&sounds.map(soft_clip), sounding);
         if self.voice.frame.len() < FRAME {
             return;
         }
         // Muting is decided here, where no node can get around it.
-        let (voice, sounds) = (self.voice.packet(self.muted), self.sounds.packet(self.muted));
+        let muted = self.muted || self.check.is_some();
+        let (voice, sounds) = (self.voice.packet(muted), self.sounds.packet(muted));
         let sending = voice.is_some() || sounds.is_some();
         if sending != self.was_sending {
             self.was_sending = sending;
@@ -271,6 +345,17 @@ impl Uplink {
         }
         // The clock runs through silence, so receivers see pauses as pauses.
         self.time += FRAME as u64;
+    }
+
+    /// Lets the user hear what would be sent.
+    fn listen(&mut self, mut voice: [f32; CHUNK], emit: &mut dyn FnMut(AudioEvent)) {
+        let Some(check) = self.check else { return };
+        if let Some(echo) = &mut self.echo {
+            let before = peak(&voice);
+            voice = echo.process(&voice, |e| emit(AudioEvent::NodeError(e))).speakers;
+            self.echoed = [before, peak(&voice)];
+        }
+        self.own.push(check.hear.then_some(&voice));
     }
 }
 
@@ -316,7 +401,7 @@ impl<const N: usize> Playback<N> {
     /// The next 10 ms.
     fn next(&mut self) -> [[f32; CHUNK]; N] {
         if self.pcm[0].len() < CHUNK {
-            let mut buf = [0.0f32; MAX_DECODED * MAX_CHANNELS];
+            let mut buf = [0.0f32; MAX_DECODED * 2];
             let playout = self.jitter.pop();
             self.active = playout != Playout::Silence;
             let decoded = match playout {
@@ -342,46 +427,79 @@ impl<const N: usize> Playback<N> {
     }
 }
 
-/// One remote participant: the voice, and the clips beside it, which are played as
-/// they are.
-struct Voice {
+/// One of the two things a remote participant sends, and the nodes it goes through.
+struct Part {
     playback: Playback<1>,
-    sounds: Playback<1>,
-    faders: [Fader; 2],
+    fader: Fader,
     pipeline: Pipeline,
-    /// Blocks since the voice was last heard.
+    /// Blocks since it was last heard.
     idle: u32,
+    /// How loud the last block was before and after the nodes, and whether it was speech.
+    heard: [f32; 2],
+    likely: f32,
+}
+
+impl Part {
+    /// Silence that still goes through the nodes, for what they hold back: 500 ms.
+    const TAIL: u32 = 50;
+
+    fn new(track: Track, source: Source, graph: &Graph, probing: bool) -> Result<Self, AudioError> {
+        let mut pipeline = Pipeline::new(track, source, graph, false);
+        pipeline.probing = probing;
+        Ok(Self {
+            playback: Playback::new()?,
+            fader: Fader::default(),
+            pipeline,
+            idle: Self::TAIL,
+            heard: [0.0; 2],
+            likely: 0.0,
+        })
+    }
+
+    fn mix_into(&mut self, mix: &mut [f32; CHUNK], gain: f32, failed: impl FnMut(String)) {
+        let [chunk] = self.playback.next();
+        self.idle = if self.playback.active { 0 } else { self.idle.saturating_add(1) };
+        if self.idle <= Self::TAIL {
+            let out = self.pipeline.process(&chunk, failed);
+            self.heard = [chunk, out.speakers].map(|s| peak(&s));
+            self.likely = out.speech;
+            self.fader.add(mix, &out.speakers, gain);
+        }
+    }
+}
+
+/// One remote participant: the voice, and the clips beside it.
+struct Voice {
+    voice: Part,
+    sounds: Part,
     /// Either of the two is heard.
     speaking: bool,
 }
 
 impl Voice {
-    /// Silence that still goes through the nodes, for what they hold back: 500 ms.
-    const TAIL: u32 = 50;
-
-    fn new(nodes: &[Active]) -> Result<Self, AudioError> {
+    fn new(id: i64, graph: &Graph, probing: bool) -> Result<Self, AudioError> {
         Ok(Self {
-            playback: Playback::new()?,
-            sounds: Playback::new()?,
-            faders: Default::default(),
-            pipeline: Pipeline::new(nodes),
-            idle: Self::TAIL,
+            voice: Part::new(Track::Voices, Source::Voice(id), graph, probing)?,
+            sounds: Part::new(Track::Sounds, Source::Sounds(id), graph, probing)?,
             speaking: false,
         })
     }
 
     /// Adds the next 10 ms to `mix`; returns true if `speaking` changed.
-    fn mix_into(&mut self, mix: &mut [f32; CHUNK], gains: Gains, failed: impl FnMut(String)) -> bool {
-        let ([chunk], [sounds]) = (self.playback.next(), self.sounds.next());
-        let [voice_fader, sounds_fader] = &mut self.faders;
-        self.idle = if self.playback.active { 0 } else { self.idle.saturating_add(1) };
-        if self.idle <= Self::TAIL {
-            let block = self.pipeline.process(&chunk, failed);
-            voice_fader.add(mix, &block.samples[0], gains.voice);
-        }
-        sounds_fader.add(mix, &sounds, gains.sounds);
-        let speaking = self.playback.active || self.sounds.active;
+    fn mix_into(&mut self, mix: &mut [f32; CHUNK], gains: Gains, mut failed: impl FnMut(String)) -> bool {
+        self.voice.mix_into(mix, gains.voice, &mut failed);
+        self.sounds.mix_into(mix, gains.sounds, &mut failed);
+        let speaking = self.voice.playback.active || self.sounds.playback.active;
         std::mem::replace(&mut self.speaking, speaking) != speaking
+    }
+}
+
+/// What went into the nodes, and what came out.
+fn follow(delays: &Delays, track: Track, pipeline: &Pipeline, speech: f32) {
+    for (id, extension, health, probe) in pipeline.probes() {
+        if health == Health::Running && !extension.inputs.is_empty() && !extension.outputs.is_empty() {
+            delays.heard((track, id.clone()), probe.heard, speech);
+        }
     }
 }
 
@@ -406,6 +524,11 @@ struct Worker {
     screen: Option<Playback<2>>,
     screen_fader: Fader,
     monitor_fader: Fader,
+    /// While somebody looks at the nodes.
+    delays: Option<Delays>,
+    meter: Meter,
+    /// Whose voice tells the delays.
+    example: Option<i64>,
     echo: EchoCanceller,
     captured: Vec<f32>,
     rendered: [Vec<f32>; 2],
@@ -413,6 +536,7 @@ struct Worker {
 
 impl Worker {
     fn new(settings: Settings, uplink: Uplink, emit: Box<dyn FnMut(AudioEvent) + Send>) -> Self {
+        let delays = settings.metered.then(Delays::start);
         Self {
             settings,
             emit,
@@ -421,6 +545,9 @@ impl Worker {
             screen: None,
             screen_fader: Fader::default(),
             monitor_fader: Fader::default(),
+            delays,
+            meter: Meter::new(Track::Voices),
+            example: None,
             echo: EchoCanceller::new(),
             captured: vec![],
             rendered: [vec![], vec![]],
@@ -503,18 +630,24 @@ impl Worker {
             Control::Settings(new) => {
                 let reopen = new.input != self.settings.input || new.output != self.settings.output;
                 self.uplink.configure(&new);
-                self.voices.values_mut().for_each(|v| v.pipeline.configure(&new.voices));
+                for voice in self.voices.values_mut() {
+                    for part in [&mut voice.voice, &mut voice.sounds] {
+                        part.pipeline.configure(&new.graph, false);
+                        part.pipeline.probing = new.metered;
+                    }
+                }
+                self.measure(&new);
                 self.settings = new;
                 return reopen;
             }
             Control::Packet { source, time, data } => {
                 if let Some(v) = self.voice(source) {
-                    v.playback.jitter.push(time, data);
+                    v.voice.playback.jitter.push(time, data);
                 }
             }
             Control::Sounds { source, time, data } => {
                 if let Some(v) = self.voice(source) {
-                    v.sounds.jitter.push(time, data);
+                    v.sounds.playback.jitter.push(time, data);
                 }
             }
             Control::Remove(source) => {
@@ -539,13 +672,84 @@ impl Worker {
         false
     }
 
+    /// Delays are kept until the node, or its settings, change.
+    fn measure(&mut self, new: &Settings) {
+        if !new.metered {
+            self.delays = None;
+            return;
+        }
+        let Some(delays) = &mut self.delays else {
+            self.delays = Some(Delays::start());
+            self.uplink.meter = Meter::new(Track::Microphone);
+            self.meter = Meter::new(Track::Voices);
+            return;
+        };
+        let old = &self.settings.graph;
+        for slot in new.graph.nodes.iter().filter(|s| old.slot(&s.id) != Some(s)) {
+            for track in [Track::Microphone, Track::Voices] {
+                delays.forget((track, slot.id.as_str().into()));
+            }
+        }
+        if self.settings.check != new.check {
+            delays.interrupted(Track::Voices);
+        }
+    }
+
+    /// After every block of the microphone.
+    fn meter_uplink(&mut self) {
+        let Some(delays) = &mut self.delays else { return };
+        let speech = self.uplink.speech;
+        follow(delays, Track::Microphone, &self.uplink.pipeline, speech);
+        if let Some(echo) = &self.uplink.echo {
+            follow(delays, Track::Voices, echo, speech);
+        }
+        if let Some(meters) = self.uplink.meter.tick(std::iter::once(&mut self.uplink.pipeline), delays) {
+            (self.emit)(AudioEvent::Meters(meters));
+        }
+    }
+
+    /// After every block for the speakers.
+    fn meter_voices(&mut self) {
+        let Some(delays) = &mut self.delays else { return };
+        for sounds in self.voices.values().map(|v| &v.sounds).filter(|p| p.idle == 0) {
+            self.meter.level(graph::PEOPLE_SOUNDS, sounds.heard[0]);
+            self.meter.level(graph::SPEAKERS, sounds.heard[1]);
+        }
+        for voice in self.voices.values().map(|v| &v.voice).filter(|p| p.idle == 0) {
+            self.meter.level(graph::PEOPLE, voice.heard[0]);
+            self.meter.level(graph::SPEAKERS, voice.heard[1]);
+        }
+        if self.uplink.echo.is_some() {
+            self.meter.level(graph::PEOPLE, self.uplink.echoed[0]);
+            self.meter.level(graph::SPEAKERS, self.uplink.echoed[1]);
+        } else {
+            // One voice is enough, as the nodes are the same for all.
+            let talks = |v: &Voice| v.voice.idle <= Part::TAIL;
+            if !self.example.and_then(|e| self.voices.get(&e)).is_some_and(talks) {
+                let next = self.voices.iter().find(|(_, v)| v.voice.idle == 0).map(|(source, _)| *source);
+                if std::mem::replace(&mut self.example, next) != next {
+                    delays.interrupted(Track::Voices);
+                }
+            }
+            if let Some(Voice { voice, .. }) = self.example.and_then(|e| self.voices.get(&e)) {
+                follow(delays, Track::Voices, &voice.pipeline, voice.likely);
+            }
+        }
+        let voices = self.voices.values_mut().flat_map(|v| [&mut v.voice.pipeline, &mut v.sounds.pipeline]);
+        let voices = voices.chain(&mut self.uplink.echo);
+        if let Some(meters) = self.meter.tick(voices, delays) {
+            (self.emit)(AudioEvent::Meters(meters));
+        }
+    }
+
     /// Somebody who is heard for the first time joins the mix here.
     fn voice(&mut self, source: i64) -> Option<&mut Voice> {
         match self.voices.entry(source) {
             Entry::Occupied(known) => Some(known.into_mut()),
-            Entry::Vacant(new) => {
-                Voice::new(&self.settings.voices).inspect_err(|e| warn!("{e}")).ok().map(|v| new.insert(v))
-            }
+            Entry::Vacant(new) => Voice::new(source, &self.settings.graph, self.settings.metered)
+                .inspect_err(|e| warn!("{e}"))
+                .ok()
+                .map(|v| new.insert(v)),
         }
     }
 
@@ -561,11 +765,14 @@ impl Worker {
             chunk.commit_all();
         }
         let whole = self.captured.len() / CHUNK * CHUNK;
-        for chunk in self.captured[..whole].as_chunks_mut::<CHUNK>().0 {
+        let mut captured = std::mem::take(&mut self.captured);
+        for chunk in captured[..whole].as_chunks_mut::<CHUNK>().0 {
             self.echo.captured(chunk);
             self.uplink.push(chunk, &mut self.emit);
+            self.meter_uplink();
         }
-        self.captured.drain(..whole);
+        captured.drain(..whole);
+        self.captured = captured;
     }
 
     /// `silent`: there is no microphone, so the speakers' clock drives the
@@ -586,19 +793,24 @@ impl Worker {
             }
             if silent {
                 self.uplink.push(&[0.0; CHUNK], &mut self.emit);
+                self.meter_uplink();
             }
+            self.meter_voices();
             let mut own = [0.0; CHUNK];
             self.uplink.monitor.mix(&mut own);
             self.monitor_fader.add(&mut mix, &own, self.settings.monitor_gain);
+            // Heard even by those who hear nobody else.
+            let mut checked = [0.0; CHUNK];
+            self.uplink.own.mix(&mut checked);
             // Taken in any case, so that nothing piles up.
             let screen = self.screen.as_mut().map_or([[0.0; CHUNK]; 2], Playback::next);
             let factor = self.screen_fader.next(self.settings.screen_gain);
-            let sides =
-                screen.map(|side| -> [f32; CHUNK] {
-                    std::array::from_fn(|i| {
-                        if self.settings.deafened { 0.0 } else { soft_clip(mix[i] + side[i] * factor(i)) }
-                    })
-                });
+            let sides = screen.map(|side| -> [f32; CHUNK] {
+                std::array::from_fn(|i| {
+                    let others = if self.settings.deafened { 0.0 } else { mix[i] + side[i] * factor(i) };
+                    soft_clip(others + checked[i])
+                })
+            });
             self.echo.played(&std::array::from_fn::<_, CHUNK, _>(|i| f32::midpoint(sides[0][i], sides[1][i])));
             for ((side, resampler), rendered) in sides.iter().zip(&mut *resamplers).zip(&mut self.rendered) {
                 rendered.clear();
@@ -619,12 +831,12 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::ScreenEncoder;
-    use crate::testing::{BEEPER, beeper};
+    use crate::testing::{BEEPER, beeper, slot};
 
     /// Encoder → lossy "network" → jitter buffer → decoder, without devices.
     #[test]
     fn speech_path_survives_loss() {
-        let settings = Settings { extensions: vec![], ..Settings::default() };
+        let settings = Settings { graph: Graph::plain(), only_speech: false, ..Settings::default() };
         let mut uplink = Uplink::new(&settings).unwrap();
         let mut packets = vec![];
         for i in 0..200u32 {
@@ -640,11 +852,11 @@ mod tests {
         assert_eq!(packets.len(), 100);
         assert!(packets.windows(2).all(|w| w[1].0 - w[0].0 == FRAME as u64));
 
-        let mut voice = Voice::new(&[]).unwrap();
+        let mut voice = Voice::new(1, &Graph::plain(), false).unwrap();
         let mut energy = vec![];
         for (i, (time, data)) in packets.into_iter().enumerate() {
             if i % 10 != 5 {
-                voice.playback.jitter.push(time, data);
+                voice.voice.playback.jitter.push(time, data);
             }
             for _ in 0..2 {
                 let mut mix = [0.0; CHUNK];
@@ -689,23 +901,10 @@ mod tests {
         }
     }
 
-    /// Runs `blocks` through a voice; one packet lasts two of them.
-    fn hear(voice: &mut Voice, packets: &[(u64, Arc<[u8]>)], blocks: usize) -> Vec<f32> {
-        let mut heard = vec![];
-        for i in 0..blocks {
-            if let Some((time, data)) = packets.get(i / 2).filter(|_| i % 2 == 0) {
-                voice.playback.jitter.push(*time, data.clone());
-            }
-            let mut mix = [0.0; CHUNK];
-            voice.mix_into(&mut mix, Gains::default(), |e| panic!("{e}"));
-            heard.extend(mix);
-        }
-        heard
-    }
-
     #[test]
     fn every_voice_has_its_own_nodes_until_it_falls_silent() {
-        let mut uplink = Uplink::new(&Settings { extensions: vec![], ..Settings::default() }).unwrap();
+        let mut uplink =
+            Uplink::new(&Settings { graph: Graph::plain(), only_speech: false, ..Settings::default() }).unwrap();
         let mut packets = vec![];
         for _ in 0..20 {
             uplink.push(&[0.0; CHUNK], &mut |e| {
@@ -714,22 +913,28 @@ mod tests {
                 }
             });
         }
-        let mut voices = [(); 2].map(|()| Voice::new(&[beeper(50.0, 0.0)]).unwrap());
-        for v in &mut voices {
-            v.pipeline = std::mem::replace(&mut v.pipeline, Pipeline::new(&[])).ready();
+        let graph = Graph::chain(Track::Voices, [slot("clarity")]);
+        let mut voices = [1, 2].map(|id| Voice::new(id, &graph, false).unwrap());
+        let mut ran = [0; 2];
+        for i in 0..200 {
+            if let Some((time, data)) = packets.get(i / 2).filter(|_| i % 2 == 0) {
+                voices[0].voice.playback.jitter.push(*time, data.clone());
+            }
+            for (voice, ran) in voices.iter_mut().zip(&mut ran) {
+                voice.mix_into(&mut [0.0; CHUNK], Gains::default(), |e| panic!("{e}"));
+                *ran += i32::from(voice.voice.pipeline.take_ran());
+                assert!(!voice.sounds.pipeline.take_ran());
+            }
         }
-        voices[0].pipeline.message(BEEPER, Box::new("0-1000"));
-        let [first, second] = voices.each_mut().map(|v| hear(v, &packets, 200));
-        assert!(second.iter().all(|s| s.abs() < 1e-3));
-        // Sounds while the voice is there, and for the tail after it.
-        let sounding = first.iter().filter(|s| **s > 0.4).count() / CHUNK;
-        assert!((60..90).contains(&sounding), "{sounding} blocks");
-        assert_eq!(first.last(), Some(&0.0));
+        // While the voice is there, and for the tail after it.
+        assert!((60..90).contains(&ran[0]) && ran[1] == 0, "{ran:?} blocks");
     }
 
     #[test]
     fn muting_stops_packets_but_not_the_clock() {
-        let mut uplink = Uplink::new(&Settings { muted: true, extensions: vec![], ..Settings::default() }).unwrap();
+        let mut uplink =
+            Uplink::new(&Settings { muted: true, graph: Graph::plain(), only_speech: false, ..Settings::default() })
+                .unwrap();
         let mut sent = 0;
         for _ in 0..20 {
             uplink.push(&[0.1; CHUNK], &mut |e| sent += i32::from(matches!(e, AudioEvent::Packet { .. })));
@@ -755,12 +960,12 @@ mod tests {
         };
         let (voice, sounds) = (record(0.1), record(0.4));
         let rms = |gains: Gains| {
-            let mut v = Voice::new(&[]).unwrap();
+            let mut v = Voice::new(1, &Graph::plain(), false).unwrap();
             let mut heard = vec![];
             for i in 0..100 {
                 if i % 2 == 0 {
-                    v.playback.jitter.push(voice[i / 2].0, voice[i / 2].1.clone());
-                    v.sounds.jitter.push(sounds[i / 2].0, sounds[i / 2].1.clone());
+                    v.voice.playback.jitter.push(voice[i / 2].0, voice[i / 2].1.clone());
+                    v.sounds.playback.jitter.push(sounds[i / 2].0, sounds[i / 2].1.clone());
                 }
                 let mut mix = [0.0; CHUNK];
                 v.mix_into(&mut mix, gains, |e| panic!("{e}"));
@@ -790,8 +995,8 @@ mod tests {
     }
 
     fn with_beeper(level: f32, muted: bool) -> Settings {
-        let gate = Active { id: GATE.into(), values: Default::default() };
-        Settings { extensions: vec![gate, beeper(level, 1.0)], muted, ..Settings::default() }
+        let graph = Graph::chain(Track::Microphone, [beeper(level)]);
+        Settings { graph, muted, ..Settings::default() }
     }
 
     fn beeping(level: f32, file: &'static str) -> Uplink {
@@ -805,7 +1010,7 @@ mod tests {
     /// clip and only the clip.
     #[test]
     fn a_sound_is_sent_without_speech_and_without_microphone_noise() {
-        let mut uplink = beeping(0.0, "0-100-beside");
+        let mut uplink = beeping(1.0, "0-100");
         let (mut packets, mut speaking) = (vec![], vec![]);
         let mut seed = 1u32;
         for _ in 0..200 {
@@ -820,19 +1025,20 @@ mod tests {
                 _ => {}
             });
         }
-        assert_eq!(packets.len(), 50);
+        // And 300 ms of silence after it.
+        assert_eq!(packets.len(), 50 + Hold::BLOCKS as usize / 2);
         assert_eq!(speaking, [true, false]);
         let mut decoder = Decoder::new(SAMPLE_RATE, Channels::Mono).unwrap();
         let mut pcm = [0.0; FRAME];
         for p in packets {
             decoder.decode_float(&p, &mut pcm, false).unwrap();
-            assert!(pcm.iter().all(|s| s.abs() < 1e-3));
+            assert!(pcm.iter().all(|s| s.abs() < 0.03), "the noise is heard");
         }
     }
 
     #[test]
     fn a_sound_arrives_at_its_own_pitch_and_level() {
-        let mut uplink = beeping(30.0, "440-100-beside");
+        let mut uplink = beeping(30.0, "440-100");
         let mut decoder = Decoder::new(SAMPLE_RATE, Channels::Mono).unwrap();
         let mut heard = vec![];
         for _ in 0..100 {
@@ -852,9 +1058,58 @@ mod tests {
         assert!((hz - 440.0).abs() < 5.0, "pitch {hz}");
     }
 
+    /// Noise that is taken for speech or not does not matter here: the gate is off.
+    #[test]
+    fn a_check_is_heard_by_the_user_and_nobody_else() {
+        let record = |as_other, hear| {
+            let mut settings = with_beeper(50.0, true);
+            settings.only_speech = false;
+            let clarity = settings.graph.add("clarity");
+            settings.graph.put_into(&clarity, &graph::Wire::between(graph::PEOPLE, graph::SPEAKERS));
+            let mut uplink = Uplink::new(&settings).unwrap();
+            uplink.pipeline = uplink.pipeline.ready();
+            settings.check = Some(Check { as_other, hear });
+            settings.muted = false;
+            uplink.configure(&settings);
+            let mut heard = vec![];
+            for i in 0..100usize {
+                let tone = |n: usize| ((i * CHUNK + n) as f32 * 0.02).sin() * 0.3;
+                uplink.push(&std::array::from_fn(tone), &mut |e| panic!("{e:?}"));
+                // Changes do not interrupt it.
+                uplink.configure(&settings);
+                let mut out = [0.0; CHUNK];
+                uplink.own.mix(&mut out);
+                heard.extend(out);
+            }
+            // It is over: the others hear the user again.
+            settings.check = None;
+            uplink.configure(&settings);
+            let mut sent = 0;
+            for _ in 0..10 {
+                uplink.push(&[0.1; CHUNK], &mut |e| sent += i32::from(matches!(e, AudioEvent::Packet { .. })));
+            }
+            assert_eq!(sent, 5);
+            heard
+        };
+        let [mine, theirs] = [false, true].map(|as_other| record(as_other, true));
+        assert!((mine[5 * CHUNK + 77] - (77.0f32 * 0.02).sin() * 0.3).abs() < 1e-6);
+        assert!(theirs.iter().any(|s| s.abs() > 0.1) && theirs != mine);
+        assert!(record(false, false).iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn a_voice_without_a_wire_is_not_sent() {
+        let graph = Graph { wires: vec![], nodes: vec![] };
+        let settings = Settings { graph, only_speech: false, ..Settings::default() };
+        let mut uplink = Uplink::new(&settings).unwrap();
+        for _ in 0..10 {
+            uplink.push(&[0.1; CHUNK], &mut |e| panic!("{e:?}"));
+        }
+    }
+
     #[test]
     fn muting_silences_sounds() {
-        let mut uplink = beeping(30.0, "440-100-beside");
+        let mut uplink = beeping(30.0, "440-100");
         uplink.configure(&with_beeper(30.0, true));
         let mut sent = 0;
         for _ in 0..20 {

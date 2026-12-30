@@ -39,7 +39,7 @@ impl Page {
         let hint = if app.room.is_none() || !app.connected {
             Some("Зайдите в голосовой канал, чтобы включать звуки")
         } else if node.is_none_or(|n| !n.on) {
-            Some("Узел выключен в настройках")
+            Some("Добавьте узел «Саундпад» в настройках звука")
         } else if app.muted || app.deafened {
             Some("Микрофон выключен: звуки тоже не слышны")
         } else {
@@ -128,7 +128,6 @@ impl ui::Ui for Page {
 mod tests {
     use std::sync::mpsc;
 
-    use sleep_plugin::Track;
     use sleep_plugin::events::Listener;
     use sleep_plugin::ui::{Action, Node, What};
 
@@ -145,7 +144,7 @@ mod tests {
         let client = Client::new(listener.events());
         let mut page = open(Setup { directory: root.clone(), data: root.join("data"), client }).unwrap();
 
-        let node = |on| Node { id: ID.into(), track: Track::Microphone, on, values: [("volume".into(), 70.0)].into() };
+        let node = |on| Node { id: ID.into(), on, values: [("volume".into(), 70.0)].into() };
         let mut app = App { room: Some(1), connected: true, nodes: vec![node(true)], ..App::default() };
         page.input("open", Input::Click, &app);
         assert!(matches!(actions.try_recv(), Ok(Action::Open(p)) if p == PAGE));

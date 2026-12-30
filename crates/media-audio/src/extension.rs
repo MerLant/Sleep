@@ -1,12 +1,12 @@
-//! Every node the user can put into the pipeline: built-in ones and those of
+//! Every node the user can wire up: built-in ones and those of
 //! loaded plugins.
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use sleep_plugin::{Control, Node, Param, Place, Plugin, Track, loader};
+use sleep_plugin::{Control, MONO, Node, Param, Plugin, Ports, Source, loader};
 
-use crate::nodes::{Clarity, Gate, RnNoise};
+use crate::nodes::{Clarity, RnNoise};
 use crate::plugin::{self, External};
 
 /// Parameter values by id. Missing ones take their defaults; a switch is 0 or 1.
@@ -22,62 +22,40 @@ pub struct Extension {
     pub id: &'static str,
     pub name: &'static str,
     pub about: &'static str,
-    pub place: Place,
-    pub max_channels: u32,
+    pub inputs: Ports,
+    pub outputs: Ports,
     pub params: &'static [Param],
-    pub on_by_default: Option<Track>,
     /// Folder name of the plugin it came from.
     pub plugin: Option<&'static str>,
     make: Make,
 }
 
-/// An extension that is switched on.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Active {
-    pub id: String,
-    pub values: Values,
-}
-
 pub const RNNOISE: &str = "rn_noise";
-pub const GATE: &str = "gate";
 pub const CLARITY: &str = "clarity";
 
-static BUILT_IN: [Extension; 3] = [
+static BUILT_IN: [Extension; 2] = [
     Extension {
         id: RNNOISE,
         name: "RNNoise",
         about: "Лёгкое подавление шума, задержка 10 мс",
-        place: Place::BeforeGate,
-        max_channels: 1,
+        inputs: MONO,
+        outputs: MONO,
         params: &[],
-        on_by_default: Some(Track::Microphone),
         plugin: None,
         make: Make::BuiltIn(|| Box::new(RnNoise::new())),
-    },
-    Extension {
-        id: GATE,
-        name: "Только голос",
-        about: "Передаёт звук, пока вы говорите. Без него микрофон открыт всегда",
-        place: Place::Anywhere,
-        max_channels: 2,
-        params: &[],
-        on_by_default: Some(Track::Microphone),
-        plugin: None,
-        make: Make::BuiltIn(|| Box::new(Gate::default())),
     },
     Extension {
         id: CLARITY,
         name: "Разборчивость",
         about: "Убирает гул и бубнёж, подчёркивает согласные",
-        place: Place::BeforeGate,
-        max_channels: 1,
+        inputs: MONO,
+        outputs: MONO,
         params: &[Param {
             id: "strength",
             name: "Сила",
             initial: 50.0,
             control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
         }],
-        on_by_default: Some(Track::Voices),
         plugin: None,
         make: Make::BuiltIn(|| Box::new(Clarity::new())),
     },
@@ -108,10 +86,9 @@ pub fn add_nodes(plugin: &'static loader::Plugin) -> Result<(), String> {
             id: described.id,
             name: described.name,
             about: described.about,
-            place: described.place,
-            max_channels: described.max_channels,
+            inputs: described.inputs,
+            outputs: described.outputs,
             params: described.params,
-            on_by_default: described.on_by_default,
             plugin: Some(&plugin.folder),
             make: Make::Plugin(plugin, described),
         })));
@@ -125,12 +102,6 @@ impl Extension {
         extensions().into_iter().find(|e| e.id == id)
     }
 
-    /// Received voices have been through the gate of their sender, and nobody else
-    /// would hear what is put beside them.
-    pub fn fits(&self, track: Track) -> bool {
-        track == Track::Microphone || (self.id != GATE && self.place != Place::Beside)
-    }
-
     /// Every parameter's value in declared order.
     pub fn values(&self, values: &Values) -> Vec<f32> {
         self.params.iter().map(|p| p.repair(values.get(p.id).copied())).collect()
@@ -140,10 +111,10 @@ impl Extension {
         matches!(self.make, Make::BuiltIn(_))
     }
 
-    pub(crate) fn create(&self) -> Result<Box<dyn Node>, String> {
+    pub(crate) fn create(&self, source: Source) -> Result<Box<dyn Node>, String> {
         match &self.make {
             Make::BuiltIn(make) => Ok(make()),
-            Make::Plugin(plugin, described) => Ok(Box::new(External::create(plugin, described)?)),
+            Make::Plugin(plugin, described) => Ok(Box::new(External::create(plugin, described, source)?)),
         }
     }
 }
@@ -156,11 +127,11 @@ mod tests {
     fn bad_values_are_repaired() {
         crate::testing::install();
         let beeper = Extension::find(crate::testing::BEEPER).unwrap();
-        let read = |v: f32| beeper.values(&Values::from([("level".into(), v), ("monitor".into(), v)]));
-        assert_eq!(read(70.0), [70.0, 1.0]);
-        assert_eq!(read(900.0), [100.0, 1.0]);
-        assert_eq!(read(f32::NAN), [50.0, 1.0]);
-        assert_eq!(read(-1.0), [0.0, 1.0]);
-        assert_eq!(beeper.values(&Values::new()), [50.0, 1.0]);
+        let read = |v: f32| beeper.values(&Values::from([("level".into(), v)]));
+        assert_eq!(read(70.0), [70.0]);
+        assert_eq!(read(900.0), [100.0]);
+        assert_eq!(read(f32::NAN), [50.0]);
+        assert_eq!(read(-1.0), [0.0]);
+        assert_eq!(beeper.values(&Values::new()), [50.0]);
     }
 }

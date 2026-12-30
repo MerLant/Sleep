@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::events::Events;
 use crate::sound::Sounds;
 use crate::video::Request;
-use crate::{Control, Param, Track};
+use crate::{Control, Param};
 
 // ---- the plugin's side ----
 
@@ -164,7 +164,7 @@ pub struct App {
     pub page: Option<String>,
     /// What the user shows with this plugin.
     pub shown: Option<Request>,
-    /// The plugin's own nodes, for every track they fit.
+    /// The plugin's own nodes that the user has added, now or before.
     pub nodes: Vec<Node>,
 }
 
@@ -202,16 +202,17 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: String,
-    pub track: Track,
+    /// Whether it is among the user's nodes now.
     pub on: bool,
     /// Of every parameter, by id.
     pub values: BTreeMap<String, f32>,
 }
 
 impl App {
-    /// The plugin's node for the microphone.
+    /// The plugin's node with this id. If the user has added it more than once, the first.
     pub fn node(&self, id: &str) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.id == id && n.track == Track::Microphone)
+        let mut all = self.nodes.iter().filter(|n| n.id == id);
+        all.clone().find(|n| n.on).or_else(|| all.next())
     }
 }
 
@@ -260,8 +261,8 @@ pub enum Region {
     /// The bar below the watched screen.
     Screen,
     Settings,
-    /// The settings of a node, while it is on.
-    Node(Track, String),
+    /// The settings of a node.
+    Node(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

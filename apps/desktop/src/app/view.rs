@@ -10,15 +10,12 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::slider::Slider;
-use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
-use sleep_media_audio::{Extension, Track};
-use sleep_plugin::ui::{self, Region};
+use sleep_plugin::ui::Region;
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
-use super::plugin_ui::Owner;
 use super::{AppView, Ask, Center, Deleting, Stage, TYPING_SHOWN, Tab};
 use crate::backend::Command;
 use crate::settings::{Heard, Volumes};
@@ -42,6 +39,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.name_topic(window, cx);
         self.prepare_plugins(window, cx);
+        self.look_at_nodes(cx);
         // Without a focus nobody hears the keys.
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
@@ -852,11 +850,16 @@ impl AppView {
 
     /// Always at the same place, so that the microphone is found without looking.
     fn sound_switches(&self, cx: &mut Cx) -> impl IntoElement {
-        let quiet = self.muted || self.deafened;
+        let checking = self.nodes.check.is_some();
+        let quiet = self.muted || self.deafened || checking;
         let mute = icon_button(
             "mute",
             if quiet { "mic-off" } else { "mic" },
-            if quiet { "Включить микрофон" } else { "Выключить микрофон" },
+            match (checking, quiet) {
+                (true, _) => "Закончить проверку",
+                (false, true) => "Включить микрофон",
+                (false, false) => "Выключить микрофон",
+            },
         )
         .map(|b| if quiet { b.danger() } else { b.outline() })
         .on_click(act(cx, |this, _| this.toggle_muted()));
@@ -1136,6 +1139,9 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            // Otherwise a sideways gesture over the nodes scrolls the page down.
+            .restrict_scroll_to_axis()
+            .when(self.tab == Tab::Sound, |d| d.track_scroll(&self.nodes.scroll))
             .p_5()
             .flex()
             .flex_col()
@@ -1145,8 +1151,7 @@ impl AppView {
             Tab::Sound => body
                 .child(self.device_group("Микрофон", true, cx))
                 .child(self.device_group("Динамики", false, cx))
-                .child(self.pipeline_group(Track::Microphone, cx))
-                .child(self.pipeline_group(Track::Voices, cx)),
+                .child(self.nodes_group(cx)),
             Tab::Plugins => body.child(self.plugins_group(cx)),
             Tab::Account => body.child(self.account_group(cx)),
         };
@@ -1176,87 +1181,6 @@ impl AppView {
                     .label("Выйти из аккаунта")
                     .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::SignOut))),
             )
-    }
-
-    /// The nodes of a track, in order.
-    fn pipeline_group(&self, track: Track, cx: &mut Cx) -> impl IntoElement + use<> {
-        let (title, about) = match track {
-            Track::Microphone => {
-                ("От микрофона до канала", "Выполняется сверху вниз, меняется сразу. Выключенный микрофон глушит всё")
-            }
-            Track::Voices => (
-                "От канала до динамиков",
-                "Обрабатывает каждого собеседника отдельно. Слышите только вы, остальным ничего не меняет",
-            ),
-        };
-        let slots = self.settings.slots(track);
-        let usable = |(i, s)| Some((i, self.settings.usable(track, s)?));
-        let shown: Vec<_> = slots.iter().enumerate().filter_map(usable).collect();
-        let rows: Vec<_> = shown
-            .iter()
-            .enumerate()
-            .map(|(row, &(i, extension))| {
-                let on = slots[i].on;
-                let [before, after] =
-                    if on { self.around(&Region::Node(track, extension.id.into()), cx) } else { [vec![], vec![]] };
-                let arrow = |id, name, tooltip, row: Option<usize>| {
-                    let to = row.and_then(|r| shown.get(r)).map(|(i, _)| *i);
-                    icon_button((id, control_id(track, i)), name, tooltip).small().disabled(to.is_none()).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if let Some(to) = to {
-                                this.move_extension(track, i, to);
-                                cx.notify();
-                            }
-                        }),
-                    )
-                };
-                let warning = self.settings.misplaced(track, i).then(|| {
-                    let text = "Стоит после «Только голос»: обычно это место раньше";
-                    div().text_xs().text_color(color::moon()).child(text)
-                });
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(color::raised())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(Switch::new(("extension", control_id(track, i))).checked(on).on_click(cx.listener(
-                                move |this, on: &bool, _, cx| {
-                                    this.switch_extension(track, i, *on);
-                                    cx.notify();
-                                },
-                            )))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(extension.name)
-                                    .child(div().text_xs().text_color(color::muted()).child(extension.about))
-                                    .children(warning),
-                            )
-                            .child(arrow("extension-up", "arrow-up", "Раньше", row.checked_sub(1)))
-                            .child(arrow("extension-down", "arrow-down", "Позже", Some(row + 1))),
-                    )
-                    .children(before)
-                    .children((on && !extension.params.is_empty()).then(|| self.params(track, i, extension, cx)))
-                    .children(after)
-            })
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section(title))
-            .children(rows)
-            .child(div().text_xs().text_color(color::muted()).child(about))
     }
 
     fn plugins_group(&self, cx: &mut Cx) -> impl IntoElement {
@@ -1357,13 +1281,6 @@ impl AppView {
             )
     }
 
-    /// Controls for the parameters an extension declares.
-    fn params(&self, track: Track, index: usize, extension: &'static Extension, cx: &mut Cx) -> AnyElement {
-        let values = extension.values(&self.settings.slots(track)[index].values);
-        let view = ui::column(extension.params.iter().zip(values).map(|(p, value)| ui::param(p, value)));
-        self.draw(Owner::Node(track, index), &format!("params-{}", control_id(track, index)), &view, true, cx)
-    }
-
     fn device_group(&self, title: &'static str, input: bool, cx: &mut Cx) -> impl IntoElement {
         let (names, current) = if input {
             (&self.devices.0, &self.settings.input_device)
@@ -1448,7 +1365,7 @@ impl AppView {
 }
 
 /// Handles a click or the like, and has the window drawn anew.
-fn act<E: 'static, F: Fn(&mut AppView, &mut Cx) + 'static>(
+pub(super) fn act<E: 'static, F: Fn(&mut AppView, &mut Cx) + 'static>(
     cx: &Cx,
     act: F,
 ) -> impl Fn(&E, &mut Window, &mut gpui::App) + use<E, F> {
@@ -1474,11 +1391,6 @@ fn channel_group(channel: ChannelId) -> SharedString {
 fn full_name(id: impl Into<gpui::ElementId>, name: String) -> impl IntoElement {
     let whole = name.clone();
     div().id(id).truncate().tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx)).child(name)
-}
-
-/// Tells the same control of different tracks and nodes apart.
-fn control_id(track: Track, node: usize) -> usize {
-    track as usize * 1000 + node
 }
 
 fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {

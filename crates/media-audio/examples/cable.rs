@@ -9,6 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use opus::{Application, Channels, Decoder, Encoder};
+use sleep_media_audio::graph::Graph;
 use sleep_media_audio::{AudioEngine, AudioEvent, SAMPLE_RATE, Settings, input_devices, output_devices};
 use sleep_media_core::PreciseTimers;
 
@@ -28,8 +29,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Settings {
         input: Some(input.clone()),
         output: Some(output.clone()),
-        extensions: vec![],
-        voices: vec![],
+        graph: Graph::plain(),
+        only_speech: false,
         ..Settings::default()
     };
     let (tx, events) = mpsc::channel();

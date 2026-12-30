@@ -1,6 +1,6 @@
 //! Brings all voices to the same loudness.
 
-use sleep_plugin::{Block, CHUNK, Control, Node, Param, Place, Plugin, Track};
+use sleep_plugin::{Block, CHUNK, Control, MONO, Node, Param, Plugin};
 use sleep_plugin_kit::filter::Biquad;
 
 sleep_plugin::export! {
@@ -8,16 +8,15 @@ sleep_plugin::export! {
         id: "level",
         name: "Ровная громкость",
         about: "Тихих делает громче, громких тише, смягчает крики",
-        place: Place::BeforeGate,
-        max_channels: 1,
-        on_by_default: Some(Track::Voices),
+        inputs: MONO,
+        outputs: MONO,
         params: &[Param {
             id: "target",
             name: "Целевая громкость",
             initial: -20.0,
             control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
         }],
-        create: |_| Ok(Box::new(Level::new())),
+        create: |_, _| Ok(Box::new(Level::new())),
     }],
 }
 
@@ -83,10 +82,11 @@ impl Node for Level {
         self.target = values[0];
     }
 
-    fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        let samples = &mut block.samples[0];
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        let speech = block.speech;
+        let samples = block.through();
         let power = self.power(samples);
-        if block.speech >= Self::SPEECH && Self::loudness(power) > Self::FLOOR {
+        if speech >= Self::SPEECH && Self::loudness(power) > Self::FLOOR {
             self.heard = (self.heard + 1).min(Self::MEMORY);
             self.speech += (power - self.speech) / f64::from(self.heard);
         }
@@ -121,9 +121,10 @@ mod tests {
         let mut last = 0.0;
         for b in 0..blocks {
             let turn = |n: usize| ((b * CHUNK + n) as f32 * hz / 48_000.0).fract() * std::f32::consts::TAU;
-            let mut block = Block::mono(std::array::from_fn(|n| turn(n).sin() * db(level)), speech);
-            node.process(&mut block).unwrap();
-            last = block.samples[0].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            let input = [std::array::from_fn(|n| turn(n).sin() * db(level))];
+            let mut output = [[0.0; CHUNK]];
+            node.process(&mut Block { inputs: &input, outputs: &mut output, speech }).unwrap();
+            last = output[0].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         }
         20.0 * last.log10()
     }

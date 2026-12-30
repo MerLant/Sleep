@@ -243,6 +243,21 @@ struct Unit {
     contiguous: bool,
 }
 
+/// What the user should know, in a room or without one.
+fn tell(updates: &UnboundedSender<Update>, event: AudioEvent) {
+    let _ = match event {
+        AudioEvent::DeviceError(e) => updates.send(Update::Notice(format!("Звук: {e}"))),
+        AudioEvent::NodeError(e) => updates.send(Update::Notice(format!("Отключилось: {e}"))),
+        AudioEvent::Meters(meters) => updates.send(Update::Meters(meters)),
+        _ => Ok(()),
+    };
+}
+
+/// The user listens to themself without being in a room.
+pub fn alone(audio: sleep_media_audio::Settings, updates: UnboundedSender<Update>) -> Result<AudioEngine> {
+    Ok(AudioEngine::start(audio, move |e| tell(&updates, e))?)
+}
+
 impl Voice {
     /// Returns the session and the SDP offer for the server. Peer events go
     /// to `on_event`, called on a tokio task.
@@ -276,12 +291,7 @@ impl Voice {
                 let user = source.map_or(me, UserId);
                 let _ = to_ui.send(Update::Speaking { user, speaking });
             }
-            AudioEvent::DeviceError(e) => {
-                let _ = to_ui.send(Update::Notice(format!("Звук: {e}")));
-            }
-            AudioEvent::NodeError(e) => {
-                let _ = to_ui.send(Update::Notice(format!("Отключилось: {e}")));
-            }
+            e => tell(&to_ui, e),
         })?;
         let voice = Self {
             channel,

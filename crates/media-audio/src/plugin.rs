@@ -4,11 +4,15 @@
 use std::mem::ManuallyDrop;
 
 use sleep_plugin::loader::{self, Owned};
-use sleep_plugin::{Block, Control, Event, MAX_CHANNELS, Node, Plugin};
+use sleep_plugin::{Block, Control, Event, MAX_PORTS, Node, Plugin, Source};
+
+use crate::graph::{ENDS, SOURCES};
 
 pub fn check(described: &Plugin) -> Result<(), String> {
-    if !(1..=MAX_CHANNELS as u32).contains(&described.max_channels) {
-        return Err("плагин неверно указал число каналов".into());
+    if described.inputs.len().max(described.outputs.len()) > MAX_PORTS
+        || (described.inputs.is_empty() && described.outputs.is_empty())
+    {
+        return Err("плагин неверно указал число входов и выходов".into());
     }
     let usable = |control| match control {
         Control::Switch => true,
@@ -20,18 +24,19 @@ pub fn check(described: &Plugin) -> Result<(), String> {
     // Becomes a folder name.
     let id = described.id;
     let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
-    if id.is_empty() || !id.bytes().all(plain) {
+    if id.is_empty() || !id.bytes().all(plain) || SOURCES.contains(&id) || ENDS.contains(&id) {
         return Err(format!("у плагина неверный id «{id}»"));
     }
     Ok(())
 }
 
-/// A node that lives in a plugin.
+/// A node that lives in a plugin. What it leaves in the outputs after an error means
+/// nothing.
 pub struct External(ManuallyDrop<Owned<dyn Node>>);
 
 impl External {
-    pub fn create(plugin: &'static loader::Plugin, described: &Plugin) -> Result<Self, String> {
-        Ok(Self(ManuallyDrop::new(Owned::new(plugin, || (described.create)(&plugin.directory))?)))
+    pub fn create(plugin: &'static loader::Plugin, described: &Plugin, source: Source) -> Result<Self, String> {
+        Ok(Self(ManuallyDrop::new(Owned::new(plugin, || (described.create)(&plugin.directory, source))?)))
     }
 }
 
@@ -44,20 +49,14 @@ impl Node for External {
         self.0.tell(|node| node.event(event));
     }
 
-    fn process(&mut self, block: &mut Block) -> Result<(), String> {
-        let before = block.clone();
-        let done = self.0.run(|node| node.process(block)).and_then(|()| {
-            // Would poison every node that follows, and the encoder.
-            let mut sound = [&block.samples, &block.sounds, &block.monitor]
-                .into_iter()
-                .flat_map(|part| part.iter().take(before.channels as usize).flatten());
-            if block.channels == before.channels && sound.all(|s| s.is_finite()) {
-                Ok(())
-            } else {
-                Err("плагин выдал неверный звук".into())
-            }
-        });
-        done.inspect_err(|_| *block = before)
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        self.0.run(|node| node.process(block))?;
+        // Would poison every node that follows, and the encoder.
+        if block.outputs.iter().flatten().all(|s| s.is_finite()) {
+            Ok(())
+        } else {
+            Err("плагин выдал неверный звук".into())
+        }
     }
 }
 
@@ -79,7 +78,7 @@ mod tests {
     use std::time::Duration;
 
     use sleep_plugin::export::Exports;
-    use sleep_plugin::{CHUNK, Param, Place, Track};
+    use sleep_plugin::{CHUNK, MONO, Param};
 
     use super::*;
     use crate::extension::{Extension, add_nodes};
@@ -94,8 +93,8 @@ mod tests {
         fn configure(&mut self, values: &[f32]) {
             self.0 = values[0];
         }
-        fn process(&mut self, block: &mut Block) -> Result<(), String> {
-            block.samples[0][3] = f32::NAN;
+        fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+            block.outputs[0][3] = f32::NAN;
             match self.0 as u32 {
                 0 => Ok(()),
                 1 => Err("ошибка".repeat(200)),
@@ -108,37 +107,36 @@ mod tests {
         id: "bad",
         name: "",
         about: "",
-        place: Place::BeforeGate,
-        max_channels: 1,
-        on_by_default: Some(Track::Voices),
+        inputs: MONO,
+        outputs: MONO,
         params: &[Param {
             id: "how",
             name: "",
             initial: 0.0,
             control: Control::Range { min: 0.0, max: 2.0, step: 1.0, unit: "" },
         }],
-        create: |directory| {
+        create: |directory, _| {
             if directory == Path::new("/refuse") { Err("не хочу".into()) } else { Ok(Box::new(Bad(0.0))) }
         },
     }];
 
     #[test]
-    fn failures_are_contained_and_leave_the_signal() {
+    fn failures_are_contained() {
         assert_eq!(check(&BAD[0]), Ok(()));
-        assert_eq!(External::create(plugin("/refuse", BAD), &BAD[0]).err().unwrap(), "не хочу");
+        assert_eq!(External::create(plugin("/refuse", BAD), &BAD[0], Source::Microphone).err().unwrap(), "не хочу");
         for (how, expected) in [(0.0, "неверный звук"), (1.0, "ошибка"), (2.0, "паника")] {
-            let mut node = External::create(plugin("/bad", BAD), &BAD[0]).unwrap();
+            let mut node = External::create(plugin("/bad", BAD), &BAD[0], Source::Microphone).unwrap();
             node.configure(&[how]);
-            let mut block = Block::mono([0.5; CHUNK], 0.0);
+            let mut output = [[0.0; CHUNK]];
+            let mut block = Block { inputs: &[[0.5; CHUNK]], outputs: &mut output, speech: 0.0 };
             assert!(node.process(&mut block).unwrap_err().contains(expected));
-            assert_eq!(block.samples[0], [0.5; CHUNK]);
         }
     }
 
     /// Reports the thread that destroys it.
     struct Slow(mpsc::Sender<ThreadId>);
     impl Node for Slow {
-        fn process(&mut self, _: &mut Block) -> Result<(), String> {
+        fn process(&mut self, _: &mut Block<'_>) -> Result<(), String> {
             Ok(())
         }
     }
@@ -153,18 +151,17 @@ mod tests {
         id: "slow",
         name: "",
         about: "",
-        place: Place::Anywhere,
-        max_channels: 1,
-        on_by_default: None,
+        inputs: MONO,
+        outputs: MONO,
         params: &[],
-        create: |_| Ok(Box::new(Slow(DESTROYED.lock().unwrap().clone().unwrap()))),
+        create: |_, _| Ok(Box::new(Slow(DESTROYED.lock().unwrap().clone().unwrap()))),
     }];
 
     #[test]
     fn a_node_is_destroyed_on_another_thread() {
         let (tx, destroyed) = mpsc::channel();
         *DESTROYED.lock().unwrap() = Some(tx);
-        drop(External::create(plugin("/slow", SLOW), &SLOW[0]).unwrap());
+        drop(External::create(plugin("/slow", SLOW), &SLOW[0], Source::Microphone).unwrap());
         let thread = destroyed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_ne!(thread, std::thread::current().id());
         assert!(destroyed.try_recv().is_err());
@@ -180,5 +177,8 @@ mod tests {
         static WRONG: &[Plugin] = &[Plugin { id: "../up", ..SLOW[0] }];
         assert!(add_nodes(plugin("/wrong", WRONG)).unwrap_err().contains("неверный id"));
         assert!(Extension::find("../up").is_none());
+        for wrong in [Plugin { id: ENDS[0], ..SLOW[0] }, Plugin { inputs: &[], outputs: &[], ..SLOW[0] }] {
+            assert!(check(&wrong).is_err());
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! The window: state, input handling and event processing. Layout is in
 //! [`view`].
 
+mod nodes;
 mod plugin_ui;
 #[cfg(debug_assertions)]
 mod script;
@@ -17,11 +18,11 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
-use sleep_media_audio::{Extension, Track};
 use sleep_media_video::{Picture, Request, Sounds, Stream, Viewer, Watcher, sharers};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use self::nodes::NodesPage;
 use self::plugin_ui::PluginUi;
 use crate::backend::{Backend, Command, Credentials, Screen, Update};
 use crate::model::Model;
@@ -135,6 +136,7 @@ pub struct AppView {
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
     muted: bool,
     deafened: bool,
+    nodes: NodesPage,
     /// What we show, and with which plugin.
     shown: Option<(&'static str, Request)>,
     watching: Option<UserId>,
@@ -280,6 +282,7 @@ impl AppView {
             faders: HashMap::new(),
             muted: false,
             deafened: false,
+            nodes: NodesPage::default(),
             shown: None,
             watching: None,
             watch_paused: false,
@@ -407,6 +410,7 @@ impl AppView {
             }
             Update::Invite(code) => self.invite = Some(code),
             Update::Notice(text) => self.notify(text, cx),
+            Update::Meters(meters) => self.nodes.metered(meters),
         }
     }
 
@@ -627,7 +631,7 @@ impl AppView {
 
     fn save_settings(&self) {
         self.settings.save();
-        self.backend.send(Command::Configure(self.settings.clone()));
+        self.backend.send(Command::Configure(Box::new(self.settings.clone())));
     }
 
     // ---- channels ----
@@ -717,6 +721,9 @@ impl AppView {
     }
 
     fn toggle_muted(&mut self) {
+        if self.nodes.check.take().is_some() {
+            return;
+        }
         // Unmuting while deafened turns the sound back on as well.
         if self.deafened {
             self.deafened = false;
@@ -766,7 +773,7 @@ impl AppView {
                     // Heard at once, but written down only when it is let go.
                     SliderEvent::Change(to) => {
                         this.settings.set_volume(user, heard, to.end().round() as u32);
-                        this.backend.send(Command::Configure(this.settings.clone()));
+                        this.backend.send(Command::Configure(Box::new(this.settings.clone())));
                     }
                     SliderEvent::Release(_) => this.settings.save(),
                 }
@@ -843,25 +850,6 @@ impl AppView {
         }
     }
 
-    fn switch_extension(&mut self, track: Track, index: usize, on: bool) {
-        self.settings.slots_mut(track)[index].on = on;
-        self.save_settings();
-    }
-
-    fn move_extension(&mut self, track: Track, from: usize, to: usize) {
-        self.settings.slots_mut(track).swap(from, to);
-        self.save_settings();
-    }
-
-    fn set_value(&mut self, track: Track, index: usize, param: &str, value: f32) {
-        let Some(slot) = self.settings.slots_mut(track).get_mut(index) else { return };
-        let params = Extension::find(&slot.id).map_or(&[][..], |e| e.params);
-        let Some(param) = params.iter().find(|p| p.id == param) else { return };
-        let values = &mut slot.values;
-        values.insert(param.id.into(), param.repair(Some(value)));
-        self.save_settings();
-    }
-
     // ---- plugins ----
 
     fn allow_plugin(&mut self, name: String, cx: &mut Context<Self>) {
@@ -897,7 +885,7 @@ impl AppView {
             Ok(()) => {
                 self.settings.plugins.retain(|p| *p != name);
                 self.settings.plugins.push(name);
-                self.settings.complete_extensions();
+                self.settings.complete_nodes();
                 self.save_settings();
                 self.sync_plugins(cx);
             }

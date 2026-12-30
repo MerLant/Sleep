@@ -2,9 +2,9 @@
 //! what they ask for.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
@@ -18,7 +18,7 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
-use sleep_media_audio::{Control, Extension, Track};
+use sleep_media_audio::{Control, Extension};
 use sleep_plugin::ui::{
     self, Action, Align, Color, Image, Input, Look, Pointer, Region, Shape, Side, Style, View, What,
 };
@@ -36,8 +36,22 @@ type Cx<'a> = gpui::Context<'a, AppView>;
 pub enum Owner {
     /// The plugin with this folder.
     Plugin(&'static str),
-    /// The settings of the node with this place in the list of the track.
-    Node(Track, usize),
+    /// The settings of the node with this id in the graph.
+    Node(&'static str),
+}
+
+impl Owner {
+    /// Keeps every id for good. There are only as many as the user has nodes.
+    pub fn node(id: &str) -> Self {
+        static IDS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+        let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = ids.get(id) {
+            return Self::Node(known);
+        }
+        let new: &'static str = Box::leak(id.into());
+        ids.insert(new);
+        Self::Node(new)
+    }
 }
 
 /// What a plugin says about a value that the user is changing arrives late. It must
@@ -197,9 +211,10 @@ impl AppView {
                 }
             }
             Action::Configure { node, param, value } => {
-                let slot = self.settings.extensions.iter().position(|s| s.id == node);
-                if let Some(index) = slot.filter(|_| own(&node)) {
-                    self.set_value(Track::Microphone, index, &param, value);
+                if own(&node) {
+                    let all = self.settings.sound.nodes.iter().filter(|s| s.kind() == node);
+                    let all: Vec<_> = all.map(|s| s.id.clone()).collect();
+                    all.iter().for_each(|id| self.set_value(id, &param, value));
                 }
             }
             Action::Message { node, message } => {
@@ -251,14 +266,12 @@ impl AppView {
 
     fn own_nodes(&self, folder: &str) -> Vec<ui::Node> {
         let mut nodes = vec![];
-        for track in [Track::Microphone, Track::Voices] {
-            for slot in self.settings.slots(track) {
-                let extension = self.settings.usable(track, slot).filter(|e| e.plugin == Some(folder));
-                let Some(extension) = extension else { continue };
-                let ids = extension.params.iter().map(|p| p.id.to_owned());
-                let values = ids.zip(extension.values(&slot.values)).collect();
-                nodes.push(ui::Node { id: slot.id.clone(), track, on: slot.on, values });
-            }
+        for slot in &self.settings.sound.nodes {
+            let extension = self.settings.usable(slot.kind()).filter(|e| e.plugin == Some(folder));
+            let Some(extension) = extension else { continue };
+            let ids = extension.params.iter().map(|p| p.id.to_owned());
+            let values = ids.zip(extension.values(&slot.values)).collect();
+            nodes.push(ui::Node { id: slot.kind().to_owned(), on: slot.on, values });
         }
         nodes
     }
@@ -324,9 +337,9 @@ impl AppView {
                     host.input(id, input);
                 }
             }
-            Owner::Node(track, index) => {
+            Owner::Node(node) => {
                 if let Input::Value(value) = input {
-                    self.set_value(track, index, id, value);
+                    self.set_value(node, id, value);
                 }
             }
         }
