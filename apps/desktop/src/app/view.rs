@@ -16,7 +16,7 @@ use sleep_plugin::ui::Region;
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
-use super::{AppView, Ask, Center, Deleting, Stage, TYPING_SHOWN, Tab};
+use super::{AppView, Ask, Center, Deleting, Pending, Stage, TYPING_SHOWN, Tab};
 use crate::backend::Command;
 use crate::settings::{Heard, Volumes};
 
@@ -37,16 +37,16 @@ const READABLE: f32 = 860.0;
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        self.name_topic(window, cx);
         self.prepare_plugins(window, cx);
-        self.look_at_nodes(cx);
+        self.look_at_nodes();
         // Without a focus nobody hears the keys.
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
         let content = match self.stage {
             Stage::Starting => empty("Sleep", "Подключение…").into_any_element(),
-            Stage::SignedOut => self.sign_in_view(cx).into_any_element(),
+            Stage::SignedOut(ref error) => self.sign_in_view(error.clone(), cx).into_any_element(),
+            Stage::SigningIn => self.sign_in_view(None, cx).into_any_element(),
             Stage::Main => self.main_view(window.viewport_size().width, cx).into_any_element(),
         };
         div()
@@ -78,7 +78,7 @@ impl Render for AppView {
 }
 
 impl AppView {
-    fn sign_in_view(&self, cx: &mut Cx) -> impl IntoElement {
+    fn sign_in_view(&self, error: Option<String>, cx: &mut Cx) -> impl IntoElement {
         let registering = self.registering;
         let field = |label: &'static str, input: Input| {
             div().flex().flex_col().gap_1().child(div().text_xs().text_color(color::muted()).child(label)).child(input)
@@ -103,16 +103,17 @@ impl AppView {
                 .when(registering, |d| {
                     d.child(field("Приглашение (первому участнику не нужно)", Input::new(&self.fields.invite)))
                 })
-                .children(self.sign_in_error.clone().map(|e| div().text_color(color::danger()).child(e)))
+                .children(error.map(|e| div().text_color(color::danger()).child(e)))
                 .child(
                     Button::new("sign-in")
                         .primary()
                         .label(if registering { "Создать аккаунт" } else { "Войти" })
-                        .loading(self.busy)
+                        .loading(self.stage == Stage::SigningIn)
                         .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
                 )
                 .child(
                     Button::new("toggle-register")
+                        .disabled(self.stage == Stage::SigningIn)
                         .ghost()
                         .label(if registering {
                             "Уже есть аккаунт"
@@ -121,7 +122,7 @@ impl AppView {
                         })
                         .on_click(act(cx, |this, _| {
                             this.registering = !this.registering;
-                            this.sign_in_error = None;
+                            this.stage = Stage::SignedOut(None);
                         })),
                 ),
         )
@@ -177,7 +178,7 @@ impl AppView {
                         ),
                 )
         } else if self.restarting {
-            let about = if self.voice.is_some() {
+            let about = if self.session.voice.is_some() {
                 "Новая версия плагина заработает после перезапуска. Вы выйдете из голосового канала"
             } else {
                 "Новая версия плагина заработает после перезапуска"
@@ -210,15 +211,18 @@ impl AppView {
             // Over the list: a native video layer would cover it anywhere else.
             menu.absolute().left(px(6.0)).bottom(px(STRIP_HEIGHT + 6.0))
         });
-        let stage = match (self.center, self.watching) {
-            (Center::Settings, _) => Some(self.settings_view(cx).into_any_element()),
-            (Center::People, _) => Some(self.members_view(cx).into_any_element()),
-            (Center::Page(plugin), _) => Some(self.page_view(plugin, cx)),
-            (Center::Content, Some(user)) => Some(self.screen_view(user, wide, cx).into_any_element()),
-            (Center::Content, None) => None,
+        let stage = match &self.center {
+            Center::Settings => Some(self.settings_view(cx).into_any_element()),
+            Center::People => Some(self.members_view(cx).into_any_element()),
+            Center::Page(plugin, page) => Some(self.page_view(plugin, page, cx)),
+            Center::Content => self.screen_view(wide, cx),
         };
         let beside = stage.is_some();
-        let chat = (!self.panel_hidden()).then(|| {
+        let hidden = self.session.chat_hidden && self.session.watching.is_some() && self.center == Center::Content;
+        let chat = (!hidden).then(|| {
+            if let Some(channel) = self.session.selected {
+                self.model.unread.remove(&channel);
+            }
             let place = div().h_full().min_w_0();
             let place = if beside {
                 let width = if wide { 320.0 } else { 300.0 };
@@ -240,7 +244,7 @@ impl AppView {
             .flex()
             .flex_col()
             .child(self.top_bar(cx))
-            .when(!self.online, |d| {
+            .when(!self.session.online, |d| {
                 d.child(div().px_4().py_1().text_xs().text_color(color::moon()).child("Нет связи, переподключаюсь…"))
             })
             .child(div().flex_1().min_h_0().child(middle))
@@ -300,17 +304,17 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .when(self.watching.is_some() && self.center == Center::Content, |d| {
+                    .when(self.session.watching.is_some() && self.center == Center::Content, |d| {
                         d.child(
-                            toggle("toggle-chat", "Чат", !self.chat_hidden)
-                                .tooltip(if self.chat_hidden {
+                            toggle("toggle-chat", "Чат", !self.session.chat_hidden)
+                                .tooltip(if self.session.chat_hidden {
                                     "Показать чат"
                                 } else {
                                     "Скрыть чат"
                                 })
                                 .on_click(act(cx, |this, _| {
-                                    this.chat_hidden = !this.chat_hidden;
-                                    this.open_history();
+                                    this.session.chat_hidden = !this.session.chat_hidden;
+                                    this.load_history(false);
                                 })),
                         )
                     })
@@ -359,81 +363,83 @@ impl AppView {
                 cx,
                 move |this, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    this.invite = None;
+                    this.session.invite = None;
                 },
             )))
     }
 
     /// A screen, and below it what belongs to it: nothing can lie over the picture.
-    fn screen_view(&mut self, user: UserId, wide: bool, cx: &mut Cx) -> impl IntoElement + use<> {
-        let title = match &self.picture {
+    fn screen_view(&mut self, wide: bool, cx: &mut Cx) -> Option<AnyElement> {
+        let watching = self.session.watching.as_ref()?;
+        let (user, size, paused) = (watching.user, watching.size, watching.paused);
+        let picture = match &watching.surface {
+            super::Surface::Native(view) => Some(view.clone().into_any_element()),
+            super::Surface::Frames(_, image) => {
+                image.clone().map(|i| gpui::img(i).object_fit(gpui::ObjectFit::Contain).size_full().into_any_element())
+            }
+        };
+        let title = match size {
             Some((width, height)) if wide => format!("{} · {width}×{height}", self.model.name(user)),
             _ => self.model.name(user).to_owned(),
         };
         let volume = self.volume(user, Heard::Screen, cx).into_any_element();
-        let picture = self
-            .image
-            .clone()
-            .map(|i| gpui::img(i).object_fit(gpui::ObjectFit::Contain).size_full().into_any_element());
         let [before, after] = self.around(&Region::Screen, cx);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .bg(gpui::black())
-                    .children(self.native.clone())
-                    .children(picture)
-                    .when(self.picture.is_none() && !self.watch_paused, |d| {
-                        d.child(div().absolute().inset_0().child(empty("", "Ждём картинку…")))
-                    }),
-            )
-            // Below the picture: a native video layer would cover it.
-            .when(self.watch_paused, |d| {
-                d.child(
+        let screen =
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
                     div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .bg(gpui::black())
+                        .children(picture)
+                        .when(size.is_none() && !paused, |d| {
+                            d.child(div().absolute().inset_0().child(empty("", "Ждём картинку…")))
+                        }),
+                )
+                // Below the picture: a native video layer would cover it.
+                .when(paused, |d| {
+                    d.child(
+                        div().flex_none().px_4().py_2().bg(color::panel()).text_sm().text_color(color::moon()).child(
+                            "Картинка на паузе: не хватает скорости интернета. Звук идёт, картинка вернётся сама",
+                        ),
+                    )
+                })
+                .child(
+                    div()
+                        .relative()
+                        .h(px(40.0))
                         .flex_none()
                         .px_4()
-                        .py_2()
-                        .bg(color::panel())
-                        .text_sm()
-                        .text_color(color::moon())
-                        .child("Картинка на паузе: не хватает скорости интернета. Звук идёт, картинка вернётся сама"),
-                )
-            })
-            .child(
-                div()
-                    .relative()
-                    .h(px(40.0))
-                    .flex_none()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .children(before)
-                    .child(icon("monitor-up").size_4().flex_none().text_color(color::moon()))
-                    .child(div().flex_1().min_w(px(40.0)).child(full_name("screen-name", title)))
-                    .child(icon("volume-2").size_3p5().flex_none().text_color(color::faint()))
-                    .when(wide, |d| {
-                        d.child(div().flex_none().text_xs().text_color(color::muted()).child("Звук стрима"))
-                    })
-                    .child(div().w(px(if wide { 150.0 } else { 120.0 })).flex_none().child(volume))
-                    .child(
-                        icon_button("stop-watching", "x", "Закрыть экран")
-                            .small()
-                            .label(if wide { "Закрыть экран" } else { "Закрыть" })
-                            .on_click(act(cx, |this, cx| this.stop_watching(cx))),
-                    )
-                    .children(after),
-            )
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(before)
+                        .child(icon("monitor-up").size_4().flex_none().text_color(color::moon()))
+                        .child(div().flex_1().min_w(px(40.0)).child(full_name("screen-name", title)))
+                        .child(icon("volume-2").size_3p5().flex_none().text_color(color::faint()))
+                        .when(wide, |d| {
+                            d.child(div().flex_none().text_xs().text_color(color::muted()).child("Звук стрима"))
+                        })
+                        .child(div().w(px(if wide { 150.0 } else { 120.0 })).flex_none().child(volume))
+                        .child(
+                            icon_button("stop-watching", "x", "Закрыть экран")
+                                .small()
+                                .label(if wide { "Закрыть экран" } else { "Закрыть" })
+                                .on_click(act(cx, |this, cx| this.stop_watching(cx))),
+                        )
+                        .children(after),
+                );
+        Some(screen.into_any_element())
     }
 
     /// Everybody on the server.
     fn members_view(&self, cx: &mut Cx) -> impl IntoElement {
+        let people = self.model.members();
+        let split = people.partition_point(|u| self.model.online.contains(&u.id));
         let actions = div()
             .flex_none()
             .flex()
@@ -446,7 +452,7 @@ impl AppView {
                         .outline()
                         .icon(icon("user-plus"))
                         .label("Пригласить")
-                        .disabled(self.invite.is_some())
+                        .disabled(self.session.invite.is_some())
                         .on_click(act(cx, |this, _| this.backend.send(Command::CreateInvite))),
                 )
             })
@@ -456,7 +462,7 @@ impl AppView {
             .flex()
             .flex_col()
             .child(self.header("Участники", Some(actions.into_any_element())))
-            .children(self.invite.clone().map(|code| self.invite_card(code, cx)))
+            .children(self.session.invite.clone().map(|code| self.invite_card(code, cx)))
             .child(
                 div()
                     .id("members")
@@ -468,12 +474,12 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_5()
-                    .children(self.members(true, cx))
-                    .children(self.members(false, cx)),
+                    .children(self.members(&people[..split], true, cx))
+                    .children(self.members(&people[split..], false, cx)),
             )
     }
 
-    fn members(&self, online: bool, cx: &mut Cx) -> Option<Div> {
+    fn members(&self, users: &[&User], online: bool, cx: &mut Cx) -> Option<Div> {
         let person = |u: &User| {
             let role = match u.role {
                 Role::Owner => Some("владелец"),
@@ -499,8 +505,7 @@ impl AppView {
                 .children(role.map(|r| div().flex_none().text_xs().text_color(color::faint()).child(r)))
                 .children(after)
         };
-        let members = self.model.members().into_iter();
-        let people: Vec<_> = members.filter(|u| self.model.online.contains(&u.id) == online).map(person).collect();
+        let people: Vec<_> = users.iter().copied().map(person).collect();
         (!people.is_empty()).then(|| {
             let title =
                 section(if online { "В сети" } else { "Не в сети" }).flex().child(format!(" · {}", people.len()));
@@ -512,7 +517,7 @@ impl AppView {
 
     /// Keep the call controls below both the chat and the native video surface.
     fn strip(&self, cx: &mut Cx) -> impl IntoElement {
-        let room = self.voice.as_ref().map(|v| {
+        let room = self.session.voice.as_ref().map(|v| {
             let name = self.model.channel(v.channel).map(|c| c.name.clone()).unwrap_or_default();
             if v.connected {
                 (name, color::voice())
@@ -537,7 +542,7 @@ impl AppView {
             .child(div().flex_none().flex().gap_1().child(self.sound_switches(cx)).child(self.room_switches(cx)))
             .child(div().flex_none().w(px(1.0)).h_5().bg(color::line()))
             .child(div().flex_1().min_w_0().text_color(tone).child(full_name("shown-room", room)))
-            .when(self.voice.is_some(), |d| {
+            .when(self.session.voice.is_some(), |d| {
                 d.child(
                     icon_button("leave", "phone-off", "Выйти из комнаты")
                         .label("Выйти из комнаты")
@@ -590,7 +595,7 @@ impl AppView {
     }
 
     fn list_heading(&self, kind: ChannelKind, title: &'static str, create: &'static str, cx: &mut Cx) -> Div {
-        let open = self.creating == Some(kind);
+        let open = self.session.creating == Some(kind);
         section(title).flex_none().h_6().flex().items_center().justify_between().pl_2().when(
             self.model.my_role().can_manage_channels(),
             |d| {
@@ -605,7 +610,7 @@ impl AppView {
     }
 
     fn name_field(&self, kind: ChannelKind) -> Option<Div> {
-        (self.creating == Some(kind)).then(|| div().flex_none().child(Input::new(&self.fields.channel).small()))
+        (self.session.creating == Some(kind)).then(|| div().flex_none().child(Input::new(&self.fields.channel).small()))
     }
 
     fn voice_list(&self, rooms: Vec<Channel>, cx: &mut Cx) -> AnyElement {
@@ -614,7 +619,7 @@ impl AppView {
         const MOVE: f32 = 50.0;
         let height = ROOM * rooms.len() as f32
             + MEMBER * self.model.voice.len() as f32
-            + if self.moving.is_some() { MOVE } else { 0.0 };
+            + if self.session.moving().is_some() { MOVE } else { 0.0 };
         // Nobody knows how high things of plugins are; only the scrollbar wants to.
         let known = rooms.iter().all(|r| !self.has_parts(&Region::Room(r.id.0)));
         let list = div().id("rooms").min_h_0().when(known, |d| d.h(px(height))).flex().flex_col().children(
@@ -644,7 +649,7 @@ impl AppView {
                     .child(div().flex_1().min_w_0().child(full_name(("voice-name", id.0 as usize), c.name.clone())))
                     .when(count > 0, |d| d.child(div().text_xs().text_color(color::voice()).child(count.to_string())))
                     .children(self.channel_bin(&c, cx));
-                let moving = self.moving.filter(|(to, _)| *to == id).map(|(_, watch)| {
+                let moving = self.session.moving().filter(|(to, _)| *to == id).map(|(_, watch)| {
                     div()
                         .flex_none()
                         .h(px(MOVE))
@@ -652,7 +657,7 @@ impl AppView {
                         .text_xs()
                         .text_color(color::danger())
                         .child("Ваш показ остановится")
-                        .on_mouse_down_out(act(cx, |this, _| this.moving = None))
+                        .on_mouse_down_out(act(cx, |this, _| this.session.pending = None))
                         .child(
                             div()
                                 .flex()
@@ -669,7 +674,7 @@ impl AppView {
                                         .xsmall()
                                         .outline()
                                         .label("Остаться")
-                                        .on_click(act(cx, |this, _| this.moving = None)),
+                                        .on_click(act(cx, |this, _| this.session.pending = None)),
                                 ),
                         )
                 });
@@ -722,7 +727,7 @@ impl AppView {
                     .child(avatar(&name, user.0, 20.0, speaking))
                     .child(div().min_w_0().truncate().child(if me { format!("{name} (вы)") } else { name }))
                     // It would cover the menu.
-                    .when(self.tuned.is_none(), |d| {
+                    .when(self.session.tuned.is_none(), |d| {
                         d.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                     }),
             )
@@ -734,11 +739,11 @@ impl AppView {
             .when(p.sharing && !me, |d| d.child(self.screen_button(user, mine, cx)))
             .children(after)
             .when(menu, |d| {
-                let open = act(cx, move |this, _| this.tuned = Some(user));
+                let open = act(cx, move |this, _| this.session.tuned = Some(user));
                 let open = std::rc::Rc::new(open);
                 let left = open.clone();
                 d.cursor_pointer()
-                    .when(self.tuned == Some(user), |d| d.bg(color::raised()))
+                    .when(self.session.tuned == Some(user), |d| d.bg(color::raised()))
                     .hover(|s| s.bg(color::raised()))
                     .on_mouse_down(MouseButton::Right, move |e, window, cx| open(e, window, cx))
                     .on_mouse_down(MouseButton::Left, move |e, window, cx| left(e, window, cx))
@@ -748,9 +753,9 @@ impl AppView {
 
     /// Shows that somebody shares their screen, and opens it.
     fn screen_button(&self, user: UserId, mine: bool, cx: &mut Cx) -> impl IntoElement + use<> {
-        let watching = self.watching == Some(user);
+        let watching = self.watched() == Some(user);
         let closes = watching && self.center == Center::Content;
-        let coming = self.to_watch == Some(user);
+        let coming = self.session.to_watch == Some(user);
         let tooltip = match (watching, closes, coming, mine) {
             (true, true, ..) => "Закрыть экран",
             (true, false, ..) => "Вернуться к экрану",
@@ -799,7 +804,7 @@ impl AppView {
     }
 
     fn participant_menu(&mut self, cx: &mut Cx) -> Option<Div> {
-        let state = *self.model.voice.get(&self.tuned?).filter(|v| self.in_room(v.channel_id))?;
+        let state = *self.model.voice.get(&self.session.tuned?).filter(|v| self.in_room(v.channel_id))?;
         let user = state.user_id;
         let me = Some(user) == self.model.me;
         let name = self.model.name(user).to_owned();
@@ -818,7 +823,7 @@ impl AppView {
             .flex_col()
             .gap_2()
             .on_mouse_down_out(act(cx, |this, _| {
-                this.tuned = None;
+                this.session.tuned = None;
             }))
             .child(
                 div()
@@ -834,7 +839,7 @@ impl AppView {
                             .child(full_name("tuned-name", if me { format!("{name} (вы)") } else { name })),
                     )
                     .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(act(cx, |this, _| {
-                        this.tuned = None;
+                        this.session.tuned = None;
                     }))),
             )
             .children(before);
@@ -875,7 +880,7 @@ impl AppView {
 
     fn room_switches(&self, cx: &mut Cx) -> impl IntoElement {
         let row = div().flex_none().flex().items_center().gap_1();
-        if self.voice.is_none() {
+        if self.session.voice.is_none() {
             return row;
         }
         let [before, after] = self.around(&Region::Switches, cx);
@@ -901,9 +906,9 @@ impl AppView {
             cx.notify();
         });
         let place = div().flex_none();
-        if self.deleting == Some(what) {
+        if self.session.pending == Some(Pending::Delete(what)) {
             return place
-                .on_mouse_down_out(act(cx, |this, _| this.deleting = None))
+                .on_mouse_down_out(act(cx, |this, _| this.session.pending = None))
                 .child(Button::new(id).xsmall().danger().label(question).on_click(click));
         }
         let button = icon_button(id, "trash", tooltip).xsmall().on_click(click);
@@ -952,7 +957,7 @@ impl AppView {
     fn topics(&self, cx: &mut Cx) -> impl IntoElement {
         let topics = self.model.channels.iter().filter(|c| c.kind == ChannelKind::Text).map(|c| {
             let id = c.id;
-            let draft = self.drafts.contains_key(&id);
+            let draft = self.session.drafts.contains_key(&id);
             let unread = self.model.unread.contains(&id);
             let name = c.name.clone();
             let [before, after] = self.around(&Region::Topic(id.0), cx);
@@ -967,12 +972,12 @@ impl AppView {
                 .items_center()
                 .gap_1p5()
                 .cursor_pointer()
-                .text_color(match self.selected == Some(id) {
+                .text_color(match self.session.selected == Some(id) {
                     true => color::moon(),
                     false if unread => color::text(),
                     false => color::muted(),
                 })
-                .when(self.selected == Some(id), |d| d.bg(color::raised()))
+                .when(self.session.selected == Some(id), |d| d.bg(color::raised()))
                 .hover(|s| s.text_color(color::text()).bg(color::raised()))
                 .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
                 .rounded_md()
@@ -991,13 +996,13 @@ impl AppView {
     }
 
     fn chat_view(&self, cx: &mut Cx) -> impl IntoElement {
-        let channel = self.selected.and_then(|id| self.model.channel(id));
+        let channel = self.session.selected.and_then(|id| self.model.channel(id));
         let Some(channel) = channel else {
             return div().size_full().child(empty("Тем пока нет", "Их создаёт владелец или администратор"));
         };
-        let loaded = self.model.histories.get(&channel.id).is_some_and(|h| h.loaded);
-        let messages = if self.listed.is_empty() {
-            let (title, hint) = if loaded {
+        let history = self.model.histories.get(&channel.id);
+        let messages = if history.is_none_or(|h| h.messages.is_empty()) {
+            let (title, hint) = if history.is_some_and(|h| h.loaded()) {
                 ("Пока тихо", "Напишите первое сообщение")
             } else {
                 ("", "Загрузка…")
@@ -1010,6 +1015,7 @@ impl AppView {
                 .into_any_element()
         };
         let typing: Vec<_> = self
+            .session
             .typing
             .iter()
             .filter(|(_, (c, at))| *c == channel.id && at.elapsed() < TYPING_SHOWN)
@@ -1071,7 +1077,7 @@ impl AppView {
     }
 
     fn message_row(&mut self, index: usize, cx: &mut Cx) -> AnyElement {
-        let history = self.selected.and_then(|c| self.model.histories.get(&c));
+        let history = self.session.selected.and_then(|c| self.model.histories.get(&c));
         let Some((history, m)) = history.and_then(|h| Some((h, h.messages.get(index)?))) else {
             return div().into_any_element();
         };
@@ -1129,7 +1135,7 @@ impl AppView {
         let tabs = tabs.map(|(tab, label)| {
             toggle(label, label, self.tab == tab).on_click(act(cx, move |this, _| {
                 this.tab = tab;
-                this.asking = None;
+                this.session.pending = None;
             }))
         });
         let body = div()
@@ -1191,7 +1197,10 @@ impl AppView {
             .map(|(i, plugin)| {
                 let name = &plugin.folder;
                 let allowed = self.settings.plugins.contains(name);
-                let asking = self.asking.as_ref().filter(|(asked, _)| asked == name).map(|(_, ask)| *ask);
+                let asking = match &self.session.pending {
+                    Some(Pending::Plugin(asked, ask)) if asked == name => Some(*ask),
+                    _ => None,
+                };
                 let (about, tone) = match asking {
                     Some(Ask::Allow) => (TRUST, color::moon()),
                     Some(Ask::Remove) => ("Удалить плагин? Его настройки и сохранённые файлы останутся", color::moon()),

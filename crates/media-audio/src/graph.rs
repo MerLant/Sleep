@@ -1,12 +1,15 @@
-//! How the user has wired up all sound. It comes from the [`SOURCES`], goes through
-//! nodes, never in a circle, and ends in the [`ENDS`].
+//! What the nodes of a [graph](sleep_graph) are when it carries sound. To the graph
+//! itself the microphone or the speakers are nodes like any other; that sound comes from
+//! the [`SOURCES`] and ends in the [`ENDS`] is known only here.
 //!
 //! Voices are not mixed on the way: what comes from different [`Track`]s, and from
 //! different people, goes through copies of the nodes of its own.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
+
+use sleep_graph::{Node, Refusal};
+pub use sleep_graph::{Port, Wire};
+use sleep_plugin::MAX_PORTS;
 
 use crate::extension::{CLARITY, Extension, RNNOISE, Values, extensions};
 
@@ -70,67 +73,6 @@ impl Slot {
     }
 }
 
-/// An input or an output of a node.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Port {
-    pub node: String,
-    pub number: u32,
-}
-
-impl Port {
-    pub fn new(node: &str, number: u32) -> Self {
-        Self { node: node.into(), number }
-    }
-}
-
-/// From an output to an input. In settings a text like `in:0 > rn_noise:0`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(into = "String", try_from = "String")]
-pub struct Wire {
-    pub from: Port,
-    pub to: Port,
-}
-
-impl Wire {
-    pub fn new(from: Port, to: Port) -> Self {
-        Self { from, to }
-    }
-
-    /// Between the first ports.
-    pub fn between(from: &str, to: &str) -> Self {
-        Self::new(Port::new(from, 0), Port::new(to, 0))
-    }
-
-    pub fn touches(&self, node: &str) -> bool {
-        self.from.node == node || self.to.node == node
-    }
-}
-
-impl fmt::Display for Wire {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{} > {}:{}", self.from.node, self.from.number, self.to.node, self.to.number)
-    }
-}
-
-impl From<Wire> for String {
-    fn from(wire: Wire) -> Self {
-        wire.to_string()
-    }
-}
-
-impl TryFrom<String> for Wire {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        let port = |text: &str| {
-            let (node, number) = text.rsplit_once(':')?;
-            Some(Port::new(node, number.parse().ok()?))
-        };
-        let wire = text.split_once(" > ").and_then(|(from, to)| Some(Self::new(port(from)?, port(to)?)));
-        wire.ok_or_else(|| format!("not a wire: {text}"))
-    }
-}
-
 /// Nodes whose plugin is not loaded stay in here, and let everything through.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,85 +129,57 @@ impl Graph {
         self.nodes.iter_mut().find(|s| s.id == id)
     }
 
-    /// Inputs and outputs. Any number if the plugin of the node is missing.
-    pub fn ports(&self, node: &str) -> (u32, u32) {
-        if SOURCES.contains(&node) {
-            (0, 1)
-        } else if ENDS.contains(&node) {
-            (1, 0)
-        } else {
-            let slot = self.slot(node);
-            slot.map_or((0, 0), |s| {
-                s.extension().map_or((u32::MAX, u32::MAX), |e| (e.inputs.len() as u32, e.outputs.len() as u32))
-            })
-        }
+    /// All that the graph itself gets to know: how many inputs and outputs there are.
+    fn bare(&self) -> Vec<Node> {
+        let node = |id: &str, inputs, outputs| Node { id: id.into(), inputs, outputs };
+        let slots = self.nodes.iter().map(|slot| {
+            // It may have had any if the plugin is missing.
+            let any = (MAX_PORTS, MAX_PORTS);
+            let (inputs, outputs) = slot.extension().map_or(any, |e| (e.inputs.len(), e.outputs.len()));
+            node(&slot.id, inputs as u32, outputs as u32)
+        });
+        let sources = SOURCES.iter().map(|id| node(id, 0, 1));
+        sources.chain(ENDS.iter().map(|id| node(id, 1, 0))).chain(slots).collect()
+    }
+
+    fn change<T>(&mut self, change: impl FnOnce(&mut sleep_graph::Graph) -> T) -> T {
+        let mut bare = sleep_graph::Graph { nodes: self.bare(), wires: std::mem::take(&mut self.wires) };
+        let result = change(&mut bare);
+        self.wires = bare.wires;
+        result
     }
 
     /// These nodes, and all that something of theirs gets to.
     pub fn after<'a>(&'a self, from: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
-        let mut seen: Vec<&str> = from.into_iter().collect();
-        let mut next = 0;
-        while let Some(node) = seen.get(next).copied() {
-            for wire in self.wires.iter().filter(|w| w.from.node == node) {
-                if !seen.contains(&wire.to.node.as_str()) {
-                    seen.push(&wire.to.node);
-                }
-            }
-            next += 1;
-        }
-        seen
+        sleep_graph::after(&self.wires, from)
     }
 
     pub fn reaches(&self, from: &str, to: &str) -> bool {
         self.after([from]).contains(&to)
     }
 
-    /// Any number of wires may begin or end at a port.
     pub fn connect(&mut self, wire: Wire) -> Result<(), &'static str> {
-        let Wire { from, to } = &wire;
-        if from.number >= self.ports(&from.node).1 || to.number >= self.ports(&to.node).0 {
-            return Err("Такого входа или выхода нет");
-        }
-        if self.reaches(&to.node, &from.node) {
-            return Err("Так звук пошёл бы по кругу");
-        }
         if self.wires.contains(&wire) {
             return Ok(());
         }
-        self.wires.push(wire);
-        let others = self.after([PEOPLE, PEOPLE_SOUNDS]);
-        if others.contains(&VOICE) || others.contains(&SOUNDS) {
+        self.change(|g| g.connect(wire)).map_err(|refusal| match refusal {
+            Refusal::NoSuchPort => "Такого входа или выхода нет",
+            Refusal::Circle => "Так звук пошёл бы по кругу",
+        })?;
+        if self.sends_others_back() {
             self.wires.pop();
             return Err("Звук собеседников нельзя отправить обратно в комнату");
         }
         Ok(())
     }
 
+    fn sends_others_back(&self) -> bool {
+        let others = self.after([PEOPLE, PEOPLE_SOUNDS]);
+        others.contains(&VOICE) || others.contains(&SOUNDS)
+    }
+
     pub fn disconnect(&mut self, wire: &Wire) {
         self.wires.retain(|w| w != wire);
-    }
-
-    /// Removes the wires of a node, and closes the gap: what went into an input goes to
-    /// where the output with the same number went.
-    pub fn take_out(&mut self, node: &str) {
-        let (own, mut rest): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.wires).into_iter().partition(|w| w.touches(node));
-        for into in own.iter().filter(|w| w.to.node == node) {
-            for out in own.iter().filter(|w| w.from.node == node && w.from.number == into.to.number) {
-                let joined = Wire::new(into.from.clone(), out.to.clone());
-                if !rest.contains(&joined) {
-                    rest.push(joined);
-                }
-            }
-        }
-        self.wires = rest;
-    }
-
-    /// An id that is still free.
-    pub fn free_id(&self, kind: &str) -> String {
-        let free = |id: &String| self.slot(id).is_none();
-        let numbered = (2..).map(|n| format!("{kind}-{n}"));
-        std::iter::once(kind.to_owned()).chain(numbered).find(free).unwrap_or_default()
     }
 
     /// Adds a node without wires and returns its id. If one of the kind has been removed
@@ -275,45 +189,30 @@ impl Graph {
             slot.on = true;
             return slot.id.clone();
         }
-        let id = self.free_id(kind);
+        let mut id = kind.to_owned();
+        let mut n = 2;
+        while self.slot(&id).is_some() {
+            id = format!("{kind}-{n}");
+            n += 1;
+        }
         let of = (id != kind).then(|| kind.to_owned());
         self.nodes.push(Slot { id: id.clone(), of, on: true, values: Values::new() });
         id
     }
 
-    /// Moves a node into a wire. One without an output listens there, one without an
-    /// input adds its sound.
+    /// Moves a node into a wire, see [`sleep_graph::Graph::put_into`].
     pub fn put_into(&mut self, node: &str, wire: &Wire) {
-        if wire.touches(node) || !self.wires.contains(wire) {
-            return;
-        }
-        let (inputs, outputs) = self.ports(node);
-        self.take_out(node);
-        if inputs > 0 && outputs > 0 {
-            self.disconnect(wire);
-        }
-        if inputs > 0 {
-            let _ = self.connect(Wire::new(wire.from.clone(), Port::new(node, 0)));
-        }
-        if outputs > 0 {
-            let _ = self.connect(Wire::new(Port::new(node, 0), wire.to.clone()));
-        }
+        self.change(|g| g.put_into(node, wire));
     }
 
     /// Drops what cannot be, and wires up nodes that bring sound of their own, the first
     /// time they are seen: until then a plugin like that would do nothing.
     pub fn complete(&mut self) {
-        let mut nodes: Vec<Slot> = vec![];
-        for slot in std::mem::take(&mut self.nodes) {
-            let taken = SOURCES.contains(&&*slot.id) || ENDS.contains(&&*slot.id);
-            if !taken && nodes.iter().all(|s| s.id != slot.id) {
-                nodes.push(slot);
-            }
-        }
-        self.nodes = nodes;
+        let mut seen: std::collections::HashSet<_> = SOURCES.into_iter().chain(ENDS).map(str::to_owned).collect();
+        self.nodes.retain(|s| seen.insert(s.id.clone()));
         let off: Vec<_> = self.nodes.iter().filter(|s| !s.on).map(|s| s.id.clone()).collect();
-        off.iter().for_each(|node| self.take_out(node));
-        self.wires = self.checked();
+        self.change(|g| off.iter().for_each(|node| g.take_out(node)));
+        self.check_wires();
         for extension in extensions().into_iter().filter(|e| e.inputs.is_empty()) {
             if self.nodes.iter().all(|s| s.kind() != extension.id) {
                 let id = self.add(extension.id);
@@ -330,17 +229,15 @@ impl Graph {
     }
 
     /// Settings may have been edited by hand, and a plugin may have fewer ports now.
-    pub(crate) fn checked(&self) -> Vec<Wire> {
-        let mut checked = Self { wires: vec![], nodes: self.nodes.clone() };
-        for wire in &self.wires {
-            let _ = checked.connect(wire.clone());
+    pub(crate) fn check_wires(&mut self) {
+        for wire in std::mem::take(&mut self.wires) {
+            let _ = self.connect(wire);
         }
-        checked.wires
     }
 
     /// Takes a node out of the graph. Its parameters are kept, for one of each kind.
     pub fn remove(&mut self, node: &str) {
-        self.take_out(node);
+        self.change(|g| g.take_out(node));
         let Some(kind) = self.slot(node).map(|s| s.kind().to_owned()) else { return };
         let known = Extension::find(&kind).is_some();
         self.nodes.retain(|s| if s.id == node { known } else { s.on || s.kind() != kind });
@@ -445,6 +342,9 @@ mod tests {
     fn impossible_wires_are_refused() {
         install();
         let mut g = Graph::chain(MIC, [slot("rn_noise"), slot("clarity"), slot(MIXER)]);
+        g.add("unavailable");
+        assert!(g.connect(wire("in:0 > unavailable:8")).is_err());
+        assert!(g.connect(wire("in:0 > unavailable:7")).is_ok());
         for circle in ["clarity:0 > rn_noise:0", "rn_noise:0 > rn_noise:0"] {
             assert!(g.connect(wire(circle)).unwrap_err().contains("по кругу"));
         }
@@ -471,15 +371,5 @@ mod tests {
             assert!(g.connect(wire(back)).unwrap_err().contains("обратно"), "{back}");
         }
         assert_eq!(g, before);
-    }
-
-    #[test]
-    fn a_wire_is_a_text() {
-        for text in ["in:0 > rn_noise:0", "a-b_c:7 > sounds:0"] {
-            assert_eq!(wire(text).to_string(), text);
-        }
-        for wrong in ["", "in:0", "in > out", "in:0 > out:x"] {
-            assert!(Wire::try_from(wrong.to_owned()).is_err());
-        }
     }
 }

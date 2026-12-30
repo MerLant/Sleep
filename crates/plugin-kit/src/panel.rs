@@ -1,7 +1,7 @@
 //! The usual button and [page](PAGE) for sharing a screen: the source, the sound, the size
 //! and the frame rate, and [options](Offer::options) of the plugin's own.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -157,6 +157,12 @@ const CARD: (f32, f32) = (208.0, 117.0);
 /// Of the sound, in percent.
 const FULL: u32 = 100;
 
+#[derive(Clone, Copy)]
+struct Level {
+    heard: bool,
+    volume: u32,
+}
+
 struct Basics {
     offer: Offer,
     sources: Vec<Source>,
@@ -167,10 +173,8 @@ struct Basics {
     /// The source that is shown already. It may be missing in the list, such as a window on
     /// another desktop.
     shown: Option<String>,
-    /// What is not muted.
-    heard: BTreeSet<Listen>,
-    /// How loud everything is that is not at its [full](FULL) volume, muted or not.
-    volumes: Sounds,
+    /// Muting keeps the last volume.
+    levels: BTreeMap<Listen, Level>,
     size: usize,
     rate: usize,
     adaptive: bool,
@@ -189,16 +193,18 @@ impl Basics {
             Some(shown) => *r == shown.fps,
             None => value("rate") == Some(&r.to_string()),
         });
-        // Like `on 70 Firefox`.
-        let read = |line: &str| {
-            let (state, rest) = line.split_once(' ')?;
-            let (volume, id) = rest.split_once(' ')?;
-            Some((state == "on", volume.parse::<u32>().ok()?.min(FULL), Listen::App(id.to_owned())))
+        let read = |(on, volume): (&str, &str)| {
+            Some(Level { heard: on == "on", volume: volume.parse::<u32>().ok()?.min(FULL) })
         };
-        let everything = value("everything").and_then(|v| read(&format!("{v} ")));
-        let everything = everything.map(|(on, volume, _)| (on, volume, Listen::Everything));
-        let apps = value("apps").unwrap_or_default().lines().filter_map(read);
-        let sounds: Vec<_> = everything.into_iter().chain(apps).collect();
+        let everything = value("everything")
+            .and_then(|line| line.split_once(' '))
+            .and_then(read)
+            .map(|level| (Listen::Everything, level));
+        let apps = value("apps").unwrap_or_default().lines().filter_map(|line| {
+            let (on, rest) = line.split_once(' ')?;
+            let (volume, id) = rest.split_once(' ')?;
+            Some((Listen::App(id.to_owned()), read((on, volume))?))
+        });
         let mut basics = Self {
             offer,
             sources: vec![],
@@ -206,8 +212,7 @@ impl Basics {
             failed: [None, None],
             source: shown.map(|s| s.source.clone()),
             shown: shown.map(|s| s.source.clone()),
-            heard: sounds.iter().filter(|(on, ..)| *on).map(|(.., sound)| sound.clone()).collect(),
-            volumes: sounds.into_iter().map(|(_, volume, sound)| (sound, volume)).collect(),
+            levels: everything.into_iter().chain(apps).collect(),
             size: size.unwrap_or(0),
             rate: rate.unwrap_or(offer.rates.len().saturating_sub(1)),
             options: offer.options.iter().map(|p| option(shown.map_or(values, |s| &s.options), p)).collect(),
@@ -227,29 +232,32 @@ impl Basics {
         let (sources, shown) = (&self.sources, &self.shown);
         let there = |id: &String| shown.as_ref() == Some(id) || sources.iter().any(|s| s.id == *id);
         self.source = self.source.take().filter(there);
-        let Some(sound) = self.offer.sound else { return self.heard.clear() };
+        let Some(sound) = self.offer.sound else { return self.levels.clear() };
         match (sound.apps)() {
             Ok(apps) => self.apps = apps,
             Err(e) => return (self.apps, self.failed[1]) = (vec![], Some(e)),
         }
-        let apps = &self.apps;
-        self.heard.retain(|sound| match sound {
-            Listen::App(id) => apps.iter().any(|a| a.id == *id),
-            Listen::Everything => true,
-        });
-    }
-
-    fn volume(&self, sound: &Listen) -> u32 {
-        self.volumes.get(sound).copied().unwrap_or(FULL)
-    }
-
-    /// Mutes it, or lets it be heard as loud as before. Programs are part of everything,
-    /// so it is either that or some of them.
-    fn toggle(&mut self, sound: Listen) {
-        if !self.heard.remove(&sound) {
-            self.heard.retain(|other| (*other == Listen::Everything) == (sound == Listen::Everything));
-            self.heard.insert(sound);
+        for (sound, level) in &mut self.levels {
+            if let Listen::App(id) = sound {
+                level.heard &= self.apps.iter().any(|a| a.id == *id);
+            }
         }
+    }
+
+    fn level(&self, sound: &Listen) -> Level {
+        self.levels.get(sound).copied().unwrap_or(Level { heard: false, volume: FULL })
+    }
+
+    /// The whole computer and individual programs are mutually exclusive.
+    fn toggle(&mut self, sound: Listen) {
+        let mut level = self.level(&sound);
+        level.heard = !level.heard;
+        if level.heard {
+            for (other, current) in &mut self.levels {
+                current.heard &= (*other == Listen::Everything) == (sound == Listen::Everything);
+            }
+        }
+        self.levels.insert(sound, level);
     }
 
     /// What a source sounds like, with a name for it. `None` if it cannot be captured.
@@ -286,7 +294,7 @@ impl Basics {
 
     /// How loud something is, to be changed.
     fn fader(&self, place: &str, sound: &Listen, name: &str) -> View {
-        let (volume, heard) = (self.volume(sound), self.heard.contains(sound));
+        let Level { volume, heard } = self.level(sound);
         let (symbol, verb) = if heard { ("volume-2", "Выключить") } else { ("volume-x", "Включить") };
         let switch = icon_button(format!("mute:{place}"), symbol, format!("{verb} звук {name}")).small();
         let level = slider(format!("volume:{place}"), volume as f32, (0.0, FULL as f32), 5.0).enabled(heard);
@@ -301,10 +309,9 @@ impl Basics {
         if self.offer.sound.is_none() {
             return section("Звук", [note("Этот плагин не умеет передавать звук")]);
         }
-        let names =
-            self.apps.iter().filter(|a| self.heard.contains(&Listen::App(a.id.clone()))).map(|a| a.name.as_str());
+        let names = self.apps.iter().filter(|a| self.level(&Listen::App(a.id.clone())).heard).map(|a| a.name.as_str());
         let names = names.collect::<Vec<_>>().join(", ");
-        let heard = if self.heard.contains(&Listen::Everything) {
+        let heard = if self.level(&Listen::Everything).heard {
             "Зрители слышат весь компьютер, кроме Sleep".to_owned()
         } else if names.is_empty() {
             "Зрители не слышат ничего. Включите звук под нужным окном".to_owned()
@@ -385,9 +392,9 @@ impl Basics {
             ("volume", place) => {
                 // What is muted keeps its volume.
                 if let (Some(sound), Input::Value(volume)) = (self.sound_at(place), input)
-                    && self.heard.contains(&sound)
+                    && let Some(level) = self.levels.get_mut(&sound).filter(|l| l.heard)
                 {
-                    self.volumes.insert(sound, (volume.max(0.0).round() as u32).min(FULL));
+                    level.volume = volume.round().clamp(0.0, FULL as f32) as u32;
                 }
             }
             ("mute", place) => {
@@ -428,21 +435,24 @@ impl Basics {
     }
 
     fn sounds(&self) -> Sounds {
-        let heard = self.heard.iter().map(|sound| (sound.clone(), self.volume(sound)));
-        heard.filter(|(_, volume)| *volume > 0).collect()
+        self.levels
+            .iter()
+            .filter(|(_, l)| l.heard && l.volume > 0)
+            .map(|(sound, l)| (sound.clone(), l.volume))
+            .collect()
     }
 
     fn values(&self) -> Values {
-        let state = |sound: &Listen| {
-            format!("{} {}", if self.heard.contains(sound) { "on" } else { "off" }, self.volume(sound))
-        };
-        let known: BTreeSet<_> = self.heard.iter().chain(self.volumes.keys()).collect();
-        let everything = known.contains(&Listen::Everything).then(|| ("everything", state(&Listen::Everything)));
-        let app = |sound: &&Listen| match sound {
-            Listen::App(id) => Some(format!("{} {id}", state(sound))),
-            Listen::Everything => None,
-        };
-        let apps: Vec<_> = known.iter().filter_map(app).collect();
+        let state = |l: &Level| format!("{} {}", if l.heard { "on" } else { "off" }, l.volume);
+        let everything = self.levels.get(&Listen::Everything).map(|l| ("everything", state(l)));
+        let apps: Vec<_> = self
+            .levels
+            .iter()
+            .filter_map(|(sound, level)| match sound {
+                Listen::App(id) => Some(format!("{} {id}", state(level))),
+                Listen::Everything => None,
+            })
+            .collect();
         let apps = (!apps.is_empty()).then(|| ("apps", apps.join("\n")));
         let size = self.offer.sizes.get(self.size).map(|(name, _)| ("size", (*name).to_owned()));
         let rate = self.offer.rates.get(self.rate).map(|r| ("rate", r.to_string()));
@@ -538,7 +548,7 @@ mod tests {
         set(&mut panel, "volume:of:display:1", 35.0);
         assert_eq!(Basics::open(OFFER, &panel.values(), None).sounds(), Sounds::from([(Listen::Everything, 35)]));
         // Also how loud a program was before it was muted.
-        assert_eq!(Basics::open(OFFER, &panel.values(), None).volume(&app("a")), 70);
+        assert_eq!(Basics::open(OFFER, &panel.values(), None).level(&app("a")).volume, 70);
 
         assert!(request.adaptive);
         set(&mut panel, "adaptive", 0.0);
@@ -643,7 +653,7 @@ mod tests {
         // Muted, it stays where it is, and comes back as loud.
         click(&mut panel, &["mute:app:a"]);
         set(&mut panel, "volume:app:a", 90.0);
-        assert_eq!((panel.sounds(), panel.volume(&app("a"))), (Sounds::from([(app("b"), 100)]), 40));
+        assert_eq!((panel.sounds(), panel.level(&app("a")).volume), (Sounds::from([(app("b"), 100)]), 40));
         click(&mut panel, &["mute:app:a"]);
         assert_eq!(panel.sounds(), Sounds::from([(app("a"), 40), (app("b"), 100)]));
         // Everything has the programs in it.

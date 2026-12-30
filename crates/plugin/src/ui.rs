@@ -561,6 +561,17 @@ pub fn section(title: impl Into<String>, children: impl IntoIterator<Item = View
     column(std::iter::once(title).chain(children))
 }
 
+// Optional style properties all have the same builder method.
+macro_rules! style_properties {
+    ($($(#[$doc:meta])* $name:ident: $ty:ty),* $(,)?) => {$(
+        $(#[$doc])*
+        pub fn $name(mut self, value: $ty) -> Self {
+            self.style.$name = Some(value);
+            self
+        }
+    )*};
+}
+
 impl View {
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
@@ -612,29 +623,23 @@ impl View {
 
     // Of everything.
 
-    pub fn width(mut self, width: f32) -> Self {
-        self.style.width = Some(width);
-        self
-    }
-
-    pub fn height(mut self, height: f32) -> Self {
-        self.style.height = Some(height);
-        self
-    }
-
-    pub fn min_height(mut self, height: f32) -> Self {
-        self.style.min_height = Some(height);
-        self
-    }
-
-    pub fn max_width(mut self, width: f32) -> Self {
-        self.style.max_width = Some(width);
-        self
-    }
-
-    pub fn max_height(mut self, height: f32) -> Self {
-        self.style.max_height = Some(height);
-        self
+    style_properties! {
+        width: f32,
+        height: f32,
+        min_height: f32,
+        max_width: f32,
+        max_height: f32,
+        /// Of the children, across the direction of the row or column.
+        align: Align,
+        /// Of the children, along the direction.
+        justify: Align,
+        background: Color,
+        /// Of text and icons in it.
+        color: Color,
+        border: Color,
+        /// Of icons, too.
+        text_size: f32,
+        opacity: f32,
     }
 
     /// Takes the room that is left in the row or column.
@@ -664,42 +669,8 @@ impl View {
         self
     }
 
-    /// Of the children, across the direction of the row or column.
-    pub fn align(mut self, align: Align) -> Self {
-        self.style.align = Some(align);
-        self
-    }
-
-    /// Of the children, along the direction.
-    pub fn justify(mut self, justify: Align) -> Self {
-        self.style.justify = Some(justify);
-        self
-    }
-
-    pub fn background(mut self, color: Color) -> Self {
-        self.style.background = Some(color);
-        self
-    }
-
-    /// Of text and icons in it.
-    pub fn color(mut self, color: Color) -> Self {
-        self.style.color = Some(color);
-        self
-    }
-
-    pub fn border(mut self, color: Color) -> Self {
-        self.style.border = Some(color);
-        self
-    }
-
     pub fn radius(mut self, radius: f32) -> Self {
         self.style.radius = radius;
-        self
-    }
-
-    /// Of icons, too.
-    pub fn text_size(mut self, size: f32) -> Self {
-        self.style.text_size = Some(size);
         self
     }
 
@@ -711,11 +682,6 @@ impl View {
     /// Keeps text on one line, and cuts it where the room ends.
     pub fn cut(mut self) -> Self {
         self.style.cut = true;
-        self
-    }
-
-    pub fn opacity(mut self, opacity: f32) -> Self {
-        self.style.opacity = Some(opacity);
         self
     }
 

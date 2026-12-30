@@ -151,7 +151,7 @@ enum OutState {
     Opening(Mid),
     Open(Mid),
     ToStop(Mid),
-    Stopping(Mid),
+    Stopping,
 }
 
 /// One remote participant's track as sent to this peer.
@@ -208,7 +208,7 @@ impl Peer {
             match t.state {
                 OutState::ToOpen => return false,
                 OutState::Opening(m) | OutState::Open(m) => t.state = OutState::ToStop(m),
-                OutState::ToStop(_) | OutState::Stopping(_) => {}
+                OutState::ToStop(_) | OutState::Stopping => {}
             }
             true
         });
@@ -231,7 +231,7 @@ impl Peer {
                 }
                 OutState::ToStop(mid) => {
                     api.stop_media(mid);
-                    t.state = OutState::Stopping(mid);
+                    t.state = OutState::Stopping;
                 }
                 _ => {}
             }
@@ -264,7 +264,7 @@ impl Peer {
             if let OutState::Opening(m) = t.state {
                 t.state = OutState::Open(m);
             }
-            !matches!(t.state, OutState::Stopping(_))
+            !matches!(t.state, OutState::Stopping)
         });
     }
 

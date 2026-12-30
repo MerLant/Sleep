@@ -125,6 +125,7 @@ impl Line {
         let (line, fps, adaptive) = (self.clone(), stream.request.fps, stream.request.adaptive);
         // Until it has taken over.
         let mut format = None;
+        let mut replacement = (capture != 1).then(|| (stream.plugin(), stream.request.clone()));
         let on_event = move |event| {
             // Held while sending, so that nothing comes after `stop_share`.
             let live = line.live.lock();
@@ -152,6 +153,8 @@ impl Line {
                             line.least.store(least, Ordering::Relaxed);
                             let _ = line.peer.send(command);
                         }
+                        // Keep the old selection until the first frame of the replacement.
+                        let _ = line.updates.send(Update::Sharing(replacement.take()));
                         let _ = line.wishes.send(Wish::TookOver);
                     }
                     let _ = line.peer.send(PeerCommand::Video(EncodedFrame { time: turn.time(time), data }));
@@ -328,33 +331,23 @@ impl Voice {
 
     pub fn media(&mut self, mid: &str, frame: EncodedFrame, contiguous: bool, keyframe: bool) {
         let Some(track) = self.tracks.get(mid) else { return };
-        match track.kind {
-            TrackKind::Voice => {
-                if let Some(audio) = &self.audio {
-                    audio.play(track.user_id.0, frame.time, frame.data);
-                }
-            }
-            TrackKind::Sounds => {
-                if let Some(audio) = &self.audio {
-                    audio.play_sounds(track.user_id.0, frame.time, frame.data);
-                }
-            }
-            TrackKind::ScreenSound => {
-                if let (Some(audio), Some(watching)) = (&self.audio, &self.watching)
-                    && watching.user == track.user_id
-                {
-                    audio.play_screen(frame.time, frame.data);
-                }
-            }
-            TrackKind::Screen => {
+        let user = track.user_id;
+        match (track.kind, &self.audio) {
+            (TrackKind::Screen, _) => {
                 if let Some(watching) = &self.watching
-                    && watching.user == track.user_id
+                    && watching.user == user
                     && watching.units.try_send(Unit { frame, keyframe, contiguous }).is_err()
                 {
                     // Too slow to keep up; the decoder resumes at a keyframe.
                     let _ = self.peer.send(PeerCommand::RequestKeyframe(mid.to_owned()));
                 }
             }
+            (TrackKind::Voice, Some(audio)) => audio.play(user.0, frame.time, frame.data),
+            (TrackKind::Sounds, Some(audio)) => audio.play_sounds(user.0, frame.time, frame.data),
+            (TrackKind::ScreenSound, Some(audio)) if self.watched() == Some(user) => {
+                audio.play_screen(frame.time, frame.data)
+            }
+            _ => {}
         }
     }
 
@@ -370,7 +363,6 @@ impl Voice {
 
     /// Feeds `user`'s screen to the viewer.
     pub fn watch(&mut self, user: UserId, viewer: Viewer) -> Result<()> {
-        self.stop_watching();
         let mid =
             self.tracks.values().find(|t| t.user_id == user && t.kind == TrackKind::Screen).map(|t| t.mid.clone());
         let (units, queue) = sync_channel(DECODE_QUEUE);
@@ -804,7 +796,11 @@ mod tests {
         assert!(voice.switch_share(&stream("b")));
         let b = sink("b");
         a.packet(900_001, false, &[2]);
+        assert!(told.try_recv().is_err());
         b.packet(0, true, &[3]);
+        assert!(
+            matches!(told.blocking_recv(), Some(Update::Sharing(Some(("named", request)))) if request.source == "b")
+        );
         a.packet(900_002, false, &[4]);
         b.packet(10, false, &[5]);
         let got = packets();

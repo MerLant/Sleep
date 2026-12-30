@@ -171,7 +171,7 @@ pub struct Pipeline {
     /// whether somebody speaks.
     detector: RnNoise,
     /// Somebody asks for it even without nodes.
-    detect: bool,
+    pub detect: bool,
     /// In an order in which every node comes after those it hears. Only those that
     /// can be heard, or that listen.
     slots: Vec<Slot>,
@@ -200,13 +200,12 @@ impl Pipeline {
             detected: Duration::ZERO,
             ran: false,
         };
-        new.configure(graph, detect);
+        new.configure(graph);
         new
     }
 
     /// Nodes that stay keep their state, wherever they move.
-    pub fn configure(&mut self, graph: &Graph, detect: bool) {
-        self.detect = detect;
+    pub fn configure(&mut self, graph: &Graph) {
         let plan = Plan::new(self.track, graph);
         let mut old = std::mem::take(&mut self.slots);
         let mut firsts = vec![];
@@ -222,7 +221,7 @@ impl Pipeline {
             let node = plan.order.iter().position(|(s, _)| s.id == port.node)?;
             Some(firsts[node] + port.number as usize)
         };
-        let feeds = |node: &str, input: u32| plan.feeds(node, input).iter().filter_map(place).collect::<Vec<_>>();
+        let feeds = |node: &str, input: u32| plan.feeds(node, input).into_iter().filter_map(place).collect::<Vec<_>>();
         for ((wired, extension), first) in plan.order.iter().zip(&firsts) {
             let values = extension.values(&wired.values);
             let kept = old
@@ -342,18 +341,17 @@ struct Plan<'a> {
     graph: &'a Graph,
     source: &'static str,
     /// Those that this source gets to.
-    wires: Vec<Wire>,
+    wires: Vec<&'a Wire>,
     order: Vec<(&'a graph::Slot, &'static Extension)>,
 }
 
 impl<'a> Plan<'a> {
     fn new(track: Track, graph: &'a Graph) -> Self {
-        let checked = Graph { wires: graph.checked(), nodes: graph.nodes.clone() };
         let brings =
             |s: &&graph::Slot| track == Track::Microphone && s.extension().is_some_and(|e| e.inputs.is_empty());
-        let brought = checked.nodes.iter().filter(brings).map(|s| s.id.as_str());
-        let live = checked.after(std::iter::once(track.source()).chain(brought));
-        let wires = checked.wires.iter().filter(|w| live.contains(&w.from.node.as_str())).cloned().collect();
+        let brought = graph.nodes.iter().filter(brings).map(|s| s.id.as_str());
+        let live = graph.after(std::iter::once(track.source()).chain(brought));
+        let wires = graph.wires.iter().filter(|w| live.contains(&w.from.node.as_str())).collect();
         let mut new = Self { graph, source: track.source(), wires, order: vec![] };
         for end in ENDS {
             new.visit_feeds(end, 0);
@@ -372,11 +370,11 @@ impl<'a> Plan<'a> {
     }
 
     /// The outputs that are heard at an input. Nodes that do not run let through.
-    fn feeds(&self, node: &str, input: u32) -> Vec<Port> {
+    fn feeds(&self, node: &str, input: u32) -> Vec<&'a Port> {
         let mut feeds = vec![];
         for wire in self.wires.iter().filter(|w| w.to.node == node && w.to.number == input) {
             if wire.from.node == self.source || self.running(&wire.from.node).is_some() {
-                feeds.push(wire.from.clone());
+                feeds.push(&wire.from);
             } else {
                 feeds.extend(self.feeds(&wire.from.node, wire.from.number));
             }
@@ -392,7 +390,8 @@ impl<'a> Plan<'a> {
 
     /// There are no circles among the wires.
     fn visit(&mut self, node: &str) {
-        let (Some(extension), Some(slot)) = (self.running(node), self.graph.slot(node)) else { return };
+        let Some(slot) = self.graph.slot(node).filter(|s| s.on) else { return };
+        let Some(extension) = slot.extension() else { return };
         if self.order.iter().any(|(s, _)| s.id == node) {
             return;
         }
@@ -479,12 +478,12 @@ mod tests {
         assert_eq!((out.voice[0], out.sounds[0], out.speakers[0]), (0.1, 0.5, 0.0));
         // In the voice as well, until the user pulls out both wires.
         connect(&mut g, "beeper:0 > out:0");
-        p.configure(&g, false);
+        p.configure(&g);
         p.message(BEEPER, Box::new("0-9"));
         let out = run(&mut p, 0.1);
         assert_eq!((out.voice[0], out.sounds[0]), (0.6, 0.5));
         g.wires.retain(|w| !w.touches(BEEPER));
-        p.configure(&g, false);
+        p.configure(&g);
         assert_eq!(p.probes().count(), 0);
         assert!(p.has_voice());
         assert_eq!(run(&mut p, 0.1).sounds[0], 0.0);
@@ -511,7 +510,7 @@ mod tests {
         let mut p = Pipeline::new(MIC, who, &g, false).ready();
         assert!((run(&mut p, 0.1).voice[0] - 0.3).abs() < 1e-6 && (heard() - 0.3).abs() < 1e-6);
         g.put_into(LISTENER, &Wire::try_from("in:0 > mixer:0".to_owned()).unwrap());
-        p.configure(&g, false);
+        p.configure(&g);
         assert!((run(&mut p, 0.1).voice[0] - 0.3).abs() < 1e-6 && (heard() - 0.1).abs() < 1e-6);
     }
 
@@ -554,11 +553,11 @@ mod tests {
         }
         let mut p = pipeline(&chain([slot("gone")]));
         assert_eq!(p.process(&sine(), |e| panic!("{e}")).voice, sine());
-        p.configure(&chain([slot("gone"), slot(RNNOISE)]), false);
+        p.configure(&chain([slot("gone"), slot(RNNOISE)]));
         assert_ne!(p.process(&sine(), |e| panic!("{e}")).voice, sine());
         // Without a wire to it, the end is silent.
         let none = Graph { wires: vec![], nodes: vec![slot(RNNOISE)] };
-        p.configure(&none, false);
+        p.configure(&none);
         assert!(p.process(&sine(), |e| panic!("{e}")).voice == SILENCE && !p.has_voice());
     }
 
@@ -567,7 +566,7 @@ mod tests {
         let mut p = pipeline(&chain([beeper(40.0)]));
         p.message(BEEPER, Box::new("0-2"));
         run(&mut p, 0.0);
-        p.configure(&chain([slot(CLARITY), beeper(10.0), slot(RNNOISE)]), false);
+        p.configure(&chain([slot(CLARITY), beeper(10.0), slot(RNNOISE)]));
         assert!((run(&mut p, 0.0).sounds[0] - 0.1).abs() < 1e-3);
         assert_eq!(run(&mut p, 0.0).sounds[0], 0.0);
     }

@@ -2,9 +2,9 @@
 //! what they ask for.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -22,7 +22,7 @@ use sleep_media_audio::{Control, Extension};
 use sleep_plugin::ui::{
     self, Action, Align, Color, Image, Input, Look, Pointer, Region, Shape, Side, Style, View, What,
 };
-use sleep_protocol::{ChannelId, ChannelKind};
+use sleep_protocol::ChannelKind;
 use sleep_ui::{color, icon};
 
 use super::{AppView, Center, Stage};
@@ -32,26 +32,12 @@ use crate::plugin_ui::{Beside, Host, Parts, UiEvent, drawing};
 type Cx<'a> = gpui::Context<'a, AppView>;
 
 /// Who gets to know what the user does with a [`View`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Owner {
     /// The plugin with this folder.
     Plugin(&'static str),
     /// The settings of the node with this id in the graph.
-    Node(&'static str),
-}
-
-impl Owner {
-    /// Keeps every id for good. There are only as many as the user has nodes.
-    pub fn node(id: &str) -> Self {
-        static IDS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-        let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = ids.get(id) {
-            return Self::Node(known);
-        }
-        let new: &'static str = Box::leak(id.into());
-        ids.insert(new);
-        Self::Node(new)
-    }
+    Node(Arc<str>),
 }
 
 /// What a plugin says about a value that the user is changing arrives late. It must
@@ -105,17 +91,12 @@ enum Widget {
 
 type WidgetId = (Owner, String);
 
-/// The topic, and the revision of the model.
-type MessagesOf = (Option<ChannelId>, u64);
-
 /// Everything [`AppView`] keeps for the UI of plugins.
 #[derive(Default)]
 pub struct PluginUi {
     /// In the order in which the plugins were switched on.
     hosts: Vec<(&'static str, Host)>,
     parts: Parts,
-    /// The page of the plugin that is in the middle of the window.
-    page: String,
     widgets: HashMap<WidgetId, Widget>,
     /// Textures by the address of their pixels, which are kept so that no others get it.
     pictures: HashMap<*const u8, (Arc<[u8]>, Arc<gpui::RenderImage>)>,
@@ -123,8 +104,7 @@ pub struct PluginUi {
     stale: bool,
     /// The canvas the mouse button went down on.
     pressed: Option<WidgetId>,
-    /// The messages of a topic, and in which state of the model.
-    messages: Option<(MessagesOf, Arc<[ui::Message]>)>,
+    pub(super) messages: Option<Arc<[ui::Message]>>,
 }
 
 impl AppView {
@@ -141,7 +121,7 @@ impl AppView {
             };
             self.plugin_ui.hosts.push((folder, host));
         }
-        if let Center::Page(folder) = self.center
+        if let Center::Page(folder, _) = &self.center
             && self.host(folder).is_none()
         {
             self.center = Center::Content;
@@ -153,7 +133,7 @@ impl AppView {
 
     /// Only the plugin has the button that stops it.
     fn stop_orphaned_sharing(&self) {
-        if self.shown.as_ref().is_some_and(|(folder, _)| self.host(folder).is_none()) {
+        if self.session.shown.as_ref().is_some_and(|(folder, _)| self.host(folder).is_none()) {
             self.backend.send(Command::Share(None));
         }
     }
@@ -184,7 +164,7 @@ impl AppView {
                 hosts.remove(i);
                 self.stop_orphaned_sharing();
                 self.collect_parts();
-                if self.center == Center::Page(folder) {
+                if matches!(&self.center, Center::Page(by, _) if *by == folder) {
                     self.center = Center::Content;
                 }
                 self.notify(format!("Интерфейс плагина «{folder}» остановлен: {e}"), cx);
@@ -201,12 +181,11 @@ impl AppView {
             Action::Notify(text) => self.notify(text, cx),
             Action::Open(page) => {
                 if self.stage == Stage::Main {
-                    self.plugin_ui.page = page;
-                    self.center = Center::Page(folder);
+                    self.center = Center::Page(folder, page);
                 }
             }
             Action::Close => {
-                if self.center == Center::Page(folder) {
+                if matches!(&self.center, Center::Page(by, _) if *by == folder) {
                     self.center = Center::Content;
                 }
             }
@@ -257,7 +236,10 @@ impl AppView {
         let everything = self.what_plugins_know();
         let mut hosts = std::mem::take(&mut self.plugin_ui.hosts);
         for (folder, host) in &mut hosts {
-            let page = (self.center == Center::Page(folder)).then(|| self.plugin_ui.page.clone());
+            let page = match &self.center {
+                Center::Page(by, id) if by == folder => Some(id.clone()),
+                _ => None,
+            };
             let (shown, nodes) = (self.shown_by(folder).cloned(), self.own_nodes(folder));
             host.tell(ui::App { page, shown, nodes, ..everything.clone() });
         }
@@ -282,18 +264,19 @@ impl AppView {
             return ui::App::default();
         }
         let model = &self.model;
-        let state = (self.selected, model.revision);
-        let messages = match &self.plugin_ui.messages {
-            Some((of, messages)) if *of == state => messages.clone(),
-            _ => {
-                let history = self.selected.and_then(|c| model.histories.get(&c));
-                let messages = history.iter().flat_map(|h| &h.messages);
-                messages
+        let messages = self
+            .plugin_ui
+            .messages
+            .get_or_insert_with(|| {
+                self.session
+                    .selected
+                    .and_then(|c| model.histories.get(&c))
+                    .into_iter()
+                    .flat_map(|h| &h.messages)
                     .map(|m| ui::Message { id: m.id.0, author: m.author_id.0, text: m.content.clone() })
-                    .collect::<Arc<[_]>>()
-            }
-        };
-        self.plugin_ui.messages = Some((state, messages.clone()));
+                    .collect()
+            })
+            .clone();
         let channels = |kind: ChannelKind| {
             let channels = model.channels.iter().filter(move |c| c.kind == kind);
             channels.map(|c| ui::Channel { id: c.id.0, name: c.name.clone() }).collect()
@@ -315,13 +298,13 @@ impl AppView {
             people: model.members().into_iter().map(person).collect(),
             rooms: channels(ChannelKind::Voice),
             topics: channels(ChannelKind::Text),
-            room: self.voice.as_ref().map(|v| v.channel.0),
-            connected: self.voice.as_ref().is_some_and(|v| v.connected),
+            room: self.session.voice.as_ref().map(|v| v.channel.0),
+            connected: self.session.voice.as_ref().is_some_and(|v| v.connected),
             muted: self.muted,
             deafened: self.deafened,
-            topic: self.selected.map(|c| c.0),
+            topic: self.session.selected.map(|c| c.0),
             messages,
-            watching: self.watching.map(|u| u.0),
+            watching: self.watched().map(|u| u.0),
             page: None,
             shown: None,
             nodes: vec![],
@@ -330,7 +313,7 @@ impl AppView {
 
     // ---- what the user does ----
 
-    pub fn view_input(&mut self, owner: Owner, id: &str, input: Input) {
+    pub fn view_input(&mut self, owner: &Owner, id: &str, input: Input) {
         match owner {
             Owner::Plugin(folder) => {
                 if let Some(host) = self.host(folder) {
@@ -351,7 +334,7 @@ impl AppView {
     pub fn plugin_views(&self) -> Vec<(Owner, Rc<View>)> {
         let plugins = self.plugin_ui.hosts.iter().flat_map(|(folder, host)| {
             let owner = Owner::Plugin(folder);
-            host.views().map(move |view| (owner, view.clone()))
+            host.views().map(move |view| (owner.clone(), view.clone()))
         });
         plugins.collect()
     }
@@ -374,7 +357,7 @@ impl AppView {
                     self.plugin_ui.pictures.extend(picture.map(|p| (data.as_ptr(), p)));
                 }
                 let Some(id) = &view.id else { return };
-                let id = (*owner, id.clone());
+                let id = (owner.clone(), id.clone());
                 if self.plugin_ui.widgets.contains_key(&id) {
                     return;
                 }
@@ -397,7 +380,7 @@ impl AppView {
             _ => true,
         };
         if news {
-            self.view_input(id.0, &id.1, input);
+            self.view_input(&id.0, &id.1, input);
         }
     }
 
@@ -445,8 +428,7 @@ impl AppView {
         self.plugin_ui.parts.window.iter().map(|p| self.beside("window", p, cx)).collect()
     }
 
-    pub fn page_view(&self, folder: &'static str, cx: &mut Cx) -> AnyElement {
-        let page = &self.plugin_ui.page;
+    pub fn page_view(&self, folder: &'static str, page: &str, cx: &mut Cx) -> AnyElement {
         let shown = self.host(folder).and_then(|h| h.page(page));
         let body = match shown {
             Some((_, view)) => self.draw(Owner::Plugin(folder), &format!("{folder}-page-{page}"), view, false, cx),
@@ -473,12 +455,12 @@ impl AppView {
         let id = view.id.clone().unwrap_or_default();
         let all = |stacked, cx: &mut Cx| -> Vec<_> {
             let children = view.children().iter().enumerate();
-            children.map(|(i, child)| self.draw(owner, &format!("{path}.{i}"), child, stacked, cx)).collect()
+            children.map(|(i, child)| self.draw(owner.clone(), &format!("{path}.{i}"), child, stacked, cx)).collect()
         };
         // An element that has no size of its own fills the one it is given.
         let wide = style.width.is_some() || style.grow;
         let inner = SharedString::from(format!("{path}.inner"));
-        let widget = self.plugin_ui.widgets.get(&(owner, id.clone()));
+        let widget = self.plugin_ui.widgets.get(&(owner.clone(), id.clone()));
         let element = match &view.what {
             What::Row(_) => base.flex().children(all(false, cx)),
             What::Column(_) => base.flex().flex_col().children(all(true, cx)),
@@ -578,7 +560,7 @@ impl AppView {
                 let switch = Switch::new(path).small().checked(value != 0.0);
                 return switch
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                        this.view_input(owner, &id, Input::Value(f32::from(*on)));
+                        this.view_input(&owner, &id, Input::Value(f32::from(*on)));
                         cx.notify();
                     }))
                     .into_any_element();
@@ -586,6 +568,7 @@ impl AppView {
             Control::Range { min, max, step, unit } => (min, max, step, unit),
         };
         let button = |name, label, to: f32, usable| {
+            let owner = owner.clone();
             let id = id.clone();
             Button::new(SharedString::from(format!("{path}-{name}")))
                 .xsmall()
@@ -593,7 +576,7 @@ impl AppView {
                 .label(label)
                 .disabled(!usable)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_input(owner, &id, Input::Value(to.max(min).min(max)));
+                    this.view_input(&owner, &id, Input::Value(to.max(min).min(max)));
                     cx.notify();
                 }))
         };
@@ -622,7 +605,7 @@ fn click(
         // Not for whatever it is in.
         cx.stop_propagation();
         let _ = app.update(cx, |this, cx| {
-            this.view_input(owner, &id, Input::Click);
+            this.view_input(&owner, &id, Input::Click);
             cx.notify();
         });
     }
@@ -791,7 +774,7 @@ fn painting(
                         return;
                     }
                     let (x, y) = scale.back(at);
-                    this.view_input(key.0, &key.1, Input::Pointer { pointer, x, y });
+                    this.view_input(&key.0, &key.1, Input::Pointer { pointer, x, y });
                     cx.notify();
                 });
             };

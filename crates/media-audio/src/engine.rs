@@ -129,7 +129,11 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     /// `on_event` runs on the audio thread and must not block.
-    pub fn start(settings: Settings, on_event: impl FnMut(AudioEvent) + Send + 'static) -> Result<Self, AudioError> {
+    pub fn start(
+        mut settings: Settings,
+        on_event: impl FnMut(AudioEvent) + Send + 'static,
+    ) -> Result<Self, AudioError> {
+        settings.graph.check_wires();
         let uplink = Uplink::new(&settings)?;
         let (control, inbox) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -234,7 +238,6 @@ struct Uplink {
     pipeline: Pipeline,
     /// Open while somebody speaks, and while a clip sounds.
     holds: [Hold; 2],
-    only_speech: bool,
     /// What the user hears of their own nodes.
     monitor: Monitor,
     monitored: Hold,
@@ -260,7 +263,6 @@ impl Uplink {
             sounds: Outgoing::new(Application::Audio, Signal::Music, SOUNDS_BITRATE)?,
             pipeline: Pipeline::new(Track::Microphone, Source::Microphone, &settings.graph, settings.only_speech),
             holds: Default::default(),
-            only_speech: settings.only_speech,
             monitor: Monitor::default(),
             monitored: Hold::default(),
             check: None,
@@ -278,8 +280,7 @@ impl Uplink {
     }
 
     fn configure(&mut self, settings: &Settings) {
-        self.only_speech = settings.only_speech;
-        self.pipeline.configure(&settings.graph, settings.only_speech);
+        self.pipeline.detect = settings.only_speech;
         self.pipeline.probing = settings.metered;
         if settings.check != self.check {
             self.check = settings.check;
@@ -287,9 +288,7 @@ impl Uplink {
         }
         if self.check.is_some_and(|c| c.as_other) {
             let new = || Pipeline::new(Track::Voices, Source::Microphone, &settings.graph, false);
-            let echo = self.echo.get_or_insert_with(new);
-            echo.configure(&settings.graph, false);
-            echo.probing = settings.metered;
+            self.echo.get_or_insert_with(new).probing = settings.metered;
         } else {
             self.echo = None;
         }
@@ -309,7 +308,7 @@ impl Uplink {
         self.monitor.push(monitored.then_some(&out.speakers));
         let (voice, sounds) = (&out.voice, &out.sounds);
         let [speaking, sounding] = &mut self.holds;
-        let speaks = speaking.open(out.speech >= SPEECH) || !self.only_speech;
+        let speaks = speaking.open(out.speech >= SPEECH) || !self.pipeline.detect;
         let speaks = speaks && self.pipeline.has_voice();
         let sounding = sounding.open(audible(sounds));
         self.listen(if speaks { *voice } else { [0.0; CHUNK] }, emit);
@@ -627,13 +626,26 @@ impl Worker {
     /// Returns true when the devices must be reopened.
     fn control(&mut self, control: Control) -> bool {
         match control {
-            Control::Settings(new) => {
+            Control::Settings(mut new) => {
                 let reopen = new.input != self.settings.input || new.output != self.settings.output;
+                // Validate once for all participants. Moving a fader leaves every node alone.
+                let changed = new.graph != self.settings.graph;
+                if changed {
+                    new.graph.check_wires();
+                    self.uplink.pipeline.configure(&new.graph);
+                    if let Some(echo) = &mut self.uplink.echo {
+                        echo.configure(&new.graph);
+                    }
+                }
                 self.uplink.configure(&new);
-                for voice in self.voices.values_mut() {
-                    for part in [&mut voice.voice, &mut voice.sounds] {
-                        part.pipeline.configure(&new.graph, false);
-                        part.pipeline.probing = new.metered;
+                if changed || new.metered != self.settings.metered {
+                    for pipeline in
+                        self.voices.values_mut().flat_map(|v| [&mut v.voice.pipeline, &mut v.sounds.pipeline])
+                    {
+                        if changed {
+                            pipeline.configure(&new.graph);
+                        }
+                        pipeline.probing = new.metered;
                     }
                 }
                 self.measure(&new);
@@ -832,6 +844,26 @@ mod tests {
     use super::*;
     use crate::ScreenEncoder;
     use crate::testing::{BEEPER, beeper, slot};
+
+    #[test]
+    fn changing_meters_and_wires_updates_existing_pipelines() {
+        let mut settings = Settings { graph: Graph::plain(), ..Settings::default() };
+        let uplink = Uplink::new(&settings).unwrap();
+        let mut worker = Worker::new(settings.clone(), uplink, Box::new(|_| {}));
+        assert!(worker.uplink.pipeline.has_voice());
+        assert!(!worker.voice(1).unwrap().voice.pipeline.probing);
+        settings.metered = true;
+        settings.check = Some(Check { as_other: true, hear: false });
+        assert!(!worker.control(Control::Settings(settings.clone())));
+        assert!(worker.uplink.echo.as_ref().unwrap().probing);
+        let remote = worker.voice(1).unwrap();
+        assert!(remote.voice.pipeline.probing && remote.sounds.pipeline.probing);
+        settings.graph.wires.clear();
+        settings.check = None;
+        assert!(!worker.control(Control::Settings(settings)));
+        assert!(!worker.uplink.pipeline.has_voice());
+        assert!(worker.uplink.echo.is_none());
+    }
 
     /// Encoder → lossy "network" → jitter buffer → decoder, without devices.
     #[test]

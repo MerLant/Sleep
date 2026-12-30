@@ -14,7 +14,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{AudioEngine, Check, Meters};
 use sleep_media_core::{PeerEvent, local_ip_towards};
-use sleep_media_video::{Picture, Shown, Sounds, Stream, Viewer};
+use sleep_media_video::{Picture, Request, Shown, Sounds, Stream, Viewer};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -34,27 +34,20 @@ pub struct Credentials {
     pub register: Option<String>,
 }
 
+pub struct HistoryRequest {
+    pub id: u64,
+    pub channel: ChannelId,
+    pub before: Option<MessageId>,
+}
+
 pub enum Command {
-    /// Use the token from the keychain, if there is one.
-    Resume {
-        server: String,
-    },
     SignIn(Credentials),
     SignOut,
-    LoadHistory {
-        channel: ChannelId,
-        before: Option<MessageId>,
-    },
-    SendMessage {
-        channel: ChannelId,
-        content: String,
-    },
+    LoadHistory(HistoryRequest),
+    SendMessage(ChannelId, MessageBody),
     Typing(ChannelId),
     DeleteMessage(MessageId),
-    CreateChannel {
-        name: String,
-        kind: ChannelKind,
-    },
+    CreateChannel(CreateChannel),
     DeleteChannel(ChannelId),
     CreateInvite,
     JoinVoice(ChannelId),
@@ -85,16 +78,11 @@ pub enum Command {
 
 pub enum Update {
     SignedIn,
-    SignedOut {
-        reason: Option<String>,
-    },
+    SignedOut(Option<String>),
     Online(bool),
     Server(ServerEvent),
-    History {
-        channel: ChannelId,
-        page: Vec<Message>,
-    },
-    HistoryFailed(ChannelId),
+    History(HistoryRequest, Option<Vec<Message>>),
+    Created(Channel),
     /// The channel we are in or joining.
     Voice(Option<ChannelId>),
     VoiceConnected,
@@ -108,7 +96,7 @@ pub enum Update {
         inputs: Vec<String>,
         outputs: Vec<String>,
     },
-    Sharing(bool),
+    Sharing(Option<(&'static str, Request)>),
     ShareEnded(String),
     /// Somebody's screen can no longer be shown.
     WatchEnded(String),
@@ -269,15 +257,13 @@ enum CallError {
 
 /// Results of background work, tagged so that stale ones can be ignored.
 enum Internal {
-    SignedIn {
-        api: Api,
-    },
-    SignInFailed(String),
+    SignedIn(Api),
+    Reply(Update),
     Event(ServerEvent),
     Socket(Option<UnboundedSender<ClientCommand>>),
     Expired,
     Resolved {
-        channel: ChannelId,
+        generation: u64,
         result: Result<SocketAddr>,
     },
     Peer {
@@ -290,7 +276,7 @@ enum Internal {
         result: Result<(), String>,
     },
     /// The pause after a lost connection is over.
-    Rejoin(ChannelId),
+    Rejoin(u64),
 }
 
 struct Login {
@@ -310,7 +296,7 @@ struct Actor {
     alone: Option<AudioEngine>,
     updates: UnboundedSender<Update>,
     internal: UnboundedSender<Internal>,
-    inbox: Option<UnboundedReceiver<Internal>>,
+    inbox: UnboundedReceiver<Internal>,
     http: reqwest::Client,
     login: Option<Login>,
     voice: Option<Voice>,
@@ -335,7 +321,7 @@ impl Actor {
             alone: None,
             updates,
             internal,
-            inbox: Some(inbox),
+            inbox,
             http,
             login: None,
             voice: None,
@@ -347,14 +333,18 @@ impl Actor {
     }
 
     async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
-        let Some(mut inbox) = self.inbox.take() else { return };
+        let server = &self.settings.server;
+        match (parse_server(server), settings::load_token(server)) {
+            (Ok(base), Some(token)) => self.signed_in(Api { http: self.http.clone(), base, token }),
+            _ => self.update(Update::SignedOut(None)),
+        }
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(c) => self.command(c),
                     None => return,
                 },
-                Some(event) = inbox.recv() => self.internal(event),
+                Some(event) = self.inbox.recv() => self.internal(event),
             }
         }
     }
@@ -377,72 +367,59 @@ impl Actor {
     fn api<T: Send + 'static, F>(
         &self,
         call: impl FnOnce(Api) -> F,
-        done: impl FnOnce(Result<T>, &UnboundedSender<Update>) + Send + 'static,
+        done: impl FnOnce(Option<T>) -> Option<Update> + Send + 'static,
     ) where
         F: Future<Output = Result<T, CallError>> + Send + 'static,
     {
         let Some(login) = &self.login else { return };
         let future = call(login.api.clone());
-        let (updates, internal) = (self.updates.clone(), self.internal.clone());
+        let internal = self.internal.clone();
         tokio::spawn(async move {
-            match future.await {
-                Ok(v) => done(Ok(v), &updates),
-                Err(CallError::Unauthorized) => {
-                    let _ = internal.send(Internal::Expired);
-                }
+            let value = match future.await {
+                Ok(v) => Some(v),
+                Err(CallError::Unauthorized) => return drop(internal.send(Internal::Expired)),
                 Err(CallError::Other(e)) => {
-                    let _ = updates.send(Update::Notice(e.to_string()));
-                    done(Err(e), &updates);
+                    let _ = internal.send(Internal::Reply(Update::Notice(e.to_string())));
+                    None
                 }
+            };
+            if let Some(update) = done(value) {
+                let _ = internal.send(Internal::Reply(update));
             }
         });
     }
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Resume { server } => match (parse_server(&server), settings::load_token(&server)) {
-                (Ok(base), Some(token)) => self.signed_in(Api { http: self.http.clone(), base, token }),
-                _ => self.update(Update::SignedOut { reason: None }),
-            },
             Command::SignIn(c) => self.sign_in(c),
             Command::SignOut => {
                 settings::forget_token(&self.settings.server);
-                self.api(
-                    |api| async move { api.call(Method::POST, "/auth/logout", NO_BODY).await.map(drop) },
-                    |_, _| {},
-                );
+                self.post(Method::POST, "/auth/logout".into(), None::<()>);
                 self.sign_out(None);
             }
-            Command::LoadHistory { channel, before } => {
-                let before = before.map(|b| format!("?before={b}")).unwrap_or_default();
-                let path = format!("/channels/{channel}/messages{before}");
+            Command::LoadHistory(request) => {
+                let HistoryRequest { channel, before, .. } = request;
+                let query = before.map(|b| format!("?before={b}")).unwrap_or_default();
+                let path = format!("/channels/{channel}/messages{query}");
                 self.api(
-                    move |api| async move { api.json::<Vec<Message>>(Method::GET, &path, NO_BODY).await },
-                    move |page, updates| {
-                        let _ = updates.send(match page {
-                            Ok(page) => Update::History { channel, page },
-                            Err(_) => Update::HistoryFailed(channel),
-                        });
-                    },
+                    move |api| async move { api.json(Method::GET, &path, NO_BODY).await },
+                    move |page| Some(Update::History(request, page)),
                 );
             }
             // The results of these come back as server events.
-            Command::SendMessage { channel, content } => {
-                self.post(Method::POST, format!("/channels/{channel}/messages"), Some(MessageBody { content }));
+            Command::SendMessage(channel, body) => {
+                self.post(Method::POST, format!("/channels/{channel}/messages"), Some(body));
             }
             Command::Typing(channel_id) => self.to_server(ClientCommand::Typing { channel_id }),
             Command::DeleteMessage(id) => self.post(Method::DELETE, format!("/messages/{id}"), None::<()>),
-            Command::CreateChannel { name, kind } => {
-                self.post(Method::POST, "/channels".into(), Some(CreateChannel { name, kind }));
-            }
+            Command::CreateChannel(body) => self.api(
+                move |api| async move { api.json(Method::POST, "/channels", Some(&body)).await },
+                |channel| channel.map(Update::Created),
+            ),
             Command::DeleteChannel(id) => self.post(Method::DELETE, format!("/channels/{id}"), None::<()>),
             Command::CreateInvite => self.api(
                 |api| async move { api.json::<Invite>(Method::POST, "/invites", NO_BODY).await },
-                |invite, updates| {
-                    if let Ok(i) = invite {
-                        let _ = updates.send(Update::Invite(i.code));
-                    }
-                },
+                |invite| invite.map(|i| Update::Invite(i.code)),
             ),
             Command::JoinVoice(channel) => {
                 self.rejoin_pause = Duration::ZERO;
@@ -504,7 +481,7 @@ impl Actor {
     }
 
     fn post<B: Serialize + Send + Sync + 'static>(&self, method: Method, path: String, body: Option<B>) {
-        self.api(move |api| async move { api.call(method, &path, body.as_ref()).await.map(drop) }, |_, _| {});
+        self.api(move |api| async move { api.call(method, &path, body.as_ref()).await.map(drop) }, |_| None);
     }
 
     // ---- session ----
@@ -512,7 +489,7 @@ impl Actor {
     fn sign_in(&mut self, c: Credentials) {
         let base = match parse_server(&c.server).and_then(|u| check_transport(&u).map(|()| u)) {
             Ok(u) => u,
-            Err(e) => return self.update(Update::SignedOut { reason: Some(e.to_string()) }),
+            Err(e) => return self.update(Update::SignedOut(Some(e.to_string()))),
         };
         let mut api = Api { http: self.http.clone(), base, token: String::new() };
         let internal = self.internal.clone();
@@ -534,10 +511,12 @@ impl Actor {
                 Ok(auth) => {
                     settings::save_token(&c.server, &auth.token);
                     api.token = auth.token;
-                    Internal::SignedIn { api }
+                    Internal::SignedIn(api)
                 }
-                Err(CallError::Unauthorized) => Internal::SignInFailed("Неверный логин или пароль".into()),
-                Err(CallError::Other(e)) => Internal::SignInFailed(e.to_string()),
+                Err(CallError::Unauthorized) => {
+                    Internal::Reply(Update::SignedOut(Some("Неверный логин или пароль".into())))
+                }
+                Err(CallError::Other(e)) => Internal::Reply(Update::SignedOut(Some(e.to_string()))),
             });
         });
     }
@@ -550,6 +529,8 @@ impl Actor {
     }
 
     fn sign_out_quietly(&mut self) {
+        // Discard all pending HTTP, socket and media replies from the previous login.
+        (self.internal, self.inbox) = unbounded_channel();
         self.wanted = None;
         self.end_voice();
         if let Some(login) = self.login.take() {
@@ -559,13 +540,13 @@ impl Actor {
 
     fn sign_out(&mut self, reason: Option<String>) {
         self.sign_out_quietly();
-        self.update(Update::SignedOut { reason });
+        self.update(Update::SignedOut(reason));
     }
 
     fn internal(&mut self, event: Internal) {
         match event {
-            Internal::SignedIn { api } => self.signed_in(api),
-            Internal::SignInFailed(reason) => self.update(Update::SignedOut { reason: Some(reason) }),
+            Internal::SignedIn(api) => self.signed_in(api),
+            Internal::Reply(update) => self.update(update),
             Internal::Expired => {
                 if self.login.is_some() {
                     settings::forget_token(&self.settings.server);
@@ -584,13 +565,11 @@ impl Actor {
                 }
             }
             Internal::Event(event) => self.server_event(event),
-            Internal::Resolved { channel, result } => self.start_voice(channel, result),
+            Internal::Resolved { generation, result } if generation == self.generation => self.start_voice(result),
             Internal::Peer { generation, event } if generation == self.generation => self.peer_event(event),
-            Internal::Peer { .. } => {}
             Internal::ShareStarted { number, result } => self.share_started(number, result),
-            // Unless the user has left or something else has rejoined.
-            Internal::Rejoin(channel) if self.wanted == Some(channel) && self.voice.is_none() => self.join(),
-            Internal::Rejoin(_) => {}
+            Internal::Rejoin(generation) if generation == self.generation => self.join(),
+            Internal::Peer { .. } | Internal::Resolved { .. } | Internal::Rejoin(_) => {}
         }
     }
 
@@ -617,7 +596,6 @@ impl Actor {
             ServerEvent::VoiceOffer { .. } | ServerEvent::VoiceClosed { .. } => {}
             ServerEvent::Error { message } => self.notice(message),
             event => {
-                let ready = matches!(event, ServerEvent::Ready { .. });
                 if let ServerEvent::Ready { me, protocol, .. } = &event {
                     if *protocol != PROTOCOL_VERSION {
                         return self.sign_out(Some("Версии клиента и сервера несовместимы".into()));
@@ -625,10 +603,10 @@ impl Actor {
                     if let Some(login) = &mut self.login {
                         login.me = Some(*me);
                     }
-                }
-                self.update(Update::Server(event));
-                if ready && self.wanted.is_some() {
+                    self.update(Update::Server(event));
                     self.join();
+                } else {
+                    self.update(Update::Server(event));
                 }
             }
         }
@@ -641,6 +619,7 @@ impl Actor {
         self.end_voice();
         let Some(login) = &self.login else { return };
         self.update(Update::Voice(Some(channel)));
+        let generation = self.generation;
         let (base, internal) = (login.api.base.clone(), self.internal.clone());
         tokio::spawn(async move {
             let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']).to_owned();
@@ -649,17 +628,14 @@ impl Actor {
                 Ok(found) => media_address(found.collect()).context("адрес сервера не найден"),
                 Err(e) => Err(e.into()),
             };
-            let _ = internal.send(Internal::Resolved { channel, result });
+            let _ = internal.send(Internal::Resolved { generation, result });
         });
     }
 
-    fn start_voice(&mut self, channel: ChannelId, server: Result<SocketAddr>) {
-        if self.wanted != Some(channel) || self.voice.is_some() {
-            return;
-        }
+    fn start_voice(&mut self, server: Result<SocketAddr>) {
+        let Some(channel) = self.wanted else { return };
         let Some(me) = self.login.as_ref().and_then(|l| l.me) else { return };
-        static GENERATION: AtomicU64 = AtomicU64::new(1);
-        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        let generation = self.generation;
         let internal = self.internal.clone();
         // Two engines would fight for the devices.
         self.alone = None;
@@ -670,8 +646,6 @@ impl Actor {
         });
         match started {
             Ok((voice, offer)) => {
-                self.generation = generation;
-                self.connected = None;
                 self.voice = Some(voice);
                 self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer });
             }
@@ -685,10 +659,10 @@ impl Actor {
     }
 
     fn end_voice(&mut self) {
-        self.generation = 0;
-        if self.voice.take().is_some() {
-            self.update(Update::Sharing(false));
-        }
+        // Invalidate address lookups, peer events and retries, even for the same room.
+        self.generation += 1;
+        self.connected = None;
+        self.voice = None;
         self.update(Update::Voice(None));
         self.apply_audio();
     }
@@ -722,10 +696,11 @@ impl Actor {
                 // Closes the devices for the time of the pause.
                 self.end_voice();
                 self.update(Update::Voice(Some(channel)));
+                let generation = self.generation;
                 let internal = self.internal.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(pause).await;
-                    let _ = internal.send(Internal::Rejoin(channel));
+                    let _ = internal.send(Internal::Rejoin(generation));
                 });
             }
         }
@@ -777,14 +752,11 @@ impl Actor {
 
     fn watch(&mut self, viewer: Option<(UserId, Viewer)>) {
         let Some(voice) = &mut self.voice else { return };
-        let mut watched = None;
-        if let Some((user, viewer)) = viewer {
-            match voice.watch(user, viewer) {
-                Ok(()) => watched = Some(user),
-                Err(e) => self.update(Update::WatchEnded(format!("{e:#}"))),
-            }
-        } else {
-            voice.stop_watching();
+        voice.stop_watching();
+        let error = viewer.and_then(|(user, viewer)| voice.watch(user, viewer).err());
+        let watched = voice.watched();
+        if let Some(e) = error {
+            self.update(Update::WatchEnded(format!("{e:#}")));
         }
         // Every screen has its own volume.
         self.apply_audio();
@@ -795,7 +767,7 @@ impl Actor {
         let Some(voice) = &mut self.voice else { return };
         let Some(stream) = stream else {
             voice.stop_share();
-            self.update(Update::Sharing(false));
+            self.update(Update::Sharing(None));
             return self.announce();
         };
         if voice.switch_share(&stream) {
@@ -804,14 +776,19 @@ impl Actor {
         static NUMBER: AtomicU64 = AtomicU64::new(1);
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         let internal = self.internal.clone();
+        let shown = (stream.plugin(), stream.request.clone());
         let started = voice.share(number, stream, move |result| {
             drop(internal.send(Internal::ShareStarted { number, result }));
         });
         // Before it has started, so that the user can change their mind. The
         // others hear of it when there is something to watch.
-        self.update(Update::Sharing(true));
-        if let Err(e) = started {
-            self.share_started(number, Err(e.to_string()));
+        match started {
+            Ok(()) => self.update(Update::Sharing(Some(shown))),
+            Err(e) => {
+                self.update(Update::Sharing(None));
+                self.notice(format!("Показ не запущен: {e}"));
+                self.announce();
+            }
         }
     }
 
@@ -822,7 +799,7 @@ impl Actor {
             Ok(()) => voice.share_started(),
             Err(e) => {
                 voice.stop_share();
-                self.update(Update::Sharing(false));
+                self.update(Update::Sharing(None));
                 self.notice(format!("Показ не запущен: {e}"));
             }
         }
@@ -887,7 +864,7 @@ async fn socket(api: &Api, internal: &UnboundedSender<Internal>) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(request)).await??;
     let (mut sink, mut source) = stream.split();
     let (tx, mut outbox) = unbounded_channel::<ClientCommand>();
-    internal.send(Internal::Socket(Some(tx)))?;
+    internal.send(Internal::Socket(Some(tx))).map_err(|_| anyhow!("signed out"))?;
     loop {
         tokio::select! {
             command = outbox.recv() => {
@@ -897,7 +874,7 @@ async fn socket(api: &Api, internal: &UnboundedSender<Internal>) -> Result<()> {
             // The server pings every 20 s: silence means a dead connection.
             message = tokio::time::timeout(Duration::from_secs(50), source.next()) => match message? {
                 Some(Ok(tungstenite::Message::Text(text))) => match serde_json::from_str(&text) {
-                    Ok(event) => internal.send(Internal::Event(event))?,
+                    Ok(event) => internal.send(Internal::Event(event)).map_err(|_| anyhow!("signed out"))?,
                     Err(e) => warn!("unknown server event: {e}"),
                 },
                 None | Some(Ok(tungstenite::Message::Close(_))) => return Ok(()),
@@ -911,6 +888,18 @@ async fn socket(api: &Api, internal: &UnboundedSender<Internal>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_out_discards_queued_and_late_replies() {
+        let (updates, _rx) = unbounded_channel();
+        let mut actor = Actor::new(Settings::default(), updates);
+        let old = actor.internal.clone();
+        assert!(old.send(Internal::Expired).is_ok());
+        actor.sign_out_quietly();
+        assert!(old.send(Internal::Expired).is_err());
+        assert!(actor.inbox.try_recv().is_err());
+        assert!(actor.internal.send(Internal::Expired).is_ok());
+    }
 
     #[test]
     fn server_addresses() {

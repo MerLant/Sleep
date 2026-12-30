@@ -5,12 +5,80 @@ use std::collections::{HashMap, HashSet};
 use sleep_protocol::*;
 
 #[derive(Default)]
+enum Page {
+    #[default]
+    Initial,
+    Loading {
+        id: u64,
+        // Changes received after the server may have taken its snapshot.
+        changes: HashMap<MessageId, Option<Message>>,
+    },
+    More(MessageId),
+    Complete,
+}
+
+#[derive(Default)]
 pub struct History {
     pub messages: Vec<Message>,
-    /// The oldest message of the channel is loaded.
-    pub complete: bool,
-    pub loading: bool,
-    pub loaded: bool,
+    page: Page,
+}
+
+impl History {
+    pub fn loaded(&self) -> bool {
+        matches!(self.page, Page::More(_) | Page::Complete)
+    }
+
+    pub fn request(&mut self, older: bool) -> Option<(u64, Option<MessageId>)> {
+        let before = match self.page {
+            Page::Initial if !older => None,
+            Page::More(id) if older => Some(id),
+            _ => return None,
+        };
+        // A reconnect can start another request for the same channel and cursor.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.page = Page::Loading { id, changes: HashMap::new() };
+        Some((id, before))
+    }
+
+    fn insert(&mut self, message: Message) {
+        if let Err(at) = self.messages.binary_search_by_key(&message.id, |m| m.id) {
+            self.messages.insert(at, message);
+        }
+    }
+
+    fn change(&mut self, id: MessageId, message: Option<Message>) {
+        if let Page::Loading { changes, .. } = &mut self.page {
+            changes.insert(id, message.clone());
+        }
+        if let Ok(at) = self.messages.binary_search_by_key(&id, |m| m.id) {
+            match message {
+                Some(m) => self.messages[at] = m,
+                None => {
+                    self.messages.remove(at);
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self, id: u64, before: Option<MessageId>, page: Option<Vec<Message>>) {
+        let Page::Loading { id: pending, changes } = &mut self.page else { return };
+        if *pending != id {
+            return;
+        }
+        let Some(page) = page else {
+            self.page = before.map_or(Page::Initial, Page::More);
+            return;
+        };
+        let next = if page.len() < MESSAGE_PAGE as usize { Page::Complete } else { Page::More(page[0].id) };
+        let mut changes = std::mem::take(changes);
+        self.page = next;
+        // Stable sort keeps the live copy of any message also in the snapshot.
+        self.messages.extend(page.into_iter().filter_map(|m| changes.remove(&m.id).unwrap_or(Some(m))));
+        self.messages.sort_by_key(|m| m.id);
+        self.messages.dedup_by_key(|m| m.id);
+    }
 }
 
 #[derive(Default)]
@@ -25,8 +93,6 @@ pub struct Model {
     pub histories: HashMap<ChannelId, History>,
     pub speaking: HashSet<UserId>,
     pub unread: HashSet<ChannelId>,
-    /// Another one whenever messages may have changed.
-    pub revision: u64,
 }
 
 impl Model {
@@ -50,8 +116,12 @@ impl Model {
     /// Online members first, then alphabetical.
     pub fn members(&self) -> Vec<&User> {
         let mut list: Vec<_> = self.users.values().collect();
-        list.sort_by_key(|u| (!self.online.contains(&u.id), u.display_name.to_lowercase(), u.id));
+        list.sort_by_cached_key(|u| (!self.online.contains(&u.id), u.display_name.to_lowercase(), u.id));
         list
+    }
+
+    pub fn messages(&self, channel: ChannelId) -> &[Message] {
+        self.histories.get(&channel).map_or(&[], |h| &h.messages)
     }
 
     fn put_channel(&mut self, channel: Channel) {
@@ -63,11 +133,11 @@ impl Model {
     /// Every event may arrive twice (snapshot plus queued changes), so all
     /// updates are idempotent.
     pub fn apply(&mut self, event: ServerEvent) {
-        self.revision += 1;
         match event {
             ServerEvent::Ready { me, users, channels, online, voice, .. } => {
                 self.me = Some(me);
                 self.users = users.into_iter().map(|u| (u.id, u)).collect();
+                self.unread.retain(|id| channels.iter().any(|c| c.id == *id));
                 self.channels = channels;
                 self.online = online.into_iter().collect();
                 self.arrived = voice.iter().map(|v| v.user_id).collect();
@@ -99,23 +169,18 @@ impl Model {
                 if Some(message.author_id) != self.me {
                     self.unread.insert(message.channel_id);
                 }
-                // Without a loaded history the message arrives with the first page.
-                if let Some(h) = self.histories.get_mut(&message.channel_id)
-                    && let Err(at) = h.messages.binary_search_by_key(&message.id, |m| m.id)
-                {
-                    h.messages.insert(at, message);
+                if let Some(h) = self.histories.get_mut(&message.channel_id) {
+                    h.insert(message);
                 }
             }
             ServerEvent::MessageUpdated { message } => {
-                if let Some(h) = self.histories.get_mut(&message.channel_id)
-                    && let Ok(at) = h.messages.binary_search_by_key(&message.id, |m| m.id)
-                {
-                    h.messages[at] = message;
+                if let Some(h) = self.histories.get_mut(&message.channel_id) {
+                    h.change(message.id, Some(message));
                 }
             }
             ServerEvent::MessageDeleted { channel_id, message_id } => {
                 if let Some(h) = self.histories.get_mut(&channel_id) {
-                    h.messages.retain(|m| m.id != message_id);
+                    h.change(message_id, None);
                 }
             }
             ServerEvent::VoiceUpdated { state } => {
@@ -139,20 +204,6 @@ impl Model {
             | ServerEvent::Error { .. } => {}
         }
     }
-
-    /// Merges a page of older (or the newest) messages.
-    pub fn add_history(&mut self, channel: ChannelId, page: Vec<Message>) {
-        self.revision += 1;
-        let h = self.histories.entry(channel).or_default();
-        h.loading = false;
-        h.loaded = true;
-        h.complete |= page.len() < MESSAGE_PAGE as usize;
-        for m in page {
-            if let Err(at) = h.messages.binary_search_by_key(&m.id, |m| m.id) {
-                h.messages.insert(at, m);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -173,15 +224,35 @@ mod tests {
     #[test]
     fn history_and_live_messages_merge_without_duplicates() {
         let mut m = Model { me: Some(UserId(1)), ..Model::default() };
-        m.histories.insert(ChannelId(1), History::default());
+        let (id, before) = m.histories.entry(ChannelId(1)).or_default().request(false).unwrap();
         m.apply(ServerEvent::MessageCreated { message: message(3) });
-        m.add_history(ChannelId(1), vec![message(1), message(2), message(3)]);
+        m.histories.get_mut(&ChannelId(1)).unwrap().finish(id, before, Some(vec![message(1), message(2), message(3)]));
         m.apply(ServerEvent::MessageCreated { message: message(3) });
         let h = &m.histories[&ChannelId(1)];
         assert_eq!(h.messages.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1, 2, 3]);
-        assert!(h.complete && m.unread.contains(&ChannelId(1)));
+        assert!(matches!(h.page, Page::Complete) && m.unread.contains(&ChannelId(1)));
         m.apply(ServerEvent::MessageDeleted { channel_id: ChannelId(1), message_id: MessageId(2) });
         assert_eq!(m.histories[&ChannelId(1)].messages.len(), 2);
+    }
+
+    #[test]
+    fn late_pages_cannot_undo_live_changes_or_replace_a_new_request() {
+        let mut h = History::default();
+        let (old, _) = h.request(false).unwrap();
+        h = History::default();
+        let (id, before) = h.request(false).unwrap();
+        h.finish(old, None, Some(vec![message(7)]));
+        assert!(h.request(false).is_none());
+        let edited = Message { content: "edited".into(), ..message(2) };
+        h.change(MessageId(1), None);
+        h.change(MessageId(2), Some(edited.clone()));
+        h.finish(id, before, Some((1..=MESSAGE_PAGE as i64).map(message).collect()));
+        assert_eq!(h.messages[0], edited);
+        assert_eq!(h.messages.len(), MESSAGE_PAGE as usize - 1);
+        let (id, before) = h.request(true).unwrap();
+        assert_eq!(before, Some(MessageId(1)));
+        h.finish(id, before, None);
+        assert_eq!(h.request(true).unwrap().1, before);
     }
 
     #[test]

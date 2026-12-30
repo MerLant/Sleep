@@ -59,7 +59,7 @@ impl AppView {
                     Some((owner, id.to_owned()))
                 });
                 if let Some((owner, id)) = found {
-                    self.view_input(owner, &id, Input::Click);
+                    self.view_input(&owner, &id, Input::Click);
                 }
             }
             ("set" | "type", to) => {
@@ -74,17 +74,19 @@ impl AppView {
                     has
                 };
                 if let Some((owner, _)) = self.plugin_views().into_iter().find(|(_, view)| has(view)) {
-                    self.view_input(owner, id, input);
+                    self.view_input(&owner, id, input);
                 }
             }
             // Of the watched screen.
             ("volume", percent) => {
-                if let (Some(user), Ok(percent)) = (self.watching, percent.parse()) {
+                if let (Some(user), Ok(percent)) = (self.watched(), percent.parse()) {
                     self.set_volume(user, Heard::Screen, percent);
                 }
             }
             // All the volumes of the first of the others.
-            ("tune", _) => self.tuned = self.model.voice.keys().copied().filter(|u| Some(*u) != self.model.me).min(),
+            ("tune", _) => {
+                self.session.tuned = self.model.voice.keys().copied().filter(|u| Some(*u) != self.model.me).min()
+            }
             // `topic:1` opens the second one.
             ("topic", i) => {
                 let mut topics = self.model.channels.iter().filter(|c| c.kind == ChannelKind::Text);
@@ -104,7 +106,7 @@ impl AppView {
                 }
             }
             ("people", _) => self.center = Center::People,
-            ("hide-chat", _) => self.chat_hidden = true,
+            ("hide-chat", _) => self.session.chat_hidden = true,
             // `settings:plugins` opens that tab.
             ("settings", tab) => {
                 self.open_settings();
@@ -152,10 +154,11 @@ impl AppView {
             ("plugin-off", name) => self.forbid_plugin(name, cx),
             // For a window that nobody sees: it is not drawn, so a screenshot is no help.
             ("state", _) => {
-                let voice = self.voice.as_ref().map(|v| (v.channel.0, v.connected, v.sharing));
-                let watching = self.watching.map(|u| u.0);
-                let moving = self.moving.map(|(room, watch)| (room.0, watch.map(|u| u.0)));
-                tracing::info!(?voice, ?watching, ?moving, picture = ?self.picture, "state");
+                let voice =
+                    self.session.voice.as_ref().map(|v| (v.channel.0, v.connected, self.session.shown.is_some()));
+                let watching = self.watched().map(|u| u.0);
+                let moving = self.session.moving().map(|(room, watch)| (room.0, watch.map(|u| u.0)));
+                tracing::info!(?voice, ?watching, ?moving, picture = ?self.session.watching.as_ref().and_then(|w| w.size), "state");
             }
             // `key:escape` presses the key.
             ("key", key) => {

@@ -23,6 +23,7 @@ mod meter;
 mod nodes;
 mod pipeline;
 mod plugin;
+mod readings;
 mod screen;
 #[cfg(test)]
 mod testing;
@@ -34,6 +35,7 @@ pub use extension::{CLARITY, Extension, RNNOISE, Values, add_nodes, extensions};
 pub use graph::Track;
 pub use meter::{Meters, NodeMeter, Timing};
 pub use pipeline::Health;
+pub use readings::{Lag, Readings, Way};
 pub use screen::ScreenEncoder;
 pub use sleep_plugin::{Control, MONO, Param};
 

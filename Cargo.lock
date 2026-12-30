@@ -7312,6 +7312,7 @@ dependencies = [
  "sleep-media-audio",
  "sleep-media-core",
  "sleep-media-video",
+ "sleep-node-editor",
  "sleep-plugin",
  "sleep-plugin-kit",
  "sleep-plugin-package",
@@ -7326,6 +7327,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sleep-graph"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "sleep-media-audio"
 version = "0.1.0"
 dependencies = [
@@ -7335,6 +7343,7 @@ dependencies = [
  "rtrb",
  "rubato",
  "serde",
+ "sleep-graph",
  "sleep-media-core",
  "sleep-plugin",
  "sleep-plugin-kit",
@@ -7378,6 +7387,16 @@ dependencies = [
  "libc",
  "sleep-plugin",
  "sleep-plugin-kit",
+]
+
+[[package]]
+name = "sleep-node-editor"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "gpui-component",
+ "sleep-graph",
+ "sleep-ui",
 ]
 
 [[package]]

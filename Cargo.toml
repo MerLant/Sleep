@@ -23,6 +23,8 @@ sleep-media-sfu = { path = "crates/media-sfu" }
 sleep-media-audio = { path = "crates/media-audio" }
 sleep-media-video = { path = "crates/media-video" }
 sleep-ui = { path = "crates/ui" }
+sleep-graph = { path = "crates/graph" }
+sleep-node-editor = { path = "crates/node-editor" }
 
 anyhow = "1"
 argon2 = "0.6"
