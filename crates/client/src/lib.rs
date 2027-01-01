@@ -1,6 +1,7 @@
 //! The client without a window: the connection to the server, voice, what is known of both,
-//! and the plugins. A program sends [`Command`]s to the [`Client`], passes all [`Update`]s
-//! through it, and reacts to what is left of them:
+//! and the plugins. A program asks the [`Client`] for things, passes all that is [`Incoming`]
+//! through it, and reacts to the [`Update`]s it gets for that. The client owns the settings
+//! and the rules, so that programs do not have to repeat them:
 //!
 //! ```no_run
 //! # async fn run() -> anyhow::Result<()> {
@@ -26,7 +27,7 @@ pub mod settings;
 mod storage;
 mod voice;
 
-pub use backend::{Command, Update};
+pub use backend::{Command, Incoming, Update};
 pub use client::Client;
 pub use model::Model;
 pub use plugins::{Plugins, Seen};

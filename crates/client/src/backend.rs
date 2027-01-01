@@ -1,5 +1,6 @@
-//! Everything that is not UI, on its own tokio runtime. The program sends
-//! [`Command`]s and receives [`Update`]s; neither side ever waits.
+//! Everything that is not UI, on its own tokio runtime. [`Client`](crate::Client) sends it
+//! [`Order`]s, and the program passes what comes back through the client; neither side ever
+//! waits.
 
 use std::any::Any;
 use std::net::SocketAddr;
@@ -24,7 +25,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::settings::{Heard, Settings};
+use crate::settings::Sound;
 use crate::storage::Storage;
 use crate::voice::{Voice, alone};
 
@@ -42,12 +43,11 @@ pub struct HistoryRequest {
     pub before: Option<MessageId>,
 }
 
+/// What needs no more than to be passed on. Everything with a rule to it is a method of
+/// [`Client`](crate::Client).
 pub enum Command {
-    SignIn(Credentials),
     SignOut,
     LoadHistory(HistoryRequest),
-    SendMessage(ChannelId, MessageBody),
-    Typing(ChannelId),
     DeleteMessage(MessageId),
     CreateChannel(CreateChannel),
     DeleteChannel(ChannelId),
@@ -64,11 +64,19 @@ pub enum Command {
         check: Option<Check>,
     },
     ListDevices,
+}
+
+/// All that the backend does, for the client only.
+pub(crate) enum Order {
+    Command(Command),
+    SignIn(Credentials),
+    SendMessage(ChannelId, MessageBody),
+    Typing(ChannelId),
     /// What a plugin shows to the room, in place of what has been shown before.
     Stream(Option<Feed>),
     /// The viewer is part of the window, if that can show it.
     Watch(Option<(UserId, Viewer)>),
-    Configure(Box<Settings>),
+    Sound(Box<Sound>),
     /// From a plugin to its node for the microphone.
     Message {
         node: String,
@@ -94,8 +102,6 @@ pub enum Update {
         user: UserId,
         speaking: bool,
     },
-    /// From the plugin with this folder. Goes no further than [`Client`](crate::Client).
-    Plugin(&'static str, host::Event),
     /// What plugins draw has changed.
     PluginsShown,
     /// What the plugin with this folder wants of the window.
@@ -104,8 +110,12 @@ pub enum Update {
         inputs: Vec<String>,
         outputs: Vec<String>,
     },
-    /// Somebody's screen can no longer be shown.
-    WatchEnded(String),
+    /// This user's screen is no longer shown, and why, if the user should know. Does not
+    /// come when we leave the room.
+    WatchEnded {
+        user: UserId,
+        reason: Option<String>,
+    },
     /// A new picture is waiting in the [`Screen`].
     Picture,
     /// The view shows this user's screen, in this size.
@@ -116,9 +126,34 @@ pub enum Update {
     Meters(Meters),
 }
 
-impl Update {
+/// Something has happened. [`Client::update`](crate::Client::update) makes an [`Update`] of
+/// it, or does all there is to do itself.
+pub struct Incoming(pub(crate) Event);
+
+pub(crate) enum Event {
+    Update(Update),
+    /// From the plugin with this folder.
+    Plugin(&'static str, host::Event),
+}
+
+impl From<Update> for Incoming {
+    fn from(update: Update) -> Self {
+        Self(Event::Update(update))
+    }
+}
+
+impl Incoming {
     /// The channel whose messages it changes.
     pub fn messages_of(&self) -> Option<ChannelId> {
+        match &self.0 {
+            Event::Update(update) => update.messages_of(),
+            Event::Plugin(..) => None,
+        }
+    }
+}
+
+impl Update {
+    pub(crate) fn messages_of(&self) -> Option<ChannelId> {
         match self {
             Self::History(HistoryRequest { channel, .. }, _) => Some(*channel),
             Self::Server(
@@ -144,35 +179,44 @@ impl Screen {
 }
 
 pub(crate) struct Backend {
-    commands: UnboundedSender<Command>,
-    updates: UnboundedSender<Update>,
+    orders: UnboundedSender<Order>,
+    updates: UnboundedSender<Incoming>,
 }
 
 impl Backend {
-    pub fn start(settings: Settings, storage: Arc<dyn Storage>) -> Result<(Self, UnboundedReceiver<Update>)> {
+    /// Signs in to this server if the storage has a token for it.
+    pub fn start(
+        server: String,
+        sound: Sound,
+        storage: Arc<dyn Storage>,
+    ) -> Result<(Self, UnboundedReceiver<Incoming>)> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let (commands, inbox) = unbounded_channel();
+        let (orders, inbox) = unbounded_channel();
         let (updates, update_rx) = unbounded_channel();
         let shared = updates.clone();
         std::thread::Builder::new().name("backend".into()).spawn(move || {
-            runtime.block_on(Actor::new(settings, storage, shared).run(inbox));
+            runtime.block_on(Actor::new(sound, storage, shared).run(server, inbox));
         })?;
-        Ok((Self { commands, updates }, update_rx))
+        Ok((Self { orders, updates }, update_rx))
     }
 
-    pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+    pub fn send(&self, order: Order) {
+        let _ = self.orders.send(order);
     }
 
-    /// For the user, in line with everything else.
+    /// For the program, in line with everything else.
+    pub fn update(&self, update: Update) {
+        let _ = self.updates.send(update.into());
+    }
+
     pub fn notice(&self, text: String) {
-        let _ = self.updates.send(Update::Notice(text));
+        self.update(Update::Notice(text));
     }
 
     /// Passes on what the plugin draws, or wants.
     pub fn on_plugin(&self, plugin: &'static str) -> impl FnMut(host::Event) + Send + 'static {
         let updates = self.updates.clone();
-        move |event| drop(updates.send(Update::Plugin(plugin, event)))
+        move |event| drop(updates.send(Incoming(Event::Plugin(plugin, event))))
     }
 
     /// Passes on what a viewer of this user's screen reports. Pictures are left in
@@ -186,7 +230,7 @@ impl Backend {
                 Shown::Drawn { width, height } => Some(Update::Drawn(user, (width, height))),
             };
             if let Some(update) = update {
-                let _ = updates.send(update);
+                let _ = updates.send(update.into());
             }
         }
     }
@@ -197,6 +241,8 @@ impl Backend {
 #[derive(Clone)]
 struct Api {
     http: reqwest::Client,
+    /// As the user has typed it. The token is stored under it.
+    server: String,
     base: Url,
     token: String,
 }
@@ -308,7 +354,7 @@ struct Login {
 }
 
 struct Actor {
-    settings: Settings,
+    sound: Sound,
     storage: Arc<dyn Storage>,
     muted: bool,
     deafened: bool,
@@ -316,7 +362,7 @@ struct Actor {
     check: Option<Check>,
     /// Runs for the check while there is no `voice`.
     alone: Option<AudioEngine>,
-    updates: UnboundedSender<Update>,
+    updates: UnboundedSender<Incoming>,
     internal: UnboundedSender<Internal>,
     inbox: UnboundedReceiver<Internal>,
     http: reqwest::Client,
@@ -331,11 +377,11 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(settings: Settings, storage: Arc<dyn Storage>, updates: UnboundedSender<Update>) -> Self {
+    fn new(sound: Sound, storage: Arc<dyn Storage>, updates: UnboundedSender<Incoming>) -> Self {
         let (internal, inbox) = unbounded_channel();
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
         Self {
-            settings,
+            sound,
             storage,
             muted: false,
             deafened: false,
@@ -355,16 +401,15 @@ impl Actor {
         }
     }
 
-    async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
-        let server = &self.settings.server;
-        match (parse_server(server), self.storage.token(server)) {
-            (Ok(base), Some(token)) => self.signed_in(Api { http: self.http.clone(), base, token }),
+    async fn run(mut self, server: String, mut orders: UnboundedReceiver<Order>) {
+        match (parse_server(&server), self.storage.token(&server)) {
+            (Ok(base), Some(token)) => self.signed_in(Api { http: self.http.clone(), server, base, token }),
             _ => self.update(Update::SignedOut(None)),
         }
         loop {
             tokio::select! {
-                command = commands.recv() => match command {
-                    Some(c) => self.command(c),
+                order = orders.recv() => match order {
+                    Some(order) => self.order(order),
                     None => return,
                 },
                 Some(event) = self.inbox.recv() => self.internal(event),
@@ -373,7 +418,7 @@ impl Actor {
     }
 
     fn update(&self, update: Update) {
-        let _ = self.updates.send(update);
+        let _ = self.updates.send(update.into());
     }
 
     fn notice(&self, text: impl std::fmt::Display) {
@@ -412,11 +457,33 @@ impl Actor {
         });
     }
 
+    fn order(&mut self, order: Order) {
+        match order {
+            Order::Command(command) => self.command(command),
+            Order::SignIn(c) => self.sign_in(c),
+            // The results of these come back as server events.
+            Order::SendMessage(channel, body) => {
+                self.post(Method::POST, format!("/channels/{channel}/messages"), Some(body));
+            }
+            Order::Typing(channel_id) => self.to_server(ClientCommand::Typing { channel_id }),
+            Order::Stream(feed) => self.stream(feed),
+            Order::Watch(viewer) => self.watch(viewer),
+            Order::Sound(sound) => {
+                self.sound = *sound;
+                self.apply_audio();
+            }
+            Order::Message { node, message } => {
+                if let Some(nodes) = self.voice.as_ref().and_then(Voice::nodes) {
+                    nodes.message(node, message);
+                }
+            }
+        }
+    }
+
     fn command(&mut self, command: Command) {
         match command {
-            Command::SignIn(c) => self.sign_in(c),
             Command::SignOut => {
-                self.storage.forget_token(&self.settings.server);
+                self.forget_token();
                 self.post(Method::POST, "/auth/logout".into(), None::<()>);
                 self.sign_out(None);
             }
@@ -429,11 +496,7 @@ impl Actor {
                     move |page| Some(Update::History(request, page)),
                 );
             }
-            // The results of these come back as server events.
-            Command::SendMessage(channel, body) => {
-                self.post(Method::POST, format!("/channels/{channel}/messages"), Some(body));
-            }
-            Command::Typing(channel_id) => self.to_server(ClientCommand::Typing { channel_id }),
+            // The results of most come back as server events.
             Command::DeleteMessage(id) => self.post(Method::DELETE, format!("/messages/{id}"), None::<()>),
             Command::CreateChannel(body) => self.api(
                 move |api| async move { api.json(Method::POST, "/channels", Some(&body)).await },
@@ -472,25 +535,8 @@ impl Actor {
                 let updates = self.updates.clone();
                 tokio::task::spawn_blocking(move || {
                     let (inputs, outputs) = (sleep_media_audio::input_devices(), sleep_media_audio::output_devices());
-                    let _ = updates.send(Update::Devices { inputs, outputs });
+                    let _ = updates.send(Update::Devices { inputs, outputs }.into());
                 });
-            }
-            Command::Stream(feed) => self.stream(feed),
-            Command::Watch(viewer) => self.watch(viewer),
-            Command::Configure(settings) => {
-                self.settings = *settings;
-                let forbidden = |p: &str| !self.settings.plugins.iter().any(|allowed| allowed == p);
-                let watching = self.voice.as_ref().and_then(Voice::watch_plugin).is_some_and(forbidden);
-                if watching {
-                    self.watch(None);
-                    self.update(Update::WatchEnded("видеоплагин выключен".into()));
-                }
-                self.apply_audio();
-            }
-            Command::Message { node, message } => {
-                if let Some(nodes) = self.voice.as_ref().and_then(Voice::nodes) {
-                    nodes.message(node, message);
-                }
             }
         }
     }
@@ -501,15 +547,20 @@ impl Actor {
 
     // ---- session ----
 
+    fn forget_token(&self) {
+        if let Some(login) = &self.login {
+            self.storage.forget_token(&login.api.server);
+        }
+    }
+
     fn sign_in(&mut self, c: Credentials) {
         let base = match parse_server(&c.server).and_then(|u| check_transport(&u).map(|()| u)) {
             Ok(u) => u,
             Err(e) => return self.update(Update::SignedOut(Some(e.to_string()))),
         };
-        let mut api = Api { http: self.http.clone(), base, token: String::new() };
+        let mut api = Api { http: self.http.clone(), server: c.server, base, token: String::new() };
         let internal = self.internal.clone();
         let storage = self.storage.clone();
-        self.settings.server = c.server.clone();
         tokio::spawn(async move {
             let result = match c.register {
                 Some(invite) => {
@@ -525,7 +576,7 @@ impl Actor {
             };
             let _ = internal.send(match result {
                 Ok(auth) => {
-                    storage.save_token(&c.server, &auth.token);
+                    storage.save_token(&api.server, &auth.token);
                     api.token = auth.token;
                     Internal::SignedIn(api)
                 }
@@ -565,7 +616,7 @@ impl Actor {
             Internal::Reply(update) => self.update(update),
             Internal::Expired => {
                 if self.login.is_some() {
-                    self.storage.forget_token(&self.settings.server);
+                    self.forget_token();
                     self.sign_out(Some("Сессия истекла, войдите снова".into()));
                 }
             }
@@ -722,19 +773,17 @@ impl Actor {
     }
 
     fn audio_settings(&self) -> sleep_media_audio::Settings {
-        let gain = |user: Option<UserId>, heard| user.map_or(1.0, |user| self.settings.gain(user, heard));
+        let Sound { engine, screens } = &self.sound;
+        let watched = self.voice.as_ref().and_then(Voice::watched);
+        let me = self.login.as_ref().and_then(|l| l.me);
         sleep_media_audio::Settings {
-            input: self.settings.input_device.clone(),
-            output: self.settings.output_device.clone(),
-            graph: self.settings.running(),
-            only_speech: self.settings.only_speech,
-            gains: self.settings.gains(),
-            screen_gain: gain(self.voice.as_ref().and_then(Voice::watched), Heard::Screen),
-            monitor_gain: gain(self.login.as_ref().and_then(|l| l.me), Heard::Sounds),
+            screen_gain: watched.and_then(|user| screens.get(&user)).copied().unwrap_or(1.0),
+            monitor_gain: me.and_then(|me| engine.gains.get(&me.0)).map_or(1.0, |g| g.sounds),
             muted: self.muted || self.deafened,
             deafened: self.deafened,
             metered: self.metered,
             check: self.check,
+            ..engine.clone()
         }
     }
 
@@ -768,10 +817,10 @@ impl Actor {
     fn watch(&mut self, viewer: Option<(UserId, Viewer)>) {
         let Some(voice) = &mut self.voice else { return };
         voice.stop_watching();
-        let error = viewer.and_then(|(user, viewer)| voice.watch(user, viewer).err());
+        let error = viewer.and_then(|(user, viewer)| Some((user, voice.watch(user, viewer).err()?)));
         let watched = voice.watched();
-        if let Some(e) = error {
-            self.update(Update::WatchEnded(format!("{e:#}")));
+        if let Some((user, e)) = error {
+            self.update(Update::WatchEnded { user, reason: Some(format!("{e:#}")) });
         }
         // Every screen has its own volume.
         self.apply_audio();
@@ -879,7 +928,7 @@ mod tests {
     fn signing_out_discards_queued_and_late_replies() {
         let (updates, _rx) = unbounded_channel();
         let mut actor =
-            Actor::new(Settings::default(), Arc::new(Fixed { token: String::new(), files: "".into() }), updates);
+            Actor::new(Sound::default(), Arc::new(Fixed { token: String::new(), files: "".into() }), updates);
         let old = actor.internal.clone();
         assert!(old.send(Internal::Expired).is_ok());
         actor.sign_out_quietly();

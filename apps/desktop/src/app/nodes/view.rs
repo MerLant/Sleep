@@ -85,7 +85,7 @@ impl AppView {
         let changed = cx.listener(|this, change, _, cx| this.change_nodes(change, cx));
         let editor = NodeEditor::new("nodes", &self.nodes.sheet, changed)
             .cards(self.cards(cx))
-            .wires(self.client.settings.sound.wires.iter().cloned())
+            .wires(self.client.settings().sound.wires.iter().cloned())
             .kinds(self.kinds());
         div()
             .flex()
@@ -139,8 +139,8 @@ impl AppView {
     /// Kinds of nodes to add. More than one of those that bring sound would play
     /// everything twice.
     fn kinds(&self) -> impl Iterator<Item = Kind> {
-        let there = |kind: &str| self.client.settings.sound.nodes.iter().any(|s| s.on && s.kind() == kind);
-        let kinds = extensions().into_iter().filter(|e| self.client.settings.usable(e.id).is_some());
+        let there = |kind: &str| self.client.settings().sound.nodes.iter().any(|s| s.on && s.kind() == kind);
+        let kinds = extensions().into_iter().filter(|e| self.client.settings().usable(e.id).is_some());
         let kinds = kinds.filter(move |e| !e.inputs.is_empty() || !there(e.id));
         kinds.map(|e| Kind { id: e.id.into(), name: e.name.into(), about: e.about.into() })
     }
@@ -157,13 +157,13 @@ impl AppView {
             body: self.end_body(id, cx),
         });
         let mut cards: Vec<Card> = fixed.collect();
-        cards.extend(self.client.settings.sound.nodes.iter().filter(|s| s.on).map(|slot| self.card(slot)));
+        cards.extend(self.client.settings().sound.nodes.iter().filter(|s| s.on).map(|slot| self.card(slot)));
         cards
     }
 
     fn card(&self, slot: &Slot) -> Card {
-        let extension = self.client.settings.usable(slot.kind());
-        let (inputs, outputs) = shown_ports(&self.client.settings.sound, slot);
+        let extension = self.client.settings().usable(slot.kind());
+        let (inputs, outputs) = shown_ports(&self.client.settings().sound, slot);
         Card {
             node: Node {
                 id: slot.id.clone().into(),
@@ -183,12 +183,11 @@ impl AppView {
         let below = match id {
             VOICE => Switch::new("only-speech")
                 .small()
-                .checked(self.client.settings.only_speech)
+                .checked(self.client.settings().only_speech)
                 .label("Только речь")
                 .tooltip("Передаёт голос, пока вы говорите. Без этого микрофон открыт всегда")
                 .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    this.client.settings.only_speech = *on;
-                    this.client.save_settings();
+                    this.client.set_only_speech(*on);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -202,8 +201,8 @@ impl AppView {
 
     fn node_body(&self, id: &str) -> Vec<AnyElement> {
         let text = |text: &str, tone| vec![hint(text.to_owned(), tone).into_any_element()];
-        let graph = &self.client.settings.sound;
-        if !graph.slot(id).is_some_and(|s| self.client.settings.usable(s.kind()).is_some()) {
+        let graph = &self.client.settings().sound;
+        if !graph.slot(id).is_some_and(|s| self.client.settings().usable(s.kind()).is_some()) {
             return text("Плагин выключен или удалён, звук проходит мимо", color::muted());
         }
         if !graph.wires.iter().any(|w| w.touches(id)) {
@@ -227,7 +226,7 @@ impl AppView {
     }
 
     fn totals(&self) -> AnyElement {
-        let graph = self.client.settings.running();
+        let graph = self.client.settings().running();
         let mut lines = vec![];
         for (track, name, end) in
             [(Track::Microphone, "Ваш голос", VOICE), (Track::Voices, "Голоса собеседников", SPEAKERS)]
@@ -261,8 +260,8 @@ impl AppView {
 
     /// The settings of the chosen node, and what its plugin draws there.
     fn selected_node(&self, cx: &mut Cx) -> Option<AnyElement> {
-        let slot = self.client.settings.sound.slot(self.nodes.selected.as_ref()?).filter(|s| s.on)?;
-        let extension = self.client.settings.usable(slot.kind())?;
+        let slot = self.client.settings().sound.slot(self.nodes.selected.as_ref()?).filter(|s| s.on)?;
+        let extension = self.client.settings().usable(slot.kind())?;
         let [before, after] = self.around(&Region::Node(extension.id.into()), cx);
         let params = (!extension.params.is_empty()).then(|| {
             let values = extension.values(&slot.values);

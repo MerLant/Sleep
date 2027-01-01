@@ -192,7 +192,7 @@ impl AppView {
             Center::Page(by, id) => Some((*by, id.clone())),
             _ => None,
         };
-        let seen = Seen { topic: self.session.selected, watching: self.watched(), page };
+        let seen = Seen { topic: self.session.selected, page };
         self.client.tell_plugins(&seen);
         self.client.plugins.drawn();
         if !std::mem::take(&mut self.plugin_ui.stale) {

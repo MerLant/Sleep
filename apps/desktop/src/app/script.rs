@@ -121,14 +121,14 @@ impl AppView {
             // Nodes: `node:rn_noise` adds or removes it, `select:rn_noise` opens
             // its settings, `wire:in:0 > out:0` connects or disconnects, and
             // `put:clarity=in:0 > rn_noise:0` moves it there.
-            ("node", id) => match self.client.settings.sound.slot(id) {
+            ("node", id) => match self.client.settings().sound.slot(id) {
                 Some(slot) if slot.on => self.remove_node(id),
                 _ => self.add_node(id, None),
             },
             ("select", id) => self.select_node(id),
             ("wire", wire) => {
                 let Ok(wire) = Wire::try_from(wire.to_owned()) else { return };
-                if self.client.settings.sound.wires.contains(&wire) {
+                if self.client.settings().sound.wires.contains(&wire) {
                     self.disconnect(&wire);
                 } else {
                     self.connect(wire, cx);

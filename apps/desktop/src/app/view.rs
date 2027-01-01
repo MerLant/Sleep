@@ -259,7 +259,7 @@ impl AppView {
     }
 
     fn top_bar(&self, cx: &mut Cx) -> impl IntoElement {
-        let host = self.client.settings.server.split("://").last().unwrap_or_default().to_owned();
+        let host = self.client.settings().server.split("://").last().unwrap_or_default().to_owned();
         let handle = |id: &'static str| {
             div().id(id).h(px(48.0)).when(cfg!(target_os = "macos"), |d| {
                 d.on_mouse_down(MouseButton::Left, |event, window, _| {
@@ -798,7 +798,7 @@ impl AppView {
         let mine = Some(p.user_id) == self.client.model.me;
         [
             (Heard::Voice, "volume-2", "Голос", !mine),
-            (Heard::Sounds, "music", "Саундпад", !mine || self.client.settings.plays_sounds()),
+            (Heard::Sounds, "music", "Саундпад", !mine || self.client.settings().plays_sounds()),
             (Heard::Screen, "monitor-up", "Стрим", !mine && p.sharing),
         ]
         .into_iter()
@@ -1181,7 +1181,7 @@ impl AppView {
             .child(
                 div()
                     .child(name)
-                    .child(div().text_xs().text_color(color::muted()).child(self.client.settings.server.clone())),
+                    .child(div().text_xs().text_color(color::muted()).child(self.client.settings().server.clone())),
             )
             .child(
                 Button::new("sign-out")
@@ -1199,7 +1199,7 @@ impl AppView {
             .enumerate()
             .map(|(i, plugin)| {
                 let name = &plugin.folder;
-                let allowed = self.client.settings.plugins.contains(name);
+                let allowed = self.client.settings().plugins.contains(name);
                 let asking = match &self.session.pending {
                     Some(Pending::Plugin(asked, ask)) if asked == name => Some(*ask),
                     _ => None,
@@ -1292,9 +1292,9 @@ impl AppView {
 
     fn device_group(&self, title: &'static str, input: bool, cx: &mut Cx) -> impl IntoElement {
         let (names, current) = if input {
-            (&self.devices.0, &self.client.settings.input_device)
+            (&self.devices.0, &self.client.settings().input_device)
         } else {
-            (&self.devices.1, &self.client.settings.output_device)
+            (&self.devices.1, &self.client.settings().output_device)
         };
         let options = std::iter::once(None).chain(names.iter().cloned().map(Some));
         let rows: Vec<_> = options
@@ -1303,11 +1303,10 @@ impl AppView {
                 let label = name.clone().unwrap_or_else(|| "Как в системе".into());
                 choice((title, i), label, *current == name).on_click(act(cx, move |this, _| {
                     if input {
-                        this.client.settings.input_device = name.clone();
+                        this.client.set_input_device(name.clone());
                     } else {
-                        this.client.settings.output_device = name.clone();
+                        this.client.set_output_device(name.clone());
                     }
-                    this.client.save_settings();
                 }))
             })
             .collect();
@@ -1324,7 +1323,7 @@ impl AppView {
         label: &'static str,
         cx: &mut Cx,
     ) -> impl IntoElement + use<> {
-        let silent = self.client.settings.volume(user, heard) == 0;
+        let silent = self.client.settings().volume(user, heard) == 0;
         let volume = self.volume(user, heard, cx);
         div()
             .child(
@@ -1340,7 +1339,7 @@ impl AppView {
 
     /// How loud something of a participant is, only for us. A click on the number resets it.
     fn volume(&mut self, user: UserId, heard: Heard, cx: &mut Cx) -> impl IntoElement + use<> {
-        let volume = self.client.settings.volume(user, heard);
+        let volume = self.client.settings().volume(user, heard);
         let slider = self.fader(user, heard, cx);
         let label = match heard {
             Heard::Voice => "Голос",

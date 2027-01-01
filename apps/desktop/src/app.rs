@@ -20,7 +20,7 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use sleep_client::backend::{Credentials, HistoryRequest, Screen};
 use sleep_client::settings::{Heard, Volumes};
-use sleep_client::{Client, Command, Update};
+use sleep_client::{Client, Command, Incoming, Update};
 use sleep_plugin_host::viewer::{Picture, Viewer, Watcher};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -127,7 +127,6 @@ struct Session {
     to_watch: Option<UserId>,
     invite: Option<String>,
     typing: HashMap<UserId, (ChannelId, Instant)>,
-    typing_sent: Option<Instant>,
     /// Whose menu is open.
     tuned: Option<UserId>,
     drafts: HashMap<ChannelId, String>,
@@ -191,13 +190,12 @@ pub struct AppView {
 }
 
 const TYPING_SHOWN: Duration = Duration::from_secs(5);
-const TYPING_EVERY: Duration = Duration::from_secs(3);
 
 impl AppView {
     pub fn new(
         client: Client,
         notices: Vec<String>,
-        mut updates: UnboundedReceiver<Update>,
+        mut updates: UnboundedReceiver<Incoming>,
         mut opened: UnboundedReceiver<Vec<PathBuf>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -206,10 +204,10 @@ impl AppView {
             server: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("chat.example.org")
-                    .default_value(client.settings.server.clone())
+                    .default_value(client.settings().server.clone())
             }),
             username: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Логин").default_value(client.settings.username.clone())
+                InputState::new(window, cx).placeholder("Логин").default_value(client.settings().username.clone())
             }),
             password: cx.new(|cx| InputState::new(window, cx).placeholder("Пароль").masked(true)),
             invite: cx.new(|cx| InputState::new(window, cx).placeholder("Код приглашения")),
@@ -302,11 +300,11 @@ impl AppView {
 
     // ---- backend → UI ----
 
-    fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+    fn update(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         // What the list of messages shows may change with the model.
-        let listed = self.session.selected.filter(|c| update.messages_of() == Some(*c));
+        let listed = self.session.selected.filter(|c| incoming.messages_of() == Some(*c));
         let before = listed.map(|c| Listed::of(self.client.model.messages(c)));
-        let left = self.client.update(update);
+        let left = self.client.update(incoming);
         if let Some(before) = before {
             self.messages_changed(before);
         }
@@ -351,9 +349,11 @@ impl AppView {
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
             Update::PluginsShown => self.plugins_changed(),
             Update::PluginUi(plugin, action) => self.ui_action(plugin, action, cx),
-            Update::WatchEnded(reason) => {
+            Update::WatchEnded { reason, .. } => {
                 self.clear_viewer(cx);
-                self.notify(format!("Просмотр остановлен: {reason}"), cx);
+                if let Some(reason) = reason {
+                    self.notify(format!("Просмотр остановлен: {reason}"), cx);
+                }
             }
             Update::Picture => {
                 if let Some(Watching { surface: Surface::Frames(screen, image), size, .. }) = &mut self.session.watching
@@ -378,11 +378,7 @@ impl AppView {
             Update::Notice(text) => self.notify(text, cx),
             Update::Meters(meters) => self.nodes.metered(meters),
             // All there is to it has been done by the client.
-            Update::Plugin(..)
-            | Update::Online(_)
-            | Update::History(..)
-            | Update::Muted { .. }
-            | Update::Speaking { .. } => {}
+            Update::Online(_) | Update::History(..) | Update::Muted { .. } | Update::Speaking { .. } => {}
         }
     }
 
@@ -425,9 +421,6 @@ impl AppView {
                 let here = self.client.model.voice.get(&user).filter(|v| self.client.model.in_room(v.channel_id));
                 if self.session.tuned == Some(user) && here.is_none() {
                     self.session.tuned = None;
-                }
-                if self.watched() == Some(user) && here.is_none_or(|v| !v.sharing) {
-                    self.stop_watching(cx);
                 }
             }
             ServerEvent::WatchPaused { user_id, paused } => {
@@ -487,7 +480,6 @@ impl AppView {
                 self.session.drafts.insert(old, text);
             }
             self.session.selected = channel;
-            self.session.typing_sent = None;
             self.list.reset(channel.map_or(0, |id| self.client.model.messages(id).len()));
             let draft = channel.and_then(|id| self.session.drafts.remove(&id)).unwrap_or_default();
             self.fields.message.update(cx, |s, cx| s.set_value(draft, window, cx));
@@ -506,17 +498,13 @@ impl AppView {
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let content = self.fields.message.read(cx).value().trim().to_owned();
-        let Some(channel) = self.session.selected.filter(|_| !content.is_empty()) else { return };
-        if !self.client.model.reachable {
-            return self.notify("Нет связи с сервером, сообщение не отправлено".into(), cx);
+        let content = self.fields.message.read(cx).value();
+        // Enter in an empty field is no mistake to tell of.
+        let Some(channel) = self.session.selected.filter(|_| !content.trim().is_empty()) else { return };
+        if let Err(e) = self.client.send_message(channel, &content) {
+            return self.notify(e, cx);
         }
-        if content.chars().count() > MAX_MESSAGE_CHARS {
-            return self.notify(format!("Сообщение длиннее {MAX_MESSAGE_CHARS} символов"), cx);
-        }
-        self.client.send(Command::SendMessage(channel, MessageBody { content }));
         self.fields.message.update(cx, |s, cx| s.set_value("", window, cx));
-        self.session.typing_sent = None;
         self.list.scroll_to_end();
         cx.notify();
     }
@@ -525,10 +513,8 @@ impl AppView {
         let empty = self.fields.message.read(cx).value().is_empty();
         if let Some(channel) = self.session.selected
             && !empty
-            && self.session.typing_sent.is_none_or(|t| t.elapsed() > TYPING_EVERY)
         {
-            self.session.typing_sent = Some(Instant::now());
-            self.client.send(Command::Typing(channel));
+            self.client.typing(channel);
         }
     }
 
@@ -549,11 +535,8 @@ impl AppView {
             self.stage = Stage::SignedOut(Some("Введите логин и пароль".into()));
             return cx.notify();
         }
-        self.client.settings.server = credentials.server.clone();
-        self.client.settings.username = credentials.username.clone();
-        self.client.save_settings();
         self.stage = Stage::SigningIn;
-        self.client.send(Command::SignIn(credentials));
+        self.client.sign_in(credentials);
         cx.notify();
     }
 
@@ -642,25 +625,19 @@ impl AppView {
     }
 
     fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
-        self.client.settings.set_volume(user, heard, percent);
+        self.client.set_volume(user, heard, percent);
         // The next one starts at the new volume.
         self.session.faders.remove(&(user, heard));
-        self.client.save_settings();
     }
 
     fn fader(&mut self, user: UserId, heard: Heard, cx: &mut Context<Self>) -> Entity<SliderState> {
         const STEP: f32 = 5.0;
-        let volume = self.client.settings.volume(user, heard) as f32;
+        let volume = self.client.settings().volume(user, heard) as f32;
         let (slider, _) = self.session.faders.entry((user, heard)).or_insert_with(|| {
             let slider = cx.new(|_| SliderState::new().max(Volumes::MAX as f32).step(STEP).default_value(volume));
             let moved = cx.subscribe(&slider, move |this, _, event, cx| {
-                match event {
-                    // Heard at once, but written down only when it is let go.
-                    SliderEvent::Change(to) => {
-                        this.client.settings.set_volume(user, heard, to.end().round() as u32);
-                        this.client.apply_settings();
-                    }
-                    SliderEvent::Release(_) => this.client.save_settings(),
+                if let SliderEvent::Change(to) = event {
+                    this.client.set_volume(user, heard, to.end().round() as u32);
                 }
                 cx.notify();
             });
@@ -687,7 +664,7 @@ impl AppView {
             Ok((viewer, surface)) => {
                 self.clear_viewer(cx);
                 self.session.watching = Some(Watching { user, size: None, paused: false, surface });
-                self.client.send(Command::Watch(Some((user, viewer))));
+                self.client.watch(user, viewer);
             }
             Err(e) => self.notify(format!("Просмотр не запущен: {e}"), cx),
         }
@@ -734,7 +711,7 @@ impl AppView {
 
     fn stop_watching(&mut self, cx: &mut Context<Self>) {
         self.clear_viewer(cx);
-        self.client.send(Command::Watch(None));
+        self.client.stop_watching();
     }
 
     // ---- plugins ----
@@ -826,10 +803,7 @@ impl AppView {
                     Ok(plugins::Outcome::Ready) => this.run_plugin(manifest.id, cx),
                     Ok(plugins::Outcome::AfterRestart) => {
                         // Switched on, even if the old version was off.
-                        if !this.client.settings.plugins.contains(&manifest.id) {
-                            this.client.settings.plugins.push(manifest.id.clone());
-                            this.client.save_settings();
-                        }
+                        this.client.switch_on_after_restart(&manifest.id);
                         this.updated.retain(|p| *p != manifest.id);
                         this.updated.push(manifest.id);
                         this.restarting = true;

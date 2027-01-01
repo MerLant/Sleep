@@ -1,4 +1,5 @@
-//! What the user has chosen. Where it is kept is up to the program.
+//! What the user has chosen. Where it is kept is up to the program; it is changed only by
+//! methods of [`Client`](crate::Client), which keep it and make use of it at once.
 
 use std::collections::HashMap;
 
@@ -70,7 +71,30 @@ impl Default for Settings {
     }
 }
 
+/// What the backend needs of the settings: how everything sounds on the current server.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Sound {
+    /// The rest of it is up to the backend.
+    pub engine: sleep_media_audio::Settings,
+    /// Of those whose volume has been changed.
+    pub screens: HashMap<UserId, f32>,
+}
+
 impl Settings {
+    pub(crate) fn audible(&self) -> Sound {
+        let here = || self.volumes.iter().filter(|v| v.server == self.server);
+        let gains = |v: &Volumes| Gains { voice: Volumes::gain(v.voice), sounds: Volumes::gain(v.sounds) };
+        let engine = sleep_media_audio::Settings {
+            input: self.input_device.clone(),
+            output: self.output_device.clone(),
+            graph: self.running(),
+            only_speech: self.only_speech,
+            gains: here().map(|v| (v.user.0, gains(v))).collect(),
+            ..Default::default()
+        };
+        Sound { engine, screens: here().map(|v| (v.user, Volumes::gain(v.screen))).collect() }
+    }
+
     /// In percent.
     pub fn volume(&self, user: UserId, heard: Heard) -> u32 {
         let known = self.volumes.iter().find(|v| v.user == user && v.server == self.server);
@@ -83,7 +107,7 @@ impl Settings {
             .min(Volumes::MAX)
     }
 
-    pub fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
+    pub(crate) fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
         let known = self.volumes.iter().position(|v| v.user == user && v.server == self.server);
         let at = known.unwrap_or_else(|| {
             let [voice, sounds, screen] = [Volumes::NORMAL; 3];
@@ -97,16 +121,6 @@ impl Settings {
             Heard::Sounds => volume.sounds = percent,
             Heard::Screen => volume.screen = percent,
         }
-    }
-
-    pub fn gain(&self, user: UserId, heard: Heard) -> f32 {
-        Volumes::gain(self.volume(user, heard))
-    }
-
-    /// For everyone on this server whose volume has been changed.
-    pub fn gains(&self) -> HashMap<i64, Gains> {
-        let here = self.volumes.iter().filter(|v| v.server == self.server);
-        here.map(|v| (v.user.0, Gains { voice: Volumes::gain(v.voice), sounds: Volumes::gain(v.sounds) })).collect()
     }
 
     /// The extension with this id, if its plugin is loaded and may run.
@@ -182,12 +196,13 @@ mod tests {
         let volumes =
             |s: &Settings, user| [Heard::Voice, Heard::Sounds, Heard::Screen].map(|heard| s.volume(user, heard));
         assert_eq!((volumes(&s, one), volumes(&s, two)), ([50, 0, 100], [100, 100, 200]));
-        assert_eq!(s.gains()[&1], Gains { voice: 0.25, sounds: 0.0 });
-        assert_eq!((s.gains()[&2], s.gain(two, Heard::Screen)), (Gains::default(), 4.0));
+        let sound = s.audible();
+        assert_eq!(sound.engine.gains[&1], Gains { voice: 0.25, sounds: 0.0 });
+        assert_eq!((sound.engine.gains[&2], sound.screens[&two]), (Gains::default(), 4.0));
         // Somebody else has the same number there.
         s.server = "b".into();
         assert_eq!(volumes(&s, one), [100; 3]);
-        assert!(s.gains().is_empty());
+        assert!(s.audible().engine.gains.is_empty() && s.audible().screens.is_empty());
     }
 
     #[test]

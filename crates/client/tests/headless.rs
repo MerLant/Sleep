@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sleep_client::backend::{Credentials, HistoryRequest};
-use sleep_client::settings::Settings;
-use sleep_client::{Client, Command, Fixed, Model, Storage, Update};
-use sleep_protocol::{ChannelKind, MessageBody};
+use sleep_client::settings::{Heard, Settings};
+use sleep_client::{Client, Command, Fixed, Incoming, Model, Storage, Update};
+use sleep_protocol::{ChannelKind, MAX_MESSAGE_CHARS, ServerEvent, UserId};
 use sleep_server::{Config, Media, Server};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Clone, Default)]
-struct Kept(Arc<Mutex<Option<String>>>);
+struct Kept(Arc<Mutex<Option<String>>>, Arc<Mutex<Option<Settings>>>);
 
 impl Storage for Kept {
     fn token(&self, _server: &str) -> Option<String> {
@@ -29,7 +29,9 @@ impl Storage for Kept {
         *self.0.lock().unwrap() = None;
     }
 
-    fn save_settings(&self, _settings: &Settings) {}
+    fn save_settings(&self, settings: &Settings) {
+        *self.1.lock().unwrap() = Some(settings.clone());
+    }
 
     fn plugin_files(&self, folder: &str) -> anyhow::Result<PathBuf> {
         Ok(folder.into())
@@ -38,7 +40,7 @@ impl Storage for Kept {
 
 struct Bot {
     client: Client,
-    updates: UnboundedReceiver<Update>,
+    updates: UnboundedReceiver<Incoming>,
 }
 
 impl Bot {
@@ -73,12 +75,13 @@ async fn signs_in_and_talks_without_a_window() {
     let kept = Kept::default();
     let mut first = Bot::start(&address, kept.clone());
     first.until(|_, u| matches!(u, Update::SignedOut(None))).await;
-    first.client.send(Command::SignIn(Credentials {
+    first.client.sign_in(Credentials {
         server: address.clone(),
         username: "ann".into(),
         password: "password-1".into(),
         register: Some(String::new()),
-    }));
+    });
+    assert_eq!(kept.1.lock().unwrap().as_ref().unwrap().username, "ann");
     first.until(|m, _| m.me.is_some()).await;
     assert!(first.client.model.reachable);
 
@@ -91,12 +94,58 @@ async fn signs_in_and_talks_without_a_window() {
     let (id, before) = first.client.model.histories.entry(topic).or_default().request(false).unwrap();
     first.client.send(Command::LoadHistory(HistoryRequest { id, channel: topic, before }));
     first.until(|m, _| m.histories[&topic].loaded()).await;
-    second.client.send(Command::SendMessage(topic, MessageBody { content: "hello".into() }));
+    assert!(second.client.send_message(topic, " \n").is_err());
+    assert!(second.client.send_message(topic, &"я".repeat(MAX_MESSAGE_CHARS + 1)).is_err());
+    second.client.send_message(topic, " hello ").unwrap();
     first.until(|m, _| m.messages(topic).iter().any(|m| m.content == "hello")).await;
+
+    // Every key is a reason to call this, but the others hear of it once.
+    let room = first.client.model.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+    for channel in [topic, topic, topic, room] {
+        second.client.typing(channel);
+    }
+    let heard = std::cell::RefCell::new(vec![]);
+    first
+        .until(|_, u| {
+            if let Update::Server(ServerEvent::Typing { channel_id, .. }) = u {
+                heard.borrow_mut().push(*channel_id);
+            }
+            heard.borrow().last() == Some(&room)
+        })
+        .await;
+    assert_eq!(heard.take(), [topic, room]);
 
     first.client.send(Command::SetMuted { muted: true, deafened: false });
     first.until(|m, _| m.muted).await;
     first.client.send(Command::SignOut);
     first.until(|_, u| matches!(u, Update::SignedOut(None))).await;
     assert!(first.client.model.me.is_none() && first.client.model.muted && kept.token("").is_none());
+}
+
+#[test]
+fn settings_are_stored_by_whatever_changes_them() {
+    let kept = Kept::default();
+    let (mut client, _updates) = Client::start(Settings::default(), kept.clone()).unwrap();
+    let stored = || kept.1.lock().unwrap().take();
+    let user = UserId(1);
+    let volume = |s: &Settings| s.volume(user, Heard::Voice);
+
+    client.set_only_speech(false);
+    assert!(stored().is_some_and(|s| !s.only_speech));
+    client.set_only_speech(false);
+    assert!(stored().is_none());
+
+    // A slider tells of every move of the mouse, also of those that change nothing.
+    client.set_volume(user, Heard::Voice, 50);
+    assert!(stored().is_some_and(|s| volume(&s) == 50));
+    client.set_volume(user, Heard::Voice, 50);
+    assert!(stored().is_none() && volume(client.settings()) == 50);
+
+    for _ in 0..2 {
+        client.switch_on_after_restart("new");
+        assert_eq!(client.settings().plugins, ["new"]);
+    }
+    assert!(stored().is_some_and(|s| s.plugins == ["new"]));
+    client.switch_off("new");
+    assert!(stored().is_some_and(|s| s.plugins.is_empty()));
 }

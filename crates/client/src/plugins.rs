@@ -4,14 +4,15 @@
 use std::sync::Arc;
 
 use sleep_media_audio::Extension;
+use sleep_media_audio::graph::Graph;
 use sleep_plugin::{Action, sound, state, stream};
 use sleep_plugin_host::host::{Event, Host};
 use sleep_plugin_host::loader::{Plugin, loaded};
 use sleep_plugin_host::nodes;
 use sleep_plugin_host::viewer::Watcher;
-use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, User, UserId};
+use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, User};
 
-use crate::backend::{Command, Update};
+use crate::backend::{Order, Update};
 use crate::client::Client;
 
 /// What the user looks at, which only the program knows. A program without a window has
@@ -19,8 +20,6 @@ use crate::client::Client;
 #[derive(Debug, Clone, Default)]
 pub struct Seen {
     pub topic: Option<ChannelId>,
-    /// Whose screen.
-    pub watching: Option<UserId>,
     /// The plugin's folder, and the id of its page.
     pub page: Option<(&'static str, String)>,
 }
@@ -82,7 +81,7 @@ impl Client {
     /// Starts and stops them as the settings say.
     pub(crate) fn sync_plugins(&mut self) {
         let mut old = std::mem::take(&mut self.plugins.running);
-        for plugin in loaded(&self.settings.plugins) {
+        for plugin in loaded(&self.settings().plugins) {
             match old.iter().position(|r| r.plugin.folder == plugin.folder) {
                 Some(i) => self.plugins.running.push(old.swap_remove(i)),
                 None => self.start_plugin(plugin),
@@ -110,7 +109,7 @@ impl Client {
 
     fn stop_streaming(&mut self) {
         self.plugins.streaming = None;
-        self.send(Command::Stream(None));
+        self.backend.send(Order::Stream(None));
     }
 
     pub(crate) fn plugin_event(&mut self, folder: &'static str, event: Event) -> Option<Update> {
@@ -145,7 +144,7 @@ impl Client {
                 // The room it was meant for. Otherwise it ends here, as `feed` is dropped.
                 if self.model.room.is_some_and(|r| r.connected && r.channel.0 == room) {
                     self.plugins.streaming = Some((&plugin.folder, feed.id()));
-                    self.send(Command::Stream(Some(feed)));
+                    self.backend.send(Order::Stream(Some(feed)));
                 }
             }
             Action::Stream(stream::Action::End(id)) => {
@@ -166,24 +165,19 @@ impl Client {
                     return self.backend.notice(format!("Узлы плагина «{}» не добавлены: {e}", plugin.folder));
                 }
                 // Those without an input are wired up when they are seen for the first time.
-                let before = self.settings.sound.clone();
-                self.settings.sound.complete();
-                if self.settings.sound != before {
-                    self.storage.save_settings(&self.settings);
-                }
                 // Those that are in the graph already can run now.
-                self.apply_settings();
+                self.change_sound(Graph::complete);
             }
             sound::Action::Configure { node, param, value } => {
                 if own(&node) {
-                    let all = self.settings.sound.nodes.iter().filter(|s| s.kind() == node);
+                    let all = self.settings().sound.nodes.iter().filter(|s| s.kind() == node);
                     let all: Vec<_> = all.map(|s| s.id.clone()).collect();
                     all.iter().for_each(|id| self.set_value(id, &param, value));
                 }
             }
             sound::Action::Message { node, message } => {
                 if own(&node) {
-                    self.send(Command::Message { node, message });
+                    self.backend.send(Order::Message { node, message });
                 }
             }
         }
@@ -191,11 +185,12 @@ impl Client {
 
     /// Of the node with this id in the graph.
     pub fn set_value(&mut self, id: &str, param: &str, value: f32) {
-        let Some(slot) = self.settings.sound.slot_mut(id) else { return };
-        let Some(extension) = slot.extension() else { return };
-        let Some(param) = extension.params.iter().find(|p| p.id == param) else { return };
-        slot.values.insert(param.id.into(), param.repair(Some(value)));
-        self.save_settings();
+        self.change_sound(|graph| {
+            let Some(slot) = graph.slot_mut(id) else { return };
+            let Some(extension) = slot.extension() else { return };
+            let Some(param) = extension.params.iter().find(|p| p.id == param) else { return };
+            slot.values.insert(param.id.into(), param.repair(Some(value)));
+        });
     }
 
     /// Tells every plugin what the user sees, if that has changed.
@@ -216,8 +211,8 @@ impl Client {
 
     fn own_nodes(&self, folder: &str) -> Vec<state::Node> {
         let mut nodes = vec![];
-        for slot in &self.settings.sound.nodes {
-            let extension = self.settings.usable(slot.kind()).filter(|e| e.plugin == Some(folder));
+        for slot in &self.settings().sound.nodes {
+            let extension = self.settings().usable(slot.kind()).filter(|e| e.plugin == Some(folder));
             let Some(extension) = extension else { continue };
             let ids = extension.params.iter().map(|p| p.id.to_owned());
             let values = ids.zip(extension.values(&slot.values)).collect();
@@ -270,7 +265,7 @@ impl Client {
             deafened: model.deafened,
             topic: seen.topic.map(|c| c.0),
             messages,
-            watching: seen.watching.map(|u| u.0),
+            watching: self.watched().map(|u| u.0),
             page: None,
             streaming: false,
             nodes: vec![],
@@ -291,6 +286,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::backend::Incoming;
     use crate::settings::Settings;
     use crate::storage::Fixed;
 
@@ -338,7 +334,7 @@ mod tests {
     }
 
     /// There is no server: the updates are ours, but those of the plugin.
-    fn start(open: Open) -> (Client, UnboundedReceiver<Update>) {
+    fn start(open: Open) -> (Client, UnboundedReceiver<Incoming>) {
         let settings = Settings { server: String::new(), plugins: vec!["test".into()], ..Settings::default() };
         let storage = Fixed { token: String::new(), files: "files".into() };
         let (mut client, updates) = Client::start(settings, storage).unwrap();
@@ -348,7 +344,7 @@ mod tests {
 
     async fn until(
         client: &mut Client,
-        updates: &mut UnboundedReceiver<Update>,
+        updates: &mut UnboundedReceiver<Incoming>,
         seen: &Seen,
         done: impl Fn(&Client, &Option<Update>) -> bool,
     ) {
@@ -388,8 +384,8 @@ mod tests {
             online: vec![],
             voice: vec![],
         };
-        c.settings.sound.add("test_pad");
-        c.update(Update::Server(ready));
+        c.change_sound(|graph| graph.add("test_pad"));
+        c.update(Update::Server(ready).into());
         until(c, u, &seen, |c, _| label(c) == "Some(7) Some(50.0) None false").await;
 
         let input = |c: &Client, id: &str| c.plugins.host("test").unwrap().input(id, Input::Click);
@@ -408,7 +404,7 @@ mod tests {
                 created_at: 0,
                 edited_at: None,
             };
-            c.update(Update::Server(ServerEvent::MessageCreated { message }));
+            c.update(Update::Server(ServerEvent::MessageCreated { message }).into());
             until(c, u, &seen, |c, _| label(c).contains(text)).await;
         }
 
@@ -422,8 +418,8 @@ mod tests {
         input(c, "notify");
         until(c, u, &seen, |_, left| notified(left)).await;
         assert!(!c.plugins.streaming());
-        c.update(Update::Voice(Some(ChannelId(2))));
-        c.update(Update::VoiceConnected);
+        c.update(Update::Voice(Some(ChannelId(2))).into());
+        c.update(Update::VoiceConnected.into());
         input(c, "stream");
         until(c, u, &seen, |c, _| label(c).ends_with("true")).await;
         input(c, "end");
@@ -436,6 +432,59 @@ mod tests {
         until(c, u, &seen, |c, _| c.plugins.host("test").is_none()).await;
         assert!(!c.plugins.streaming());
         until(c, u, &seen, |_, left| matches!(left, Some(Update::Notice(t)) if t.contains("остановлен"))).await;
+    }
+
+    struct Blind;
+    impl stream::Viewer for Blind {
+        fn decode(&mut self, _: &[u8], _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_screen_is_watched_while_it_is_shared_and_the_plugin_runs() {
+        let (mut client, mut updates) = start(|client| {
+            client.stream().watch(|_, _| Ok(Box::new(Blind)));
+            Ok(Box::new(()))
+        });
+        let (c, u) = (&mut client, &mut updates);
+        let seen = Seen::default();
+        // In any order.
+        let signed_out = std::cell::Cell::new(false);
+        let ready = |c: &Client, left: &Option<Update>| {
+            signed_out.set(signed_out.get() || matches!(left, Some(Update::SignedOut(_))));
+            signed_out.get() && c.plugins.watcher().is_some()
+        };
+        until(c, u, &seen, ready).await;
+        let (ann, bob, room) = (UserId(1), UserId(2), ChannelId(1));
+        let shares = |user_id, sharing| {
+            let state = VoiceState { user_id, channel_id: room, muted: false, deafened: false, sharing };
+            Incoming::from(Update::Server(ServerEvent::VoiceUpdated { state }))
+        };
+        let watch = |c: &mut Client, user| {
+            let viewer = c.plugins.watcher().unwrap().open(false, |_| {}).unwrap();
+            c.watch(user, viewer);
+        };
+        c.update(Update::Voice(Some(room)).into());
+        c.update(shares(ann, true));
+        c.update(shares(bob, true));
+
+        watch(c, ann);
+        c.update(shares(bob, false));
+        assert_eq!(c.watched(), Some(ann));
+        c.update(shares(ann, false));
+        assert_eq!(c.watched(), None);
+        let ended = |left: &Option<Update>, of, told: bool| matches!(left, Some(Update::WatchEnded { user, reason }) if *user == of && reason.is_some() == told);
+        until(c, u, &seen, |_, left| ended(left, ann, false)).await;
+
+        // What comes late of one screen does not end another.
+        c.update(shares(bob, true));
+        watch(c, bob);
+        assert!(c.update(Update::WatchEnded { user: ann, reason: None }.into()).is_none());
+        assert_eq!(c.watched(), Some(bob));
+        c.switch_off("test");
+        assert_eq!(c.watched(), None);
+        until(c, u, &seen, |_, left| ended(left, bob, true)).await;
     }
 
     #[test]

@@ -17,7 +17,7 @@ use sleep_protocol::{ChannelId, TrackInfo, TrackKind, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::{info, warn};
 
-use crate::backend::Update;
+use crate::backend::{Incoming, Update};
 
 /// Queued access units are bounded: stale video is useless.
 const DECODE_QUEUE: usize = 30;
@@ -56,7 +56,6 @@ fn allowed_bitrate(ours: u32, viewers: u32, least: u32) -> u32 {
 
 struct Watching {
     user: UserId,
-    plugin: &'static str,
     units: SyncSender<Unit>,
 }
 
@@ -67,17 +66,17 @@ struct Unit {
 }
 
 /// What the user should know, in a room or without one.
-fn tell(updates: &UnboundedSender<Update>, event: AudioEvent) {
+fn tell(updates: &UnboundedSender<Incoming>, event: AudioEvent) {
     let _ = match event {
-        AudioEvent::DeviceError(e) => updates.send(Update::Notice(format!("Звук: {e}"))),
-        AudioEvent::NodeError(e) => updates.send(Update::Notice(format!("Отключилось: {e}"))),
-        AudioEvent::Meters(meters) => updates.send(Update::Meters(meters)),
+        AudioEvent::DeviceError(e) => updates.send(Update::Notice(format!("Звук: {e}")).into()),
+        AudioEvent::NodeError(e) => updates.send(Update::Notice(format!("Отключилось: {e}")).into()),
+        AudioEvent::Meters(meters) => updates.send(Update::Meters(meters).into()),
         _ => Ok(()),
     };
 }
 
 /// The user listens to themself without being in a room.
-pub fn alone(audio: sleep_media_audio::Settings, updates: UnboundedSender<Update>) -> Result<AudioEngine> {
+pub fn alone(audio: sleep_media_audio::Settings, updates: UnboundedSender<Incoming>) -> Result<AudioEngine> {
     Ok(AudioEngine::start(audio, move |e| tell(&updates, e))?)
 }
 
@@ -88,7 +87,7 @@ impl Voice {
         server: SocketAddr,
         channel: ChannelId,
         audio: sleep_media_audio::Settings,
-        updates: UnboundedSender<Update>,
+        updates: UnboundedSender<Incoming>,
         me: UserId,
         mut on_event: impl FnMut(PeerEvent) + Send + 'static,
     ) -> Result<(Self, String)> {
@@ -112,7 +111,7 @@ impl Voice {
             }
             AudioEvent::Speaking { source, speaking } => {
                 let user = source.map_or(me, UserId);
-                let _ = to_ui.send(Update::Speaking { user, speaking });
+                let _ = to_ui.send(Update::Speaking { user, speaking }.into());
             }
             e => tell(&to_ui, e),
         })?;
@@ -185,7 +184,7 @@ impl Voice {
         let mid =
             self.tracks.values().find(|t| t.user_id == user && t.kind == TrackKind::Screen).map(|t| t.mid.clone());
         let (units, queue) = sync_channel(DECODE_QUEUE);
-        let (peer, plugin) = (self.peer.clone(), viewer.plugin());
+        let peer = self.peer.clone();
         std::thread::Builder::new().name("video-decode".into()).spawn(move || {
             decode(&queue, viewer, || {
                 if let Some(mid) = &mid {
@@ -193,7 +192,7 @@ impl Voice {
                 }
             });
         })?;
-        self.watching = Some(Watching { user, plugin, units });
+        self.watching = Some(Watching { user, units });
         Ok(())
     }
 
@@ -245,11 +244,6 @@ impl Voice {
     /// Whose screen we watch.
     pub fn watched(&self) -> Option<UserId> {
         self.watching.as_ref().map(|w| w.user)
-    }
-
-    /// The plugin that shows somebody's screen.
-    pub fn watch_plugin(&self) -> Option<&'static str> {
-        self.watching.as_ref().map(|w| w.plugin)
     }
 
     pub fn keyframe_requested(&mut self) {
