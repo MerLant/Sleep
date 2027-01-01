@@ -6,7 +6,7 @@ use gpui::{AnyElement, Hsla, SharedString, div, px, relative};
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::switch::Switch;
-use sleep_media_audio::graph::{Graph, MICROPHONE, PEOPLE, PEOPLE_SOUNDS, Port, SOUNDS, SPEAKERS, Slot, VOICE, Wire};
+use sleep_media_audio::graph::{Graph, MICROPHONE, PEOPLE, Port, ROOM, SPEAKERS, Slot, Wire};
 use sleep_media_audio::{Check, Delay, Health, Lag, MONO, Track, extensions};
 use sleep_node_editor::{Card, Kind, Node, NodeEditor};
 use sleep_plugin::ui::{self, Region};
@@ -19,10 +19,8 @@ use crate::figures::{fullness, number};
 
 /// The nodes that are always there, with their lanes: above what concerns the user, below
 /// that what concerns the others.
-const SOURCES: [(&str, &str, usize); 3] =
-    [(MICROPHONE, "Микрофон", 0), (PEOPLE, "Собеседники", 2), (PEOPLE_SOUNDS, "Звуки собеседников", 3)];
-const ENDS: [(&str, &str, usize); 3] =
-    [(VOICE, "Канал голоса", 0), (SOUNDS, "Канал звуков", 1), (SPEAKERS, "Динамики", 2)];
+const SOURCES: [(&str, &str, usize); 2] = [(MICROPHONE, "Микрофон", 0), (PEOPLE, "Собеседники", 1)];
+const ENDS: [(&str, &str, usize); 2] = [(ROOM, "Голос", 0), (SPEAKERS, "Динамики", 1)];
 
 /// Of a node whose plugin is missing, those that are in use.
 fn shown_ports(graph: &Graph, slot: &Slot) -> (u32, u32) {
@@ -121,12 +119,9 @@ impl AppView {
         row.children(toggles.into_iter().flatten()).child(hint(text, tone))
     }
 
-    /// Kinds of nodes to add. More than one of those that bring sound would play
-    /// everything twice.
+    /// Kinds of nodes to add.
     fn kinds(&self) -> impl Iterator<Item = Kind> {
-        let there = |kind: &str| self.client.settings().sound.nodes.iter().any(|s| s.on && s.kind() == kind);
         let kinds = extensions().into_iter().filter(|e| self.client.settings().usable(e.id).is_some());
-        let kinds = kinds.filter(move |e| !e.inputs.is_empty() || !there(e.id));
         kinds.map(|e| Kind { id: e.id.into(), name: e.name.into(), about: e.about.into() })
     }
 
@@ -166,7 +161,7 @@ impl AppView {
     fn end_body(&self, id: &str, cx: &mut Cx) -> Vec<AnyElement> {
         let level = div().flex().py_1().child(level(self.nodes.readings.level(id))).into_any_element();
         let below = match id {
-            VOICE => Switch::new("only-speech")
+            ROOM => Switch::new("only-speech")
                 .small()
                 .checked(self.client.settings().only_speech)
                 .label("Только речь")
@@ -176,9 +171,7 @@ impl AppView {
                     cx.notify();
                 }))
                 .into_any_element(),
-            SOUNDS => hint("Громкость каждый выбирает сам", color::muted()).into_any_element(),
             PEOPLE => hint("Каждый отдельно", color::muted()).into_any_element(),
-            PEOPLE_SOUNDS => hint("Их другие звуки", color::muted()).into_any_element(),
             _ => return vec![level],
         };
         vec![level, below]
@@ -214,7 +207,7 @@ impl AppView {
         let graph = self.client.settings().running();
         let mut lines = vec![];
         for (track, name, end) in
-            [(Track::Microphone, "Ваш голос", VOICE), (Track::Voices, "Голоса собеседников", SPEAKERS)]
+            [(Track::Microphone, "Ваш голос", ROOM), (Track::People, "Голоса собеседников", SPEAKERS)]
         {
             let Some(way) = self.nodes.readings.way(&graph, track, end) else { continue };
             let late = match way.lag {

@@ -11,21 +11,16 @@ use sleep_graph::{Node, Refusal};
 pub use sleep_graph::{Port, Wire};
 use sleep_plugin::sound::MAX_PORTS;
 
-use crate::extension::{CLARITY, Extension, RNNOISE, Values, extensions};
+use crate::extension::{CLARITY, Extension, RNNOISE, Values};
 
 pub const MICROPHONE: &str = "in";
-/// The voices of the others.
+/// All that the others send.
 pub const PEOPLE: &str = "people";
-/// What they play beside their voices.
-pub const PEOPLE_SOUNDS: &str = "people_sounds";
-pub const SOURCES: [&str; 3] = [MICROPHONE, PEOPLE, PEOPLE_SOUNDS];
+pub const SOURCES: [&str; 2] = [MICROPHONE, PEOPLE];
 
-/// The channel in which the voice goes to the room.
-pub const VOICE: &str = "out";
-/// The other channel to the room. Every listener sets its volume apart from the voice.
-pub const SOUNDS: &str = "sounds";
+pub const ROOM: &str = "out";
 pub const SPEAKERS: &str = "speakers";
-pub const ENDS: [&str; 3] = [VOICE, SOUNDS, SPEAKERS];
+pub const ENDS: [&str; 2] = [ROOM, SPEAKERS];
 
 /// Where sound comes from. Every track runs on its own the nodes that it reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,17 +28,14 @@ pub enum Track {
     /// With the nodes that bring sound of their own.
     Microphone,
     /// One for each of the others.
-    Voices,
-    /// One for each of them as well.
-    Sounds,
+    People,
 }
 
 impl Track {
     pub fn source(self) -> &'static str {
         match self {
             Self::Microphone => MICROPHONE,
-            Self::Voices => PEOPLE,
-            Self::Sounds => PEOPLE_SOUNDS,
+            Self::People => PEOPLE,
         }
     }
 }
@@ -85,7 +77,7 @@ impl Default for Graph {
     /// Light noise suppression for the user's own voice, and an equaliser for the others.
     fn default() -> Self {
         let mut new = Self::plain();
-        for (kind, from, to) in [(RNNOISE, MICROPHONE, VOICE), (CLARITY, PEOPLE, SPEAKERS)] {
+        for (kind, from, to) in [(RNNOISE, MICROPHONE, ROOM), (CLARITY, PEOPLE, SPEAKERS)] {
             let node = new.add(kind);
             new.put_into(&node, &Wire::between(from, to));
         }
@@ -96,7 +88,7 @@ impl Default for Graph {
 impl Graph {
     /// Everything goes straight through.
     pub fn plain() -> Self {
-        let wires = [(MICROPHONE, VOICE), (PEOPLE, SPEAKERS), (PEOPLE_SOUNDS, SPEAKERS)];
+        let wires = [(MICROPHONE, ROOM), (PEOPLE, SPEAKERS)];
         Self { wires: wires.map(|(from, to)| Wire::between(from, to)).into(), nodes: vec![] }
     }
 
@@ -153,8 +145,7 @@ impl Graph {
     }
 
     fn sends_others_back(&self) -> bool {
-        let others = self.after([PEOPLE, PEOPLE_SOUNDS]);
-        others.contains(&VOICE) || others.contains(&SOUNDS)
+        self.reaches(PEOPLE, ROOM)
     }
 
     pub fn disconnect(&mut self, wire: &Wire) {
@@ -184,27 +175,13 @@ impl Graph {
         self.change(|g| g.put_into(node, wire));
     }
 
-    /// Drops what cannot be, and wires up nodes that bring sound of their own, the first
-    /// time they are seen: until then a plugin like that would do nothing.
+    /// Drops what cannot be.
     pub fn complete(&mut self) {
         let mut seen: std::collections::HashSet<_> = SOURCES.into_iter().chain(ENDS).map(str::to_owned).collect();
         self.nodes.retain(|s| seen.insert(s.id.clone()));
         let off: Vec<_> = self.nodes.iter().filter(|s| !s.on).map(|s| s.id.clone()).collect();
         self.change(|g| off.iter().for_each(|node| g.take_out(node)));
         self.check_wires();
-        for extension in extensions().into_iter().filter(|e| e.inputs.is_empty()) {
-            if self.nodes.iter().all(|s| s.kind() != extension.id) {
-                let id = self.add(extension.id);
-                self.bring(&id);
-            }
-        }
-    }
-
-    /// To the others beside the voice, and to the user.
-    pub fn bring(&mut self, node: &str) {
-        for end in [SOUNDS, SPEAKERS] {
-            let _ = self.connect(Wire::between(node, end));
-        }
     }
 
     /// Settings may have been edited by hand, and a plugin may have fewer ports now.

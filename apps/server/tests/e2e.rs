@@ -155,8 +155,8 @@ async fn join_voice(
     token: &str,
 ) -> (tokio::sync::mpsc::UnboundedSender<PeerCommand>, tokio::sync::mpsc::UnboundedReceiver<PeerEvent>, Mid) {
     let mut socket = rig.socket(token).await;
-    let (peer, offer, [mid]) = Peer::connect(rig.server.addr).unwrap();
-    let voice = TrackSpec { name: track::VOICE.into(), codec: Codec::Opus, on_request: false, note: String::new() };
+    let (peer, offer, mid) = Peer::connect(rig.server.addr).unwrap();
+    let voice = TrackSpec { name: "voice".into(), codec: Codec::Opus, on_request: false, note: String::new() };
     let tracks = [(mid.to_string(), voice)].into();
     socket.send(&ClientCommand::VoiceJoin { channel_id: ChannelId(2), offer, tracks }).await;
     let (session, answer, turn) = socket

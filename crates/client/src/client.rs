@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::backend::{Backend, Command, Credentials, Event, Incoming, Order, Update};
 use crate::model::Model;
 use crate::plugins::{Plugins, Seen};
-use crate::settings::{Heard, Settings};
+use crate::settings::Settings;
 use crate::storage::Storage;
 
 /// The others show it for a little longer.
@@ -150,9 +150,9 @@ impl Client {
         self.change(|s| s.only_speech = on);
     }
 
-    /// In percent.
-    pub fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
-        self.change(|s| s.set_volume(user, heard, percent));
+    /// In percent, for what they send to everybody with this note. The voice has none.
+    pub fn set_volume(&mut self, user: UserId, note: &str, percent: u32) {
+        self.change(|s| s.set_volume(user, note, percent));
     }
 
     // ---- which plugins run ----

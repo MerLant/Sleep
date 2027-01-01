@@ -154,10 +154,8 @@ impl Slot {
 
 /// 10 ms as they reach the end.
 pub struct Output {
-    /// At [`graph::VOICE`].
-    pub voice: Samples,
-    /// At [`graph::SOUNDS`].
-    pub sounds: Samples,
+    /// At [`graph::ROOM`].
+    pub room: Samples,
     /// At [`graph::SPEAKERS`].
     pub speakers: Samples,
     pub speech: f32,
@@ -176,7 +174,7 @@ pub struct Pipeline {
     /// can be heard, or that listen.
     slots: Vec<Slot>,
     /// What is heard at the [`ENDS`].
-    ends: [Vec<usize>; 3],
+    ends: [Vec<usize>; 2],
     /// The source, then every output of every node.
     sounds: Vec<Samples>,
     /// Whether to keep the probes. Costs a little.
@@ -256,7 +254,7 @@ impl Pipeline {
         self.slots.iter_mut().for_each(|s| s.event(Event::Stop));
     }
 
-    /// Whether anything is wired to [`graph::VOICE`].
+    /// Whether anything is wired to [`graph::ROOM`].
     pub fn has_voice(&self) -> bool {
         !self.ends[0].is_empty()
     }
@@ -290,8 +288,8 @@ impl Pipeline {
             }
         }
         self.ran = true;
-        let [voice, sounds, speakers] = self.ends.each_ref().map(|from| sum(&self.sounds, from));
-        Output { voice, sounds, speakers, speech }
+        let [room, speakers] = self.ends.each_ref().map(|from| sum(&self.sounds, from));
+        Output { room, speakers, speech }
     }
 
     /// Whether it has run since this was asked last.

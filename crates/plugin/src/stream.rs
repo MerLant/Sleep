@@ -39,7 +39,11 @@ pub enum Codec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Content {
     Picture(Codec),
+    /// Only for those who ask for it.
     Sound,
+    /// Everybody in the room hears it at once, without any plugin. So does the user. Listeners set
+    /// its volume apart from the voice; the note is what it is called there.
+    Aloud,
 }
 
 /// What a plugin can ask for: see [`Client::stream`].

@@ -174,14 +174,6 @@ impl Codec {
     }
 }
 
-/// Names that clients have agreed on. Like all others, they mean nothing to the server.
-pub mod track {
-    pub const VOICE: &str = "voice";
-    /// What someone plays into the channel beside their voice. Apart, so that every listener can
-    /// choose its volume.
-    pub const SOUNDS: &str = "sounds";
-}
-
 /// Something that somebody sends into a voice channel, either sound or video. Nobody has two of
 /// the same name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -224,6 +216,8 @@ pub struct Track {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackInfo {
     pub mid: String,
+    /// As in its [`TrackSpec`].
+    pub note: String,
     #[serde(flatten)]
     pub track: Track,
 }

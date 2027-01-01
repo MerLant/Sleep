@@ -1,6 +1,7 @@
 //! What goes to the connection, and what plugins get of it, without a network or devices.
 
 use sleep_client::voice::Voice;
+use sleep_media_audio::{AudioEngine, Manual, Settings};
 use sleep_media_core::{EncodedFrame, PeerCommand};
 use sleep_plugin::Client;
 use sleep_plugin::events::Listener;
@@ -25,7 +26,7 @@ fn spec(name: &str, codec: Codec) -> TrackSpec {
 }
 
 fn info(mid: &str, user: UserId, name: &str) -> TrackInfo {
-    TrackInfo { mid: mid.into(), track: Track { user_id: user, name: name.into() } }
+    TrackInfo { mid: mid.into(), note: "pad".into(), track: Track { user_id: user, name: name.into() } }
 }
 
 fn describe(command: PeerCommand) -> String {
@@ -48,7 +49,7 @@ fn streams_go_out_until_they_are_stopped() {
     voice.stream(spec("1", Codec::H264), feed).unwrap();
     let (sound, feed) = start();
     voice.stream(spec("2", Codec::Opus), feed).unwrap();
-    assert_eq!(voice.published().len(), 4);
+    assert_eq!(voice.published().len(), 3);
     assert!(first.wants_keyframe());
     // The server has no room for it yet.
     first.picture(6, &[1]);
@@ -96,7 +97,7 @@ fn streams_go_out_until_they_are_stopped() {
     assert_eq!((second.bitrate(), sent()), (1_444_000, vec!["wants 128000".to_owned()]));
     voice.stop_streaming("2");
     voice.stop_streaming("3");
-    assert_eq!((voice.published().len(), sent()), (2, vec!["wants 0".to_owned(); 2]));
+    assert_eq!((voice.published().len(), sent()), (1, vec!["wants 0".to_owned(); 2]));
 }
 
 #[test]
@@ -154,4 +155,51 @@ fn a_plugin_gets_the_streams_it_has_asked_for() {
     assert_eq!(got.try_iter().collect::<Vec<_>>(), expected);
     assert!(incoming.is_over());
     assert_eq!(from_other.try_iter().collect::<Vec<_>>(), [picture(4, true)]);
+}
+
+#[test]
+fn what_is_for_everybody_is_heard_without_a_plugin() {
+    let join = |me| {
+        let (peer, sent) = unbounded_channel();
+        let mut voice = Voice::new(ChannelId(1), me, peer);
+        let (engine, devices) = AudioEngine::manual(Settings::default(), (48_000, 48_000), |_| {}).unwrap();
+        voice.audio = Some(engine);
+        (voice, devices, sent)
+    };
+    let loudest = |devices: &mut Manual| {
+        let played = (0..20).flat_map(|_| devices.play().unwrap()).flatten();
+        played.fold(0.0, |loudest: f32, s| loudest.max(s.abs()))
+    };
+    let other = UserId(6);
+    let (mut mine, mut my_speakers, mut sent) = join(ME);
+    let (mut theirs, mut their_speakers, _) = join(other);
+    let (outgoing, feed) = start();
+    mine.stream(TrackSpec { on_request: false, ..spec("1", Codec::Opus) }, feed).unwrap();
+    mine.offered(String::new(), vec![info("a", ME, "1")]);
+    theirs.offered(String::new(), vec![info("b", ME, "1")]);
+    let mut pass = |theirs: &Voice| {
+        // 480 Hz: a constant signal would not last.
+        let tone: Vec<_> = (0..10 * 960).flat_map(|n| [if n / 50 % 2 == 0 { 0.3 } else { -0.3 }; 2]).collect();
+        outgoing.sound(&tone);
+        while let Ok(command) = sent.try_recv() {
+            if let PeerCommand::Send(_, _, frame) = command {
+                theirs.sound("b".into(), frame);
+            }
+        }
+    };
+    pass(&theirs);
+    assert!(loudest(&mut my_speakers) > 0.2, "the user hears it, too");
+    assert!(loudest(&mut their_speakers) > 0.2);
+    // The voice is something else.
+    theirs.configure_audio(Settings { gains: [((ME.0, String::new()), 0.0)].into(), ..Settings::default() });
+    pass(&theirs);
+    assert!(loudest(&mut their_speakers) > 0.2);
+    theirs.configure_audio(Settings { gains: [((ME.0, "pad".into()), 0.0)].into(), ..Settings::default() });
+    loudest(&mut their_speakers);
+    pass(&theirs);
+    assert_eq!(loudest(&mut their_speakers), 0.0);
+    theirs.configure_audio(Settings::default());
+    theirs.offered(String::new(), vec![]);
+    pass(&theirs);
+    assert_eq!(loudest(&mut their_speakers), 0.0);
 }

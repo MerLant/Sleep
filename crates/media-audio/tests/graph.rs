@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, VOICE, Wire};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, Wire};
 
 /// Without those that go straight through.
 fn wires(graph: &Graph) -> Vec<String> {
@@ -11,23 +11,6 @@ fn wires(graph: &Graph) -> Vec<String> {
     let mut wires: Vec<_> = graph.wires.iter().filter(|w| !straight.contains(w)).map(Wire::to_string).collect();
     wires.sort();
     wires
-}
-
-#[test]
-fn only_nodes_that_bring_sound_come_by_themselves() {
-    install();
-    let mut g = Graph::plain();
-    g.complete();
-    assert_eq!(wires(&g), ["beeper:0 > sounds:0", "beeper:0 > speakers:0"]);
-    assert_eq!(g.nodes.len(), 1);
-    // Again changes nothing, nor does it bring back what the user has taken away.
-    g.disconnect(&wire("beeper:0 > speakers:0"));
-    let before = g.clone();
-    g.complete();
-    assert_eq!(g, before);
-    g.remove(BEEPER);
-    g.complete();
-    assert!(wires(&g).is_empty());
 }
 
 #[test]
@@ -82,7 +65,7 @@ fn a_kind_may_be_added_twice_and_remembers_its_parameters() {
     g.put_into(&id, &wire("in:0 > out:0"));
     g.slot_mut(&id).unwrap().on = false;
     g.complete();
-    assert!(!g.wires.iter().any(|w| w.touches(&id)) && g.reaches(MICROPHONE, VOICE));
+    assert!(!g.wires.iter().any(|w| w.touches(&id)) && g.reaches(MICROPHONE, ROOM));
 }
 
 #[test]
@@ -95,7 +78,7 @@ fn impossible_wires_are_refused() {
     for circle in ["clarity:0 > rn_noise:0", "rn_noise:0 > rn_noise:0"] {
         assert!(g.connect(wire(circle)).unwrap_err().contains("по кругу"));
     }
-    for wrong in ["in:1 > out:0", "in:0 > out:1", "in:0 > mixer:2", "in:0 > nothing:0", "sounds:0 > out:0"] {
+    for wrong in ["in:1 > out:0", "in:0 > out:1", "in:0 > mixer:2", "in:0 > nothing:0", "speakers:0 > out:0"] {
         assert!(g.connect(wire(wrong)).is_err(), "{wrong}");
     }
     assert!(g.connect(wire("in:0 > mixer:1")).is_ok());
@@ -103,18 +86,16 @@ fn impossible_wires_are_refused() {
     g.wires.push(wire("mixer:0 > rn_noise:0"));
     g.wires.push(wire("in:0 > mixer:1"));
     g.complete();
-    assert!(!g.reaches(MIXER, "rn_noise") && g.reaches(MIXER, VOICE));
+    assert!(!g.reaches(MIXER, "rn_noise") && g.reaches(MIXER, ROOM));
 }
 
 #[test]
 fn a_listener_may_hear_everybody_but_nobody_is_sent_back() {
     install();
     let mut g = chain(MIC, [slot("clarity"), slot(LISTENER)]);
-    for all in ["people:0 > listener:0", "people_sounds:0 > listener:0"] {
-        assert_eq!(g.connect(wire(all)), Ok(()));
-    }
+    assert_eq!(g.connect(wire("people:0 > listener:0")), Ok(()));
     let before = g.clone();
-    for back in ["people:0 > out:0", "people_sounds:0 > sounds:0", "people:0 > clarity:0"] {
+    for back in ["people:0 > out:0", "people:0 > clarity:0"] {
         assert!(g.connect(wire(back)).unwrap_err().contains("обратно"), "{back}");
     }
     assert_eq!(g, before);

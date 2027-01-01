@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use opus::{Channels, Decoder};
-use sleep_media_audio::graph::{Graph, Port, SOUNDS, SPEAKERS, Slot, Track, VOICE, Wire};
+use sleep_media_audio::graph::{Graph, Port, ROOM, SPEAKERS, Slot, Track, Wire};
 use sleep_media_audio::{AudioEngine, AudioEvent, Check, Health, Manual, Meters, Settings, add_nodes};
 use sleep_plugin::sound::{Block, CHUNK, Control, Event, Kind, MONO, Node, Param, Source};
 
@@ -199,14 +199,14 @@ pub fn wire(text: &str) -> Wire {
 /// These nodes one after the other on the way of a track. Those without an input stand
 /// beside it.
 pub fn chain(track: Track, nodes: impl IntoIterator<Item = Slot>) -> Graph {
-    let end = if track == MIC { VOICE } else { SPEAKERS };
+    let end = if track == MIC { ROOM } else { SPEAKERS };
     let mut new = Graph::plain();
     for slot in nodes {
         let id = slot.id.clone();
         let brings = slot.extension().is_some_and(|e| e.inputs.is_empty());
         new.nodes.push(slot);
         if brings {
-            new.wires.push(Wire::between(&id, SOUNDS));
+            new.wires.push(Wire::between(&id, ROOM));
             continue;
         }
         let ways = |w: &&Wire| w.to == Port::new(end, 0) && new.after([track.source()]).contains(&&*w.from.node);
@@ -284,17 +284,9 @@ impl Studio {
         self.events.try_iter().collect()
     }
 
-    /// Packets of the voice, and of the sounds beside it.
-    pub fn packets(&self) -> [Vec<Packet>; 2] {
-        let mut packets = [vec![], vec![]];
-        for event in self.events() {
-            match event {
-                AudioEvent::Packet { time, data } => packets[0].push((time, data)),
-                AudioEvent::Sounds { time, data } => packets[1].push((time, data)),
-                _ => {}
-            }
-        }
-        packets
+    pub fn packets(&self) -> Vec<Packet> {
+        let of = |e| if let AudioEvent::Packet { time, data } = e { Some((time, data)) } else { None };
+        self.events().into_iter().filter_map(of).collect()
     }
 
     pub fn message(&self, node: &str, message: &'static str) {
@@ -357,9 +349,9 @@ pub fn pitch(rate: u32, samples: &[f32]) -> f32 {
 pub fn spoken(hz: f32, level: f32, packets: usize) -> Vec<Packet> {
     let mut sender = Studio::new(always(Graph::plain()));
     sender.devices.record(&tone(hz, level, packets * FRAME));
-    let [voice, _] = sender.packets();
-    assert_eq!(voice.len(), packets);
-    voice
+    let sent = sender.packets();
+    assert_eq!(sent.len(), packets);
+    sent
 }
 
 pub fn decoded<'a>(packets: impl IntoIterator<Item = &'a Packet>) -> Vec<f32> {

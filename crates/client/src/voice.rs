@@ -11,7 +11,7 @@ use anyhow::Result;
 use sleep_media_audio::{AudioEngine, AudioEvent, Nodes, StreamEncoder, StreamPlayer};
 use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
 use sleep_plugin::stream::{Ask, FIRST_BITRATE, Feed, Media, Picture, Received, Sink};
-use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId, track};
+use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::info;
 
@@ -23,7 +23,8 @@ pub struct Voice {
     /// Known once the server has answered.
     pub session: Option<u64>,
     peer: UnboundedSender<PeerCommand>,
-    audio: Option<AudioEngine>,
+    /// The devices, if there are any.
+    pub audio: Option<AudioEngine>,
     me: UserId,
     /// Ours and those of the others.
     tracks: HashMap<Mid, Track>,
@@ -33,6 +34,10 @@ pub struct Voice {
     uplink: Option<u64>,
     /// In the order in which they were asked for.
     receiving: Vec<Receiving>,
+    /// What the others send to everybody beside their voice, with its note.
+    aloud: HashMap<Mid, (String, StreamPlayer)>,
+    /// See [`sleep_media_audio::Settings::gains`].
+    gains: HashMap<(i64, String), f32>,
 }
 
 /// On which track something travels, as soon as the server has made room for it.
@@ -86,11 +91,13 @@ struct Receiving {
     lane: Lane,
 }
 
+/// The track of the microphone. Streams are numbered from 1 on.
+pub const VOICE: &str = "0";
+
 /// All that we send, with these streams.
 pub fn own_tracks(streams: impl Iterator<Item = TrackSpec>) -> Vec<TrackSpec> {
-    let always = [track::VOICE, track::SOUNDS];
-    let spec = |name: &str| TrackSpec { name: name.into(), codec: Codec::Opus, on_request: false, note: String::new() };
-    always.map(spec).into_iter().chain(streams).collect()
+    let own = TrackSpec { name: VOICE.into(), codec: Codec::Opus, on_request: false, note: String::new() };
+    std::iter::once(own).chain(streams).collect()
 }
 
 /// What the user should know, in a room or without one.
@@ -112,8 +119,20 @@ impl Voice {
     /// Without sound devices: nothing but streams, and whatever is to be sent goes to `peer`.
     pub fn new(channel: ChannelId, me: UserId, peer: UnboundedSender<PeerCommand>) -> Self {
         let demand = Demand { peer: peer.clone(), streams: Arc::default() };
-        let (tracks, streams, receiving) = (HashMap::new(), vec![], vec![]);
-        Self { channel, session: None, peer, audio: None, me, tracks, streams, demand, uplink: None, receiving }
+        Self {
+            channel,
+            session: None,
+            peer,
+            audio: None,
+            me,
+            tracks: HashMap::new(),
+            streams: vec![],
+            demand,
+            uplink: None,
+            receiving: vec![],
+            aloud: HashMap::new(),
+            gains: HashMap::new(),
+        }
     }
 
     /// Returns the session, and for the server the SDP offer and the tracks in it. Peer events
@@ -126,7 +145,7 @@ impl Voice {
         me: UserId,
         mut on_event: impl FnMut(PeerEvent) + Send + 'static,
     ) -> Result<(Self, String, BTreeMap<String, TrackSpec>)> {
-        let (peer, offer, mids) = Peer::connect(server)?;
+        let (peer, offer, own) = Peer::connect(server)?;
         let (peer_tx, commands) = unbounded_channel();
         let (event_tx, mut events) = unbounded_channel();
         tokio::spawn(peer.run(commands, event_tx));
@@ -136,16 +155,12 @@ impl Voice {
             }
         });
 
-        // The voice and what goes beside it, which are all there is without streams.
-        let [voice, sounds] = mids;
-        let tracks = mids.iter().map(Mid::to_string).zip(own_tracks(std::iter::empty())).collect();
+        let tracks = own_tracks(std::iter::empty()).into_iter().map(|t| (own.to_string(), t)).collect();
         let (to_peer, to_ui) = (peer_tx.clone(), updates.clone());
+        let gains = audio.gains.clone();
         let engine = AudioEngine::start(audio, move |e| match e {
             AudioEvent::Packet { time, data } => {
-                let _ = to_peer.send(PeerCommand::Send(voice, Rtc::Opus, EncodedFrame { time, data }));
-            }
-            AudioEvent::Sounds { time, data } => {
-                let _ = to_peer.send(PeerCommand::Send(sounds, Rtc::Opus, EncodedFrame { time, data }));
+                let _ = to_peer.send(PeerCommand::Send(own, Rtc::Opus, EncodedFrame { time, data }));
             }
             AudioEvent::Speaking { source, speaking } => {
                 let user = source.map_or(me, UserId);
@@ -154,7 +169,7 @@ impl Voice {
             e => tell(&to_ui, e),
         })?;
         let mut new = Self::new(channel, me, peer_tx);
-        new.audio = Some(engine);
+        (new.audio, new.gains) = (Some(engine), gains);
         Ok((new, offer, tracks))
     }
 
@@ -167,14 +182,23 @@ impl Voice {
     }
 
     pub fn offered(&mut self, sdp: String, tracks: Vec<TrackInfo>) {
-        let tracks: HashMap<_, _> = tracks.into_iter().map(|t| (Mid::from(t.mid.as_str()), t.track)).collect();
+        let named = |t: TrackInfo| (Mid::from(t.mid.as_str()), t);
+        let infos: HashMap<_, _> = tracks.into_iter().map(named).collect();
+        let tracks: HashMap<_, _> = infos.iter().map(|(mid, t)| (*mid, t.track.clone())).collect();
         if let Some(audio) = &self.audio {
             let still_here = |user| tracks.values().any(|t| t.user_id == user);
-            for gone in self.tracks.values().filter(|t| t.name == track::VOICE && !still_here(t.user_id)) {
+            for gone in self.tracks.values().filter(|t| t.name == VOICE && !still_here(t.user_id)) {
                 audio.remove(gone.user_id.0);
+            }
+            self.aloud.retain(|mid, _| tracks.get(mid) == self.tracks.get(mid));
+            for (mid, t) in tracks.iter().filter(|(_, t)| t.user_id != self.me && t.name != VOICE) {
+                if !self.receiving.iter().any(|r| (r.user, &r.name) == (t.user_id, &t.name)) {
+                    self.aloud.entry(*mid).or_insert_with(|| (infos[mid].note.clone(), audio.stream()));
+                }
             }
         }
         self.tracks = tracks;
+        self.set_volumes();
         // Before anything is sent on them.
         let _ = self.peer.send(PeerCommand::Offer(sdp));
         for s in &self.streams {
@@ -196,16 +220,18 @@ impl Voice {
 
     pub fn sound(&self, mid: Mid, frame: EncodedFrame) {
         let Some(Track { user_id: user, name }) = self.tracks.get(&mid) else { return };
-        let play = match name.as_str() {
-            track::VOICE => AudioEngine::play,
-            track::SOUNDS => AudioEngine::play_sounds,
-            _ => {
-                let player = self.received(*user, name).and_then(|r| r.player.as_ref());
-                return player.into_iter().for_each(|p| p.play(frame.time, frame.data.clone()));
+        if name == VOICE {
+            if let Some(audio) = &self.audio {
+                audio.play(user.0, frame.time, frame.data);
             }
-        };
-        if let Some(audio) = &self.audio {
-            play(audio, user.0, frame.time, frame.data);
+            return;
+        }
+        // A plugin may take it over.
+        let player = self
+            .received(*user, name)
+            .map_or_else(|| self.aloud.get(&mid).map(|(_, player)| player), |r| r.player.as_ref());
+        if let Some(player) = player {
+            player.play(frame.time, frame.data);
         }
     }
 
@@ -225,7 +251,16 @@ impl Voice {
         self.audio.as_ref().map(AudioEngine::nodes)
     }
 
-    pub fn configure_audio(&self, settings: sleep_media_audio::Settings) {
+    fn set_volumes(&self) {
+        for (mid, (note, player)) in &self.aloud {
+            let gain = self.tracks.get(mid).and_then(|t| self.gains.get(&(t.user_id.0, note.clone())));
+            player.gain()(gain.copied().unwrap_or(1.0));
+        }
+    }
+
+    pub fn configure_audio(&mut self, settings: sleep_media_audio::Settings) {
+        self.gains.clone_from(&settings.gains);
+        self.set_volumes();
         if let Some(audio) = &self.audio {
             audio.apply(settings);
         }
@@ -289,10 +324,16 @@ impl Voice {
             });
         } else {
             let mut encoder = StreamEncoder::new()?;
+            let own = self.audio.as_ref().filter(|_| !spec.on_request).map(AudioEngine::stream);
             self.demand.set(&spec.name, Some(StreamEncoder::BITRATE.into()));
             feed.attach(move |media| {
                 if let Media::Sound(samples) = media {
-                    encoder.push(samples, Instant::now(), &send);
+                    encoder.push(samples, Instant::now(), |time, data| {
+                        if let Some(own) = &own {
+                            own.play(time, data.clone());
+                        }
+                        send(time, data);
+                    });
                 }
             });
         }

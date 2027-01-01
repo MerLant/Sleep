@@ -97,10 +97,8 @@ pub trait Node: Send {
 pub enum Source {
     /// The user, and nodes without an input.
     Microphone,
-    /// The voice of somebody else.
-    Voice(i64),
-    /// What somebody else plays beside their voice.
-    Sounds(i64),
+    /// Somebody else.
+    Person(i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

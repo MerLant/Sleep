@@ -6,7 +6,7 @@ mod view;
 use gpui::ScrollHandle;
 #[cfg(debug_assertions)]
 use gpui::{point, px};
-use sleep_media_audio::graph::{Slot, Wire};
+use sleep_media_audio::graph::Wire;
 use sleep_media_audio::{Check, Meters, Readings};
 use sleep_node_editor::Change;
 
@@ -81,12 +81,8 @@ impl AppView {
     pub(super) fn add_node(&mut self, kind: &str, wire: Option<&Wire>) {
         self.client.change_sound(|graph| {
             let id = graph.add(kind);
-            match wire {
-                Some(wire) => graph.put_into(&id, wire),
-                None if graph.slot(&id).and_then(Slot::extension).is_some_and(|e| e.inputs.is_empty()) => {
-                    graph.bring(&id)
-                }
-                None => {}
+            if let Some(wire) = wire {
+                graph.put_into(&id, wire);
             }
         });
     }

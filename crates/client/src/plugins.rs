@@ -17,7 +17,7 @@ use crate::backend::{Order, Update};
 use crate::client::Client;
 use crate::codecs;
 use crate::model::Model;
-use crate::voice::own_tracks;
+use crate::voice::{VOICE, own_tracks};
 
 /// What the user looks at, which only the program knows. A program without a window has
 /// nothing to say here.
@@ -55,10 +55,11 @@ struct Receiving {
 /// What this person streams. The number of a stream is the name of its track.
 fn streams(state: &VoiceState) -> Vec<state::Stream> {
     let stream = |t: &TrackSpec| {
-        let content = codecs::for_plugin(t.codec).map_or(Content::Sound, Content::Picture);
+        let sound = if t.on_request { Content::Sound } else { Content::Aloud };
+        let content = codecs::for_plugin(t.codec).map_or(sound, Content::Picture);
         Some(state::Stream { number: t.name.parse().ok()?, content, note: t.note.clone() })
     };
-    let mut streams: Vec<_> = state.tracks.iter().filter(|t| t.on_request).filter_map(stream).collect();
+    let mut streams: Vec<_> = state.tracks.iter().filter(|t| t.name != VOICE).filter_map(stream).collect();
     streams.sort_by_key(|s| s.number);
     streams
 }
@@ -97,9 +98,9 @@ impl Plugins {
         self.running.iter().rev().find_map(|r| Some((r.plugin.folder.as_str(), r.host.stage()?)))
     }
 
-    /// Whether the others get something from a plugin.
+    /// Whether the others can ask for something of a plugin.
     pub fn streaming(&self) -> bool {
-        !self.streaming.is_empty()
+        self.streaming.iter().any(|s| s.spec.on_request)
     }
 
     /// To be called when the window is drawn.
@@ -201,9 +202,9 @@ impl Client {
                 let number = self.plugins.streamed + 1;
                 let codec = match content {
                     Content::Picture(codec) => codecs::of_plugin(codec),
-                    Content::Sound => sleep_protocol::Codec::Opus,
+                    Content::Sound | Content::Aloud => sleep_protocol::Codec::Opus,
                 };
-                let spec = TrackSpec { name: number.to_string(), codec, on_request: true, note };
+                let spec = TrackSpec { name: number.to_string(), codec, on_request: content != Content::Aloud, note };
                 let others = self.plugins.streaming.iter().map(|s| s.spec.clone());
                 let fits = TrackSpec::all_valid(&own_tracks(others.chain([spec.clone()])));
                 // The room it was meant for. Otherwise it ends here, as `feed` is dropped.
@@ -245,7 +246,6 @@ impl Client {
                 if let Err(e) = sleep_media_audio::add_nodes(&plugin.folder, kinds, create) {
                     return self.backend.notice(format!("Узлы плагина «{}» не добавлены: {e}", plugin.folder));
                 }
-                // Those without an input are wired up when they are seen for the first time.
                 // Those that are in the graph already can run now.
                 self.change_sound(Graph::complete);
             }

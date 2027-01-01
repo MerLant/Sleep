@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sleep_client::backend::{Credentials, HistoryRequest};
-use sleep_client::settings::{Heard, Settings};
+use sleep_client::settings::Settings;
 use sleep_client::{Client, Command, Fixed, Incoming, Model, Storage, Update};
 use sleep_protocol::{AuthResponse, ChannelKind, MAX_MESSAGE_CHARS, Role, ServerEvent, User, UserId};
 use sleep_server::{Config, Media, Server};
@@ -152,7 +152,7 @@ fn settings_are_stored_by_whatever_changes_them() {
     let (mut client, _updates) = Client::start(Settings::default(), kept.clone()).unwrap();
     let stored = || kept.1.lock().unwrap().take();
     let user = UserId(1);
-    let volume = |s: &Settings| s.volume(user, Heard::Voice);
+    let volume = |s: &Settings| s.volume(user, "");
 
     client.set_only_speech(false);
     assert!(stored().is_some_and(|s| !s.only_speech));
@@ -160,9 +160,9 @@ fn settings_are_stored_by_whatever_changes_them() {
     assert!(stored().is_none());
 
     // A slider tells of every move of the mouse, also of those that change nothing.
-    client.set_volume(user, Heard::Voice, 50);
+    client.set_volume(user, "", 50);
     assert!(stored().is_some_and(|s| volume(&s) == 50));
-    client.set_volume(user, Heard::Voice, 50);
+    client.set_volume(user, "", 50);
     assert!(stored().is_none() && volume(client.settings()) == 50);
 
     for _ in 0..2 {

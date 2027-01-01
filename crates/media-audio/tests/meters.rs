@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, SPEAKERS, Track, VOICE};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS, Track};
 use sleep_media_audio::{
     AudioEvent, CLARITY, Delay, Health, Lag, Meters, NodeMeter, RNNOISE, Readings, Settings, Timing,
 };
@@ -26,7 +26,7 @@ fn pass(studio: &mut Studio, from: &[i64], (time, data): &Packet) {
 
 #[test]
 fn they_come_ten_times_a_second_while_somebody_looks() {
-    let graph = chain(Track::Voices, [slot(CLARITY)]);
+    let graph = chain(Track::People, [slot(CLARITY)]);
     let mut studio = Studio::new(Settings { graph, ..Settings::default() });
     let packets = spoken(300.0, 0.3, 60);
     let mut look = |metered, part: &[Packet]| {
@@ -35,8 +35,8 @@ fn they_come_ten_times_a_second_while_somebody_looks() {
         let of = |track| move |m: &&Meters| m.track == track;
         let all = meters(&studio);
         // Also of a voice that was there before.
-        assert!(all.iter().filter(of(Track::Voices)).all(|m| &*m.nodes[0].id == CLARITY));
-        [Track::Microphone, Track::Voices].map(|track| all.iter().filter(of(track)).count())
+        assert!(all.iter().filter(of(Track::People)).all(|m| &*m.nodes[0].id == CLARITY));
+        [Track::Microphone, Track::People].map(|track| all.iter().filter(of(track)).count())
     };
     assert_eq!(look(false, &packets[..20]), [0, 0]);
     assert_eq!(look(true, &packets[20..40]), [4, 4]);
@@ -45,12 +45,12 @@ fn they_come_ten_times_a_second_while_somebody_looks() {
 
 #[test]
 fn voices_are_added_up_and_silence_keeps_the_times() {
-    let graph = chain(Track::Voices, [slot(RNNOISE), slot(CLARITY)]);
+    let graph = chain(Track::People, [slot(RNNOISE), slot(CLARITY)]);
     let mut studio = Studio::new(Settings { graph, metered: true, ..Settings::default() });
     for packet in &spoken(300.0, 0.3, 50) {
         pass(&mut studio, &[1, 2], packet);
     }
-    let last = |studio: &Studio| meters(studio).into_iter().rfind(|m| m.track == Track::Voices).unwrap();
+    let last = |studio: &Studio| meters(studio).into_iter().rfind(|m| m.track == Track::People).unwrap();
     let both = last(&studio);
     assert_eq!(both.nodes.iter().map(|n| &*n.id).collect::<Vec<_>>(), [RNNOISE, CLARITY]);
     let noise = &both.nodes[0];
@@ -117,12 +117,12 @@ fn delays_add_up_along_every_way() {
     let nodes = [("a", Delay::Ms(10.0)), ("b", Delay::Ms(36.0)), ("new", Delay::Measuring)];
     let mut all = Readings::default();
     all.insert(of(MIC, 1.0, nodes.map(|(id, delay)| node(id, Health::Running, 1.0, delay)).into()));
-    let lag = |wires: &[&str]| all.way(&graph(wires), MIC, VOICE).unwrap().lag;
+    let lag = |wires: &[&str]| all.way(&graph(wires), MIC, ROOM).unwrap().lag;
     let known = |shortest, longest| Lag::Known { shortest, longest };
     assert_eq!(lag(&["in:0 > a:0", "a:0 > b:0", "b:0 > out:0"]), known(46.0, 46.0));
     assert_eq!(lag(&["in:0 > a:0", "a:0 > mix:0", "in:0 > mix:1", "mix:0 > out:0"]), known(0.0, 10.0));
-    // Sounds beside the voice do not count, nor do those added to it.
-    assert_eq!(lag(&["in:0 > out:0", "in:0 > b:0", "b:0 > sounds:0", "pad:0 > out:0"]), known(0.0, 0.0));
+    // What goes elsewhere does not count, nor does what is added.
+    assert_eq!(lag(&["in:0 > out:0", "in:0 > b:0", "b:0 > speakers:0", "pad:0 > out:0"]), known(0.0, 0.0));
     assert_eq!(lag(&["in:0 > new:0", "new:0 > out:0"]), Lag::Unknown);
     assert_eq!(lag(&["pad:0 > out:0"]), Lag::Nowhere);
 }
@@ -132,17 +132,17 @@ fn a_node_that_runs_for_all_is_added_up() {
     let one = |track, health, ms, delay| of(track, ms, vec![node("a", health, ms, delay)]);
     let mut all = Readings::default();
     let g = graph(&["in:0 > a:0", "a:0 > out:0"]);
-    assert!(all.node("a").is_none() && all.way(&g, MIC, VOICE).is_none());
+    assert!(all.node("a").is_none() && all.way(&g, MIC, ROOM).is_none());
     all.insert(one(MIC, Health::Running, 1.0, Delay::Measuring));
-    assert_eq!(all.way(&g, MIC, VOICE).unwrap().lag, Lag::Unknown);
-    all.insert(one(Track::Voices, Health::Running, 2.0, Delay::Ms(10.0)));
+    assert_eq!(all.way(&g, MIC, ROOM).unwrap().lag, Lag::Unknown);
+    all.insert(one(Track::People, Health::Running, 2.0, Delay::Ms(10.0)));
     let both = all.node("a").unwrap();
     assert_eq!((both.timing.mean, both.input, both.delay), (3.0, 0.2, Some(Delay::Ms(10.0))));
     assert_eq!(all.level(MICROPHONE), 0.2);
-    let way = all.way(&g, MIC, VOICE).unwrap();
+    let way = all.way(&g, MIC, ROOM).unwrap();
     assert_eq!((way.total.mean, way.lag), (1.0, Lag::Known { shortest: 10.0, longest: 10.0 }));
     // One that has failed is passed by.
-    all.insert(one(Track::Voices, Health::Failed, 2.0, Delay::Ms(10.0)));
+    all.insert(one(Track::People, Health::Failed, 2.0, Delay::Ms(10.0)));
     assert_eq!(all.node("a").unwrap().health, Health::Failed);
-    assert_eq!(all.way(&g, MIC, VOICE).unwrap().lag, Lag::Known { shortest: 0.0, longest: 0.0 });
+    assert_eq!(all.way(&g, MIC, ROOM).unwrap().lag, Lag::Known { shortest: 0.0, longest: 0.0 });
 }

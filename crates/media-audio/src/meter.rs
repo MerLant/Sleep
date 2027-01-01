@@ -30,7 +30,7 @@ pub struct NodeMeter {
 /// All nodes that run for the user, or those that run for the others, added up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meters {
-    /// [`Track::Microphone`], or [`Track::Voices`] for all that comes from others.
+    /// [`Track::Microphone`], or [`Track::People`] for all that comes from others.
     pub track: Track,
     pub nodes: Vec<NodeMeter>,
     /// The search for speech, which is no node.

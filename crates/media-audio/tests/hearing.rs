@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use sleep_media_audio::graph::{Graph, Track};
-use sleep_media_audio::{AudioEvent, CLARITY, Check, Gains, Settings, StreamEncoder, StreamPlayer};
+use sleep_media_audio::{AudioEvent, CLARITY, Check, Settings, StreamEncoder, StreamPlayer};
 use sleep_plugin::sound::{CHUNK, Source};
 
 fn plain() -> Settings {
@@ -136,25 +136,27 @@ fn speakers_may_run_at_any_rate() {
 }
 
 #[test]
-fn everything_somebody_sends_has_its_own_volume() {
-    let voice = spoken(1000.0, 0.1, 50);
-    let mut sender = Studio::ready(Settings { graph: chain(MIC, [beeper(40.0)]), ..Settings::default() });
-    sender.message(BEEPER, "1000-100");
-    sender.devices.record(&[0.0; 100 * CHUNK]);
-    let [_, sounds] = sender.packets();
-    for (gains, expected) in [((1.0, 0.0), 0.1), ((0.0, 1.0), 0.4), ((2.0, 0.0), 0.2), ((0.0, 0.0), 0.0)] {
-        let gains = Gains { voice: gains.0, sounds: gains.1 };
-        let mut studio = Studio::new(Settings { gains: [(1, gains)].into(), ..plain() });
-        let mut heard = vec![];
-        for (voice, sounds) in voice.iter().zip(&sounds) {
-            studio.engine.play(1, voice.0, voice.1.clone());
-            studio.engine.play_sounds(1, sounds.0, sounds.1.clone());
-            heard.extend(play_frame(&mut studio));
-        }
+fn everybody_has_their_own_volume() {
+    let packets = spoken(1000.0, 0.1, 50);
+    for (gain, expected) in [(1.0, 0.1), (2.0, 0.2), (0.0, 0.0)] {
+        let mut studio = Studio::new(Settings { gains: [((1, String::new()), gain)].into(), ..plain() });
+        let heard = hear(&mut studio, &packets.iter().map(|p| vec![p.clone()]).collect::<Vec<_>>());
         let level = rms(&heard[heard.len() / 2..]) * std::f32::consts::SQRT_2;
-        assert!((level - expected).abs() < 0.02, "{gains:?}: {level}");
+        assert!((level - expected).abs() < 0.02, "{gain}: {level}");
         assert_eq!(speaking(&studio), [(1, true)]);
     }
+}
+
+#[test]
+fn a_new_volume_is_reached_without_a_jump() {
+    let mut studio = Studio::new(plain());
+    let mut heard = vec![];
+    for (n, packet) in spoken(300.0, 0.3, 60).into_iter().enumerate() {
+        studio.change(|s| s.gains = [((1, String::new()), if n % 6 < 3 { 1.0 } else { 0.0 })].into());
+        heard.extend(hear(&mut studio, &[vec![packet]]));
+    }
+    // The tone itself has steps of up to 0.012.
+    assert!(heard[20 * FRAME..].windows(2).all(|w| (w[1] - w[0]).abs() < 0.02));
 }
 
 #[test]
@@ -181,20 +183,14 @@ fn who_is_deaf_or_has_removed_somebody_hears_nothing() {
 fn everybody_goes_through_copies_of_the_nodes_they_reach() {
     const MARK: u32 = 2;
     let mut graph = chain(MIC, [slot(CLARITY), listener(MARK)]);
-    for all in ["people:0 > listener:0", "people_sounds:0 > listener:0"] {
-        graph.connect(wire(all)).unwrap();
-    }
+    graph.connect(wire("people:0 > listener:0")).unwrap();
     let mut studio = Studio::ready(Settings { graph, ..Settings::default() });
-    let levels = [(Source::Voice(71), 0.1), (Source::Voice(72), 0.2), (Source::Sounds(71), 0.4)];
+    let levels = [(71, 0.1), (72, 0.2)];
     let packets = levels.map(|(_, level)| spoken(1000.0, level, 50));
     for n in 0..50 {
-        for ((source, _), packets) in levels.iter().zip(&packets) {
+        for ((id, _), packets) in levels.iter().zip(&packets) {
             let (time, data) = packets[n].clone();
-            match source {
-                Source::Sounds(id) => studio.engine.play_sounds(*id, time, data),
-                Source::Voice(id) => studio.engine.play(*id, time, data),
-                Source::Microphone => unreachable!(),
-            }
+            studio.engine.play(*id, time, data);
         }
         studio.devices.record(&[0.0; FRAME]);
         play_frame(&mut studio);
@@ -202,7 +198,9 @@ fn everybody_goes_through_copies_of_the_nodes_they_reach() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let heard = heard_by(MARK);
-    for (source, level) in levels.into_iter().chain([(Source::Microphone, 0.0)]) {
+    for (source, level) in
+        levels.map(|(id, level)| (Source::Person(id), level)).into_iter().chain([(Source::Microphone, 0.0)])
+    {
         let own = heard.iter().find(|h| h.source == source).unwrap();
         assert!((own.peak - level).abs() < 0.03, "{own:?} instead of {level}");
     }
@@ -211,8 +209,7 @@ fn everybody_goes_through_copies_of_the_nodes_they_reach() {
 #[test]
 fn nodes_rest_while_nobody_speaks() {
     const MARK: u32 = 3;
-    let mut graph = chain(Track::Voices, [listener(MARK)]);
-    graph.connect(wire("people_sounds:0 > listener:0")).unwrap();
+    let graph = chain(Track::People, [listener(MARK)]);
     let mut studio = Studio::new(Settings { graph, ..Settings::default() });
     let packets = spoken(300.0, 0.3, 20);
     for n in 0..100 {
@@ -221,15 +218,14 @@ fn nodes_rest_while_nobody_speaks() {
         }
         play_frame(&mut studio);
         // Until the nodes of this voice are there.
-        while heard_by(MARK).len() < 2 {
+        while heard_by(MARK).is_empty() {
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    let blocks = |source| heard_by(MARK).iter().find(|h| h.source == source).unwrap().blocks;
     // While the voice is there, and for the tail after it.
-    let voice = blocks(Source::Voice(1));
-    assert!((60..100).contains(&voice) && blocks(Source::Sounds(1)) == 0, "{voice} blocks");
+    let [Heard { source: Source::Person(1), blocks, .. }] = heard_by(MARK)[..] else { panic!("not one") };
+    assert!((60..100).contains(&blocks), "{blocks} blocks");
 }
 
 // ---- streams ----

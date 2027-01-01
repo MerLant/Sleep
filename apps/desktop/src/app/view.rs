@@ -1,5 +1,7 @@
 //! Layout only: every handler calls a method of [`AppView`].
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{
@@ -18,7 +20,7 @@ use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
 use super::{AppView, Ask, Center, Deleting, Pending, Stage, TYPING_SHOWN, Tab};
 use sleep_client::Command;
-use sleep_client::settings::{Heard, Volumes};
+use sleep_client::settings::Volumes;
 
 type Cx<'a> = Context<'a, AppView>;
 
@@ -684,20 +686,7 @@ impl AppView {
     }
 
     fn has_menu(&self, p: &VoiceState) -> bool {
-        !self.heard(p).is_empty() || self.has_parts(&Region::PersonMenu(p.user_id.0))
-    }
-
-    /// What of somebody can be made louder or quieter. Of ourselves, we hear what goes beside the voice.
-    fn heard(&self, p: &VoiceState) -> Vec<(Heard, &'static str, &'static str)> {
-        let mine = Some(p.user_id) == self.client.model.me;
-        [
-            (Heard::Voice, "volume-2", "Голос", !mine),
-            (Heard::Sounds, "music", "Другие звуки", !mine || self.client.settings().plays_sounds()),
-        ]
-        .into_iter()
-        .filter(|(.., shown)| *shown)
-        .map(|(heard, symbol, label, _)| (heard, symbol, label))
-        .collect()
+        Some(p.user_id) != self.client.model.me || self.has_parts(&Region::PersonMenu(p.user_id.0))
     }
 
     fn participant_menu(&mut self, cx: &mut Cx) -> Option<Div> {
@@ -741,11 +730,12 @@ impl AppView {
                     }))),
             )
             .children(before);
-        let tracks = self.heard(&state);
-        if !tracks.is_empty() {
+        if Some(user) != self.client.model.me {
             menu = menu.child(section("Громкость у вас"));
-            for (heard, symbol, label) in tracks {
-                menu = menu.child(self.fader_row(user, heard, symbol, label, cx));
+            let notes: BTreeSet<_> = state.tracks.iter().filter(|t| !t.on_request).map(|t| &t.note).collect();
+            for note in notes {
+                let label = if note.is_empty() { "Голос" } else { note }.to_owned();
+                menu = menu.child(div().truncate().text_xs().child(label)).child(self.volume(user, note, cx));
             }
         }
         Some(menu.children(after))
@@ -1213,36 +1203,11 @@ impl AppView {
 
     // ---- volumes ----
 
-    fn fader_row(
-        &mut self,
-        user: UserId,
-        heard: Heard,
-        symbol: &'static str,
-        label: &'static str,
-        cx: &mut Cx,
-    ) -> impl IntoElement + use<> {
-        let silent = self.client.settings().volume(user, heard) == 0;
-        let volume = self.volume(user, heard, cx);
-        div()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(symbol).size_3p5().text_color(if silent { color::danger() } else { color::faint() }))
-                    .child(div().text_xs().child(label)),
-            )
-            .child(volume)
-    }
-
     /// How loud something of a participant is, only for us. A click on the number resets it.
-    fn volume(&mut self, user: UserId, heard: Heard, cx: &mut Cx) -> impl IntoElement + use<> {
-        let volume = self.client.settings().volume(user, heard);
-        let slider = self.fader(user, heard, cx);
-        let label = match heard {
-            Heard::Voice => "Голос",
-            Heard::Sounds => "Другие звуки",
-        };
+    fn volume(&mut self, user: UserId, note: &str, cx: &mut Cx) -> impl IntoElement + use<> {
+        let volume = self.client.settings().volume(user, note);
+        let slider = self.fader(user, note, cx);
+        let note = note.to_owned();
         div()
             .h_7()
             .flex()
@@ -1253,17 +1218,17 @@ impl AppView {
                     Slider::new(&slider)
                         .bg(color::moon())
                         .text_color(color::text())
-                        .accessibility_label(format!("{label}: {}", self.client.model.name(user))),
+                        .accessibility_label(format!("Громкость {note}: {}", self.client.model.name(user))),
                 ),
             )
             .child(
                 div().w(px(48.0)).flex_none().flex().justify_end().child(
-                    Button::new(("fader-reset", user.0 as usize * 3 + heard as usize))
+                    Button::new(SharedString::from(format!("fader-reset-{}-{note}", user.0)))
                         .ghost()
                         .xsmall()
                         .label(format!("{volume} %"))
                         .tooltip("Вернуть 100 %")
-                        .on_click(act(cx, move |this, _| this.set_volume(user, heard, Volumes::NORMAL))),
+                        .on_click(act(cx, move |this, _| this.set_volume(user, &note, Volumes::NORMAL))),
                 ),
             )
     }

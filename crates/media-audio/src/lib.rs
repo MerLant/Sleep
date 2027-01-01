@@ -3,9 +3,6 @@
 //! choice, see [`extensions`], and wired up as they like, all in one [`graph`]; every
 //! received voice has its own.
 //!
-//! Sounds that nodes play beside the microphone are a track of their own, so that
-//! every listener can set their volume apart from the voice.
-//!
 //! The sound of a stream goes its own way, in stereo and without nodes: it
 //! is encoded by [`StreamEncoder`], and joins the voices in the mix.
 //!
@@ -28,7 +25,7 @@ mod stream;
 
 pub use delay::Delay;
 pub use device::{input_devices, output_devices};
-pub use engine::{AudioEngine, AudioEvent, Check, Gains, Manual, Nodes, Settings, StreamPlayer};
+pub use engine::{AudioEngine, AudioEvent, Check, Manual, Nodes, Settings, StreamPlayer};
 pub use extension::{CLARITY, Extension, RNNOISE, Values, add_nodes, extensions};
 pub use graph::Track;
 pub use meter::{Meters, NodeMeter, Timing};

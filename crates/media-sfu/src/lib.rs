@@ -219,6 +219,7 @@ struct TrackOut {
     source: SessionId,
     id: TrackId,
     track: Track,
+    note: String,
     is_video: bool,
     on_request: bool,
     state: State,
@@ -260,11 +261,12 @@ impl Peer {
 
     /// A track of somebody else in the room.
     fn offer_track(&mut self, source: SessionId, user_id: UserId, id: TrackId, spec: &TrackSpec) {
-        let TrackSpec { name, codec, on_request, .. } = spec.clone();
+        let TrackSpec { name, codec, on_request, note } = spec.clone();
         self.tracks_out.push(TrackOut {
             source,
             id,
             track: Track { user_id, name },
+            note,
             is_video: codec.is_video(),
             on_request,
             state: if on_request { State::Idle } else { State::ToOpen },
@@ -316,12 +318,11 @@ impl Peer {
         }
         let (offer, pending) = api.apply()?;
         self.pending = Some(pending);
-        let info = |mid: Mid, track| TrackInfo { mid: mid.to_string(), track };
-        let own = self
-            .tracks_in
-            .iter()
-            .filter_map(|t| Some(info(t.state.mid()?, Track { user_id: self.user, name: t.spec.name.clone() })));
-        let others = self.tracks_out.iter().filter_map(|t| Some(info(t.state.mid()?, t.track.clone())));
+        let info = |mid: Mid, track, note: &String| TrackInfo { mid: mid.to_string(), track, note: note.clone() };
+        let own = self.tracks_in.iter().filter_map(|t| {
+            Some(info(t.state.mid()?, Track { user_id: self.user, name: t.spec.name.clone() }, &t.spec.note))
+        });
+        let others = self.tracks_out.iter().filter_map(|t| Some(info(t.state.mid()?, t.track.clone(), &t.note)));
         let tracks = own.chain(others).collect();
         Some((offer.to_sdp_string(), tracks))
     }

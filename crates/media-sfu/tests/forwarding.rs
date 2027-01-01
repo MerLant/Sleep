@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent, bind_udp_std};
 use sleep_media_sfu::{Sfu, SfuEvent};
-use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId, track};
+use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
@@ -52,16 +52,19 @@ enum TrackKind {
 }
 
 fn track_of(user: i64, name: &str, kind: TrackKind) -> Track {
-    let is_sound = kind == TrackKind::Audio && name != track::VOICE;
+    let is_sound = kind == TrackKind::Audio && name != VOICE;
     Track { user_id: UserId(user), name: if is_sound { format!("{name} sound") } else { name.into() } }
 }
 
 /// What a client sends: its voice, and these streams.
+const VOICE: &str = "voice";
+
 fn sends(streams: &[&str]) -> Vec<TrackSpec> {
-    let spec = |name: &str, codec, on_request| TrackSpec { name: name.into(), codec, on_request, note: String::new() };
+    let spec =
+        |name: &str, codec, on_request| TrackSpec { name: name.into(), codec, on_request, note: name.to_uppercase() };
     let both = [(Codec::H264, TrackKind::Video), (Codec::Opus, TrackKind::Audio)];
     let streams = streams.iter().flat_map(|n| both.map(|(codec, kind)| spec(&track_of(1, n, kind).name, codec, true)));
-    [spec(track::VOICE, Codec::Opus, false)].into_iter().chain(streams).collect()
+    [spec(VOICE, Codec::Opus, false)].into_iter().chain(streams).collect()
 }
 
 /// Both halves of these streams of user 1.
@@ -139,7 +142,7 @@ impl Rig {
     }
 
     async fn join_over(&mut self, addr: SocketAddr, user: i64, room: i64) -> usize {
-        let (peer, offer, [voice]) = Peer::connect(addr).unwrap();
+        let (peer, offer, voice) = Peer::connect(addr).unwrap();
         let tracks = [(voice.to_string(), sends(&[]).remove(0))].into();
         let session = user as u64;
         let answer = self.sfu.join(session, UserId(user), ChannelId(room), offer, tracks).await.unwrap();
@@ -254,7 +257,8 @@ async fn voice_reaches_the_room_and_only_the_room() {
     let got = rig.until(b, |e| matches!(e, PeerEvent::Media { video: false, .. })).await;
     let PeerEvent::Media { mid, frame, .. } = got else { unreachable!() };
     assert_eq!(&frame.data[2..], &[1, 2, 3]);
-    assert_eq!(rig.clients[b].track(1, track::VOICE, TrackKind::Audio), Some(mid));
+    assert_eq!(rig.clients[b].track(1, VOICE, TrackKind::Audio), Some(mid));
+    assert!(rig.clients[b].tracks.iter().all(|t| t.note == t.track.name.to_uppercase()));
 
     rig.settle().await;
     assert_eq!(rig.drain(c), 0, "media leaked into another room");
@@ -304,7 +308,7 @@ async fn everybody_gets_what_they_have_subscribed_to() {
     let send = |rig: &Rig, range: std::ops::Range<u64>| {
         for i in range {
             let client = &rig.clients[a];
-            client.send(track::VOICE, TrackKind::Audio, sound(i, 1));
+            client.send(VOICE, TrackKind::Audio, sound(i, 1));
             for (name, content) in [("screen", 7), ("camera", 9)] {
                 if client.track(1, name, TrackKind::Audio).is_some() {
                     client.send(name, TrackKind::Audio, sound(i, content));
@@ -322,7 +326,7 @@ async fn everybody_gets_what_they_have_subscribed_to() {
             let PeerEvent::Media { mid, frame, video, .. } = event else { continue };
             let track = &tracks.iter().find(|t| Mid::from(t.mid.as_str()) == mid).expect("mid is mapped").track;
             let content = if video { (frame.data.len() - 522) as u8 } else { frame.data[2] };
-            let expected = if track.name == track::VOICE {
+            let expected = if track.name == VOICE {
                 1
             } else if track.name.starts_with("screen") {
                 7
@@ -447,7 +451,7 @@ async fn leaving_removes_tracks_and_rejoining_restores_them() {
     let a = rig.join(4, 10).await;
     rig.settle().await;
     let b = 0;
-    assert!(rig.clients[b].track(4, track::VOICE, TrackKind::Audio).is_some());
+    assert!(rig.clients[b].track(4, VOICE, TrackKind::Audio).is_some());
     assert_eq!(rig.clients[b].tracks.len(), 2);
     let (tx, mid) = (rig.clients[a].tx.clone(), rig.clients[a].voice);
     tokio::spawn(async move {

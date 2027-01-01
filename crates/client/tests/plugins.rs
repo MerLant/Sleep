@@ -26,7 +26,6 @@ impl Node for Nothing {
     }
 }
 
-/// With an input: one without would be wired up by itself, in other tests as well.
 const NODES: &[Kind] = &[Kind {
     id: "test_pad",
     name: "",
@@ -261,10 +260,14 @@ async fn plugins_see_what_a_stream_is() {
         (Codec::Vp9, Content::Picture(stream::Codec::Vp9)),
         (Codec::Av1, Content::Picture(stream::Codec::Av1)),
         (Codec::Opus, Content::Sound),
+        (Codec::Opus, Content::Aloud),
     ];
     // By their numbers, 10 after 9, and without what everybody sends.
     let numbered = || (7u64..).zip(codecs).collect::<Vec<_>>().into_iter();
-    let specs = numbered().rev().map(|(n, (codec, _))| TrackSpec { codec, ..sound(&n.to_string(), "note") });
+    let specs = numbered().rev().map(|(n, (codec, content))| {
+        let on_request = content != Content::Aloud;
+        TrackSpec { codec, on_request, ..sound(&n.to_string(), "note") }
+    });
     let expected: Vec<_> =
         numbered().map(|(number, (_, content))| state::Stream { number, content, note: "note".into() }).collect();
     let user = User { id: UserId(1), username: "ann".into(), display_name: "Ann".into(), role: Role::Member };

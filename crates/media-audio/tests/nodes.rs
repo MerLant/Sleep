@@ -28,7 +28,8 @@ fn branches_meet_in_a_node_with_two_inputs() {
     let mut studio = Studio::ready(always(graph));
     studio.message(BEEPER, "0-20");
     let out = studio.through(&voice());
-    assert!(near(&out, voice().iter().map(|s| s + 2.0 * (s + 0.05))));
+    // The beeper goes to the room by itself, too.
+    assert!(near(&out, voice().iter().map(|s| s + 2.0 * (s + 0.05) + 0.05)));
 }
 
 #[test]
@@ -111,23 +112,6 @@ fn changes_do_not_interrupt_a_clip() {
     }
     let long = |level: f32| heard.iter().filter(|s| (**s - level).abs() < 1e-3).count() / CHUNK;
     assert_eq!((long(0.4), long(0.1), long(0.0)), (10, 10, 20));
-}
-
-#[test]
-fn a_new_volume_is_reached_without_a_jump() {
-    let mut studio = Studio::ready(Settings { graph: audible(10.0, []), ..Settings::default() });
-    studio.message(BEEPER, "0-60");
-    let mut heard = vec![];
-    for n in 0..40 {
-        if let Some(gain) = [(20, 0.0), (30, 4.0)].iter().find(|(at, _)| *at == n).map(|(_, gain)| *gain) {
-            studio.change(|s| s.monitor_gain = gain);
-        }
-        studio.devices.record(&SILENCE);
-        heard.push(studio.play_mono());
-    }
-    let last = |n: usize| *heard[n].last().unwrap();
-    assert_eq!([last(19), last(20), last(29), last(39)], [0.1, 0.0, 0.0, 0.4]);
-    assert!(heard[19..].concat().windows(2).all(|w| (w[1] - w[0]).abs() < 0.001));
 }
 
 /// How often it has failed since, and how it is now.

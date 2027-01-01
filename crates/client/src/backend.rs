@@ -725,9 +725,7 @@ impl Actor {
     }
 
     fn audio_settings(&self) -> Settings {
-        let me = self.login.as_ref().and_then(|l| l.me);
         Settings {
-            monitor_gain: me.and_then(|me| self.sound.gains.get(&me.0)).map_or(1.0, |g| g.sounds),
             muted: self.muted || self.deafened,
             deafened: self.deafened,
             metered: self.metered,
@@ -737,15 +735,16 @@ impl Actor {
     }
 
     fn apply_audio(&mut self) {
-        if let Some(v) = &self.voice {
-            v.configure_audio(self.audio_settings());
+        let settings = self.audio_settings();
+        if let Some(v) = &mut self.voice {
+            v.configure_audio(settings);
         } else if self.check.is_none() || self.wanted.is_some() {
             // On the way to a room the devices are left alone.
             self.alone = None;
         } else if let Some(alone) = &self.alone {
-            alone.apply(self.audio_settings());
+            alone.apply(settings);
         } else {
-            match alone(self.audio_settings(), self.updates.clone()) {
+            match alone(settings, self.updates.clone()) {
                 Ok(engine) => self.alone = Some(engine),
                 Err(e) => self.notice(format!("Звук: {e:#}")),
             }

@@ -409,7 +409,7 @@ impl Plugin for Watcher {
             let user = person.id;
             let Some((room, all)) = streams(&state, user) else { continue };
             // Counted with those for other plugins, which may have buttons as well.
-            let pictures: Vec<_> = all.iter().filter(|s| s.content != Content::Sound).collect();
+            let pictures: Vec<_> = all.iter().filter(|s| matches!(s.content, Content::Picture(_))).collect();
             let mut sound = false;
             for (i, stream) in pictures.iter().enumerate().filter(|(_, s)| self.opens(s).is_some()) {
                 sound |= sound_of(all, stream).is_some();

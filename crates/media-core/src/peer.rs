@@ -104,7 +104,7 @@ pub struct Peer {
 impl Peer {
     /// `server` is any address of the server; it only selects the interface. Returns the offer
     /// as well, and the audio tracks in it, `N` of them.
-    pub fn connect<const N: usize>(server: SocketAddr) -> Result<(Self, String, [Mid; N]), PeerError> {
+    pub fn connect(server: SocketAddr) -> Result<(Self, String, Mid), PeerError> {
         let ip = local_ip_towards(server)?;
         // Binding the interface address (not the wildcard) makes the kernel's
         // source address match the ICE candidate exactly.
@@ -116,7 +116,7 @@ impl Peer {
         rtc.add_local_candidate(candidate).ok_or(PeerError::NoAddress)?;
 
         let mut api = rtc.sdp_api();
-        let tracks = [(); N].map(|()| api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
+        let sound = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         let (offer, pending) = api.apply().ok_or_else(|| PeerError::Sdp("empty offer".into()))?;
         let offer = offer.to_sdp_string();
         let peer = Self {
@@ -130,7 +130,7 @@ impl Peer {
             relayed: None,
             _timers: PreciseTimers::new(),
         };
-        Ok((peer, offer, tracks))
+        Ok((peer, offer, sound))
     }
 
     /// Drives the connection until it closes. Always ends with `Closed`.
