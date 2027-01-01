@@ -1,14 +1,16 @@
-//! A picture with sound that the user shows to the room, and those of the others.
+//! Pictures and sounds that the user sends to the room, and those of the others.
 //!
 //! The client only carries them. What is shown, and how it is captured, encoded and mixed, is
 //! the plugin's own business: the client takes a finished stream, and says how many bits there
 //! are for it. So is whom the user watches, and how that is decoded and drawn: the client hands
 //! over what has arrived, and plays the sound.
 //!
-//! The other side of a call may use another plugin, so the picture is always H.264,
-//! Annex B, up to the constrained high profile: no B-frames, one reference picture,
-//! parameter sets in front of every keyframe, one access unit at a time, and the BT.601
-//! matrix.
+//! A stream is either a picture or a sound. There may be several at once, both to and from the
+//! room, and the client does not know which of them belong together, nor what they are. If that
+//! matters, plugins tell each other in the [note](crate::state::Stream::note) of a stream.
+//!
+//! The [codec](Codec) is up to the plugin that sends the picture. Whoever gets it can see that [beforehand](crate::state::Stream), and should
+//! leave alone what it cannot decode: nobody converts anything.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -16,16 +18,40 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::Client;
 
+/// Of a picture. Whatever it is, one picture is sent at a time, in the order in which they are
+/// shown, every keyframe can be decoded without anything from before, and the colors follow the
+/// BT.601 matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    /// Annex B, parameter sets in front of every keyframe. Up to the constrained high profile,
+    /// with one reference picture, so that every decoder can take it.
+    H264,
+    /// Annex B, parameter sets in front of every keyframe. Main profile.
+    H265,
+    /// As H.265. Main 10 profile.
+    H266,
+    Vp8,
+    Vp9,
+    /// A temporal unit: OBUs with their sizes, the sequence header in front of every keyframe.
+    Av1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Content {
+    Picture(Codec),
+    Sound,
+}
+
 /// What a plugin can ask for: see [`Client::stream`].
 pub struct Stream<'a>(pub(crate) &'a Client);
 
 pub enum Action {
     /// Something is to be shown in the room with this id.
-    Start { room: i64, feed: Feed },
+    Start { room: i64, content: Content, note: String, feed: Feed },
     /// The plugin has ended the stream with this [id](Feed::id).
     End(u64),
-    /// The stream of this user is wanted.
-    Receive { user: i64, sink: Sink },
+    /// This stream of this user is wanted.
+    Receive { user: i64, stream: u64, sink: Sink },
     /// The stream with this [id](Sink::id) is not wanted any more.
     Leave(u64),
 }
@@ -34,9 +60,12 @@ impl Stream<'_> {
     /// Shows something to the others in this room, until the result and all its clones are
     /// dropped. Call it when there is something to see: the others are told at once.
     ///
+    /// The client hands the `note` to the plugins of the others as it is. All pictures that go
+    /// out at once share the connection equally.
+    ///
     /// The client may end it as well, or not begin at all: if the user is not in that room,
-    /// or shows something else. See [`Outgoing::is_over`].
-    pub fn start(&self, room: i64) -> Outgoing {
+    /// there are too many already, or the note is longer than 1024 bytes. See [`Outgoing::is_over`].
+    pub fn start(&self, room: i64, content: Content, note: impl Into<String>) -> Outgoing {
         let line = Arc::new(Line {
             id: next(),
             bitrate: AtomicU32::new(FIRST_BITRATE),
@@ -44,17 +73,20 @@ impl Stream<'_> {
             over: AtomicBool::new(false),
             end: Mutex::default(),
         });
-        self.0.ask(Action::Start { room, feed: Feed(line.clone()) });
+        self.0.ask(Action::Start { room, content, note: note.into(), feed: Feed(line.clone()) });
         Outgoing(Arc::new(Sending { line, client: self.0.clone() }))
     }
 
-    /// Gets what this person, who [shares](crate::state::Voice::sharing) something in the
-    /// user's room, sends there, until the result is dropped. There is one such stream at a
-    /// time: another one, also of another plugin, ends it. So does the client when one of the
-    /// two leaves or the person stops, or at once if there is nothing to get.
+    /// Gets one of the [streams](crate::state::Voice::streams) of a person in the user's room,
+    /// until the result is dropped. Whoever asks for the same one later, also another plugin,
+    /// ends it. So does the client when one of the two leaves or the person stops, or at once if
+    /// there is nothing to get.
+    ///
+    /// If the connection is too slow for all that is received, the pictures of the one that was
+    /// asked for last are paused first.
     ///
     /// `get` runs on threads of the client's and must not block. It begins with a keyframe.
-    pub fn receive(&self, user: i64, mut get: impl FnMut(Received) + Send + 'static) -> Incoming {
+    pub fn receive(&self, user: i64, stream: u64, mut get: impl FnMut(Received) + Send + 'static) -> Incoming {
         let pipe = Arc::new_cyclic(|own: &Weak<Pipe>| {
             let (own, client) = (own.clone(), self.0.clone());
             let id = next();
@@ -73,7 +105,7 @@ impl Stream<'_> {
             let wishes = Mutex::new(Wishes { volume: 1.0, answer: None });
             Pipe { id, over: AtomicBool::new(false), get: Mutex::new(Some(Box::new(get))), wishes }
         });
-        self.0.ask(Action::Receive { user, sink: Sink(pipe.clone()) });
+        self.0.ask(Action::Receive { user, stream, sink: Sink(pipe.clone()) });
         Incoming { pipe, client: self.0.clone() }
     }
 }
@@ -102,7 +134,7 @@ pub struct Needs {
 #[derive(Debug, PartialEq)]
 pub enum Media<'a> {
     Needs(Needs),
-    /// An access unit; the time is on a 90 kHz clock.
+    /// As [`Codec`] says; the time is on a 90 kHz clock.
     Picture {
         time: u64,
         data: &'a [u8],
@@ -165,7 +197,7 @@ impl Outgoing {
         }
     }
 
-    /// Sends one access unit, in the order of the stream. The time is on a 90 kHz clock
+    /// Sends one picture, encoded as [`Codec`] says. The time is on a 90 kHz clock
     /// that never goes back.
     ///
     /// While the picture stands still, send nothing, or a few that make it sharper.
@@ -243,13 +275,13 @@ impl Drop for Feed {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Received {
     Picture(Picture),
-    /// Our connection is too slow for the picture, or fast enough again. The sound goes on.
+    /// Our connection is too slow for the picture, or fast enough again.
     Paused(bool),
     /// The last one: the client has ended it, or never begun.
     Ended,
 }
 
-/// An access unit.
+/// As [`Codec`] says.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
     /// On a 90 kHz clock, which may start anew.
@@ -383,9 +415,13 @@ mod tests {
         let (tx, actions) = mpsc::channel();
         let listener = Listener::new(move |a| drop(tx.send(a)));
         let client = Client::new(listener.events(), "".into(), "".into());
+        let content = Content::Picture(Codec::Av1);
         let start = || {
-            let outgoing = client.stream().start(7);
-            let Ok(Any::Stream(Action::Start { room: 7, feed })) = actions.try_recv() else { panic!("no stream") };
+            let outgoing = client.stream().start(7, content, "mine");
+            let Ok(Any::Stream(Action::Start { room: 7, content: c, note, feed })) = actions.try_recv() else {
+                panic!("no stream")
+            };
+            assert_eq!((c, note.as_str()), (content, "mine"));
             (outgoing, feed)
         };
         let (outgoing, feed) = start();
@@ -431,8 +467,10 @@ mod tests {
                 assert!(received != Received::Paused(false), "expected in this test");
                 drop(tx.send(received));
             };
-            let incoming = client.stream().receive(7, get);
-            let Ok(Any::Stream(Action::Receive { user: 7, sink })) = actions.try_recv() else { panic!("not asked") };
+            let incoming = client.stream().receive(7, 3, get);
+            let Ok(Any::Stream(Action::Receive { user: 7, stream: 3, sink })) = actions.try_recv() else {
+                panic!("not asked")
+            };
             (incoming, sink, got)
         };
         let left = |id| matches!(actions.try_recv(), Ok(Any::Stream(Action::Leave(of))) if of == id);

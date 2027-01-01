@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
@@ -51,17 +52,14 @@ pub enum PeerCommand {
     Answer(String),
     /// A server-side renegotiation; produces [`PeerEvent::Answer`].
     Offer(String),
-    Audio(EncodedFrame),
-    Video(EncodedFrame),
-    /// The sound of our screen.
-    ScreenSound(EncodedFrame),
-    /// Clips that go beside the voice.
-    Sounds(EncodedFrame),
-    /// Bitrate the shared screen would like to reach, with its sound; 0 when not
-    /// sharing.
-    DesiredScreenBitrate(u64),
+    /// On one of our own tracks: those of the first offer, and what the server has made room
+    /// for since.
+    Send(Mid, Codec, EncodedFrame),
+    /// Bitrate that all we send would like to reach, but for the tracks of the first offer; 0
+    /// if there is nothing else.
+    DesiredBitrate(u64),
     /// Ask the sender behind an incoming video track for a keyframe.
-    RequestKeyframe(String),
+    RequestKeyframe(Mid),
     Close,
 }
 
@@ -70,32 +68,28 @@ pub enum PeerEvent {
     Connected,
     Answer(String),
     Media {
-        mid: String,
+        mid: Mid,
         video: bool,
         frame: EncodedFrame,
         contiguous: bool,
         keyframe: bool,
     },
-    /// A viewer needs a keyframe from our encoder.
-    KeyframeRequested,
+    /// A viewer of this track of ours needs a keyframe.
+    KeyframeRequested(Mid),
     /// Estimated uplink capacity, bits per second.
     Bandwidth(u64),
-    /// What the slowest viewer of our screen can take, bits per second.
-    ViewerLimit(u64),
+    /// What the slowest viewer of this track of ours can take, bits per second.
+    ViewerLimit(Mid, u64),
     Closed(String),
 }
 
-/// The client's single connection to the SFU. Sends a microphone, a screen, the
-/// sound of that screen, and clips; receives whatever the server offers later.
+/// The client's single connection to the SFU. Sends some audio tracks from the start; the
+/// server offers everything else later, for both directions.
 pub struct Peer {
     rtc: Rtc,
     socket: UdpSocket,
     local: SocketAddr,
     pending: Option<SdpPendingOffer>,
-    audio: Mid,
-    video: Mid,
-    screen_sound: Mid,
-    sounds: Mid,
     /// When to open a relay, and to which server.
     fallback: Option<(Instant, PeerCommand)>,
     relay: Option<Relay>,
@@ -108,8 +102,9 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// `server` is any address of the server; it only selects the interface.
-    pub fn connect(server: SocketAddr) -> Result<(Self, String), PeerError> {
+    /// `server` is any address of the server; it only selects the interface. Returns the offer
+    /// as well, and the audio tracks in it, `N` of them.
+    pub fn connect<const N: usize>(server: SocketAddr) -> Result<(Self, String, [Mid; N]), PeerError> {
         let ip = local_ip_towards(server)?;
         // Binding the interface address (not the wildcard) makes the kernel's
         // source address match the ICE candidate exactly.
@@ -121,12 +116,7 @@ impl Peer {
         rtc.add_local_candidate(candidate).ok_or(PeerError::NoAddress)?;
 
         let mut api = rtc.sdp_api();
-        let audio = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-        let video = api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
-        // The server tells audio tracks apart by their order: the voice, the sound of
-        // the screen, clips.
-        let screen_sound = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-        let sounds = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        let tracks = [(); N].map(|()| api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
         let (offer, pending) = api.apply().ok_or_else(|| PeerError::Sdp("empty offer".into()))?;
         let offer = offer.to_sdp_string();
         let peer = Self {
@@ -134,17 +124,13 @@ impl Peer {
             socket,
             local,
             pending: Some(pending),
-            audio,
-            video,
-            screen_sound,
-            sounds,
             fallback: None,
             relay: None,
             remote: vec![],
             relayed: None,
             _timers: PreciseTimers::new(),
         };
-        Ok((peer, offer))
+        Ok((peer, offer, tracks))
     }
 
     /// Drives the connection until it closes. Always ends with `Closed`.
@@ -266,16 +252,13 @@ impl Peer {
                 let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| sdp_error(&e))?;
                 return Ok(Some(self.rtc.sdp_api().accept_offer(offer)?.to_sdp_string()));
             }
-            PeerCommand::Audio(frame) => self.write(self.audio, AUDIO_CLOCK, frame),
-            PeerCommand::Video(frame) => self.write(self.video, VIDEO_CLOCK, frame),
-            PeerCommand::ScreenSound(frame) => self.write(self.screen_sound, AUDIO_CLOCK, frame),
-            PeerCommand::Sounds(frame) => self.write(self.sounds, AUDIO_CLOCK, frame),
-            PeerCommand::DesiredScreenBitrate(bps) => {
-                // 128 kbit/s on top for the voice and clips.
+            PeerCommand::Send(mid, codec, frame) => self.write(mid, codec, frame),
+            PeerCommand::DesiredBitrate(bps) => {
+                // 128 kbit/s on top for what goes beside streams.
                 self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::from(bps + 128_000));
             }
             PeerCommand::RequestKeyframe(mid) => {
-                if let Some(mut w) = self.rtc.writer(Mid::from(mid.as_str())) {
+                if let Some(mut w) = self.rtc.writer(mid) {
                     let _ = w.request_keyframe(None, KeyframeRequestKind::Pli);
                 }
             }
@@ -284,13 +267,14 @@ impl Peer {
         Ok(None)
     }
 
-    fn write(&mut self, mid: Mid, clock: u32, frame: EncodedFrame) {
+    fn write(&mut self, mid: Mid, codec: Codec, frame: EncodedFrame) {
         // Before the handshake completes there is nobody to send to.
         if !self.rtc.is_connected() {
             return;
         }
+        let clock = if codec.is_video() { VIDEO_CLOCK } else { AUDIO_CLOCK };
         let Some(writer) = self.rtc.writer(mid) else { return };
-        let Some(pt) = writer.payload_params().next().map(|p| p.pt()) else { return };
+        let Some(pt) = writer.payload_params().find(|p| p.spec().codec == codec).map(|p| p.pt()) else { return };
         let Some(clock) = Frequency::new(clock) else { return };
         if let Err(e) = writer.write(pt, Instant::now(), MediaTime::new(frame.time, clock), frame.data) {
             warn!("media write: {e}");
@@ -319,15 +303,15 @@ fn translate(event: Event) -> Option<PeerEvent> {
     Some(match event {
         Event::Connected => PeerEvent::Connected,
         Event::MediaData(d) => PeerEvent::Media {
-            mid: d.mid.to_string(),
+            mid: d.mid,
             video: d.params.spec().codec.is_video(),
             contiguous: d.contiguous,
             keyframe: d.is_keyframe(),
             frame: EncodedFrame { time: d.time.numer(), data: d.data },
         },
-        Event::KeyframeRequest(_) => PeerEvent::KeyframeRequested,
+        Event::KeyframeRequest(r) => PeerEvent::KeyframeRequested(r.mid),
         Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => PeerEvent::Bandwidth(estimate.as_u64()),
-        Event::EgressBitrateEstimate(BweKind::Remb { estimate, .. }) => PeerEvent::ViewerLimit(estimate.as_u64()),
+        Event::EgressBitrateEstimate(BweKind::Remb { estimate, mid }) => PeerEvent::ViewerLimit(mid, estimate.as_u64()),
         _ => return None,
     })
 }

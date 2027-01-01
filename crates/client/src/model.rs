@@ -126,7 +126,7 @@ impl Model {
 
     /// Participants of a voice channel, the latest to come at the end.
     pub fn participants(&self, id: ChannelId) -> Vec<VoiceState> {
-        self.arrived.iter().filter_map(|u| self.voice.get(u)).filter(|v| v.channel_id == id).copied().collect()
+        self.arrived.iter().filter_map(|u| self.voice.get(u)).filter(|v| v.channel_id == id).cloned().collect()
     }
 
     /// Online members first, then alphabetical.
@@ -239,10 +239,11 @@ impl Model {
                 }
             }
             ServerEvent::VoiceUpdated { state } => {
-                let before = self.voice.insert(state.user_id, state);
-                if before.is_none_or(|b| b.channel_id != state.channel_id) {
-                    self.arrived.retain(|u| *u != state.user_id);
-                    self.arrived.push(state.user_id);
+                let (user, channel) = (state.user_id, state.channel_id);
+                let before = self.voice.insert(user, state);
+                if before.is_none_or(|b| b.channel_id != channel) {
+                    self.arrived.retain(|u| *u != user);
+                    self.arrived.push(user);
                 }
             }
             ServerEvent::VoiceLeft { user_id } => {
@@ -253,7 +254,7 @@ impl Model {
             // Handled by the backend, or transient.
             ServerEvent::Typing { .. }
             | ServerEvent::VoiceJoined { .. }
-            | ServerEvent::WatchPaused { .. }
+            | ServerEvent::TrackPaused { .. }
             | ServerEvent::VoiceOffer { .. }
             | ServerEvent::VoiceClosed { .. }
             | ServerEvent::Error { .. } => {}
@@ -334,7 +335,7 @@ mod tests {
             channel_id: ChannelId(channel),
             muted,
             deafened: false,
-            sharing: false,
+            tracks: vec![],
         };
         let mut m = Model::default();
         for (user, channel, muted) in [(3, 1, false), (1, 1, false), (3, 1, true), (2, 2, false), (2, 1, false)] {

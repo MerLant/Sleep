@@ -6,9 +6,9 @@ use tracing::warn;
 
 use crate::{AudioError, FRAME, SAMPLE_RATE};
 
-/// Encodes the sound of a shared screen: music, films and games rather than
+/// Encodes the sound of a stream: music, films and games rather than
 /// speech, hence stereo and more bits.
-pub struct ScreenEncoder {
+pub struct StreamEncoder {
     encoder: Encoder,
     /// Left and right in turn, less than a packet.
     frame: Vec<f32>,
@@ -19,7 +19,7 @@ pub struct ScreenEncoder {
     quiet: u32,
 }
 
-impl ScreenEncoder {
+impl StreamEncoder {
     /// Bits per second. Transparent for nearly everything in stereo.
     pub const BITRATE: u32 = 128_000;
     /// Systems stop to deliver samples while nothing sounds. The receiver takes a
@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn pauses_are_not_sent_but_keep_the_time() {
-        let mut encoder = ScreenEncoder::new().unwrap();
+        let mut encoder = StreamEncoder::new().unwrap();
         let start = Instant::now();
         let mut times = |sample, at| {
             let mut times = vec![];

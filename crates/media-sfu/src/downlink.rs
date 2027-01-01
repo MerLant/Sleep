@@ -1,13 +1,18 @@
-//! Whether the connection of a viewer can take the screen they watch.
+//! Whether the connection of a viewer can take the videos they have subscribed to.
 //!
-//! One stream goes to all viewers. Its sender lowers the bitrate for the slowest of them,
-//! but only so far. Who cannot take even that gets no picture for a while.
+//! Every video goes to all its viewers as it is. Its sender lowers the bitrate for the slowest
+//! of them, but only so far. Who cannot take even that gets no picture for a while.
+//!
+//! Several videos share a connection equally. If they are too much even so, the one that was
+//! asked for last is paused first.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How often everything here is looked at.
 pub const TICK: Duration = Duration::from_millis(250);
+/// By which a video is known here.
+pub type TrackId = u64;
 /// What a connection is taken for until something has been sent over it. Packets are not
 /// sent much faster than that, so a low one would delay the first picture for everybody.
 pub const FIRST_GUESS: u64 = 10_000_000;
@@ -16,7 +21,7 @@ pub const FIRST_GUESS: u64 = 10_000_000;
 const GRACE: Duration = Duration::from_secs(3);
 /// Looked for on every connection, whatever is sent now: the picture may begin to move.
 const PLENTY: u64 = 10_000_000;
-/// For voices and the sound of the screen.
+/// For all that is no video.
 const SOUND: u64 = 250_000;
 /// How long a stream may be too much. The sender needs a moment to react.
 const TOLERANCE: Duration = Duration::from_secs(5);
@@ -72,16 +77,15 @@ struct Paused {
     fits: Option<Instant>,
 }
 
-pub struct Downlink {
-    /// Estimated, bits per second.
-    pub capacity: u64,
+/// Whether one video fits into what the ones before it leave.
+struct Fit {
     since: Instant,
     resumed: Option<Instant>,
     /// The estimate from when the picture went on, until it has settled. The keyframe is a
     /// burst after almost nothing, for which the estimate may fall far below what the
     /// connection takes, and need many seconds to grow again.
     before: Option<u64>,
-    /// For how long the stream has been too much, less the time it was not.
+    /// For how long the video has been too much, less the time it was not.
     excess: Duration,
     /// The lowest rate in that time: the sender has done what it could.
     least: u64,
@@ -90,10 +94,9 @@ pub struct Downlink {
     pause: Duration,
 }
 
-impl Downlink {
-    pub fn new(now: Instant) -> Self {
+impl Fit {
+    fn new(now: Instant) -> Self {
         Self {
-            capacity: FIRST_GUESS,
             since: now,
             resumed: None,
             before: None,
@@ -104,60 +107,43 @@ impl Downlink {
         }
     }
 
-    /// Somebody else is watched now. The connection is still the same.
-    pub fn restart(&mut self, now: Instant) {
-        *self = Self { capacity: self.capacity, ..Self::new(now) };
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused.is_some()
-    }
-
     fn is_known(&self, now: Instant) -> bool {
         now.duration_since(self.since) >= GRACE
     }
 
-    /// Bits per second that the estimate should look for.
-    pub fn wanted(&self, now: Instant, rate: u64) -> u64 {
-        let most = PLENTY.max(rate * 2);
-        // Probes go beyond that. Too far, and voices on a slow connection would suffer.
-        if self.is_known(now) { (self.capacity * 3 / 2).min(most) } else { most }
+    /// Whether there have to be bits for it: it is sent, or about to be.
+    fn counts(&self) -> bool {
+        self.paused.as_ref().is_none_or(|p| p.fits.is_some())
     }
 
-    /// What the stream may have at most for this viewer. `None` if that does not matter.
-    pub fn limit(&self, now: Instant) -> Option<u64> {
-        let counts = self.is_known(now) && self.paused.as_ref().is_none_or(|p| p.fits.is_some());
-        counts.then(|| (self.capacity * 85 / 100).saturating_sub(SOUND).max(LEAST_LIMIT))
-    }
-
-    /// To be called every [`TICK`] with the rate of the stream.
-    pub fn tick(&mut self, now: Instant, rate: u64) -> Option<Change> {
+    /// `rate` is that of the video, `others` that of those which come first.
+    fn tick(&mut self, now: Instant, capacity: u64, rate: u64, others: u64) -> Option<Change> {
         if let Some(paused) = &mut self.paused {
-            if now < paused.until || self.capacity < rate.min(paused.rate) * 5 / 4 {
+            if now < paused.until || capacity < rate.min(paused.rate) * 5 / 4 + others {
                 paused.fits = None;
                 let is_old = now.duration_since(paused.measured) >= REMEASURE;
                 return is_old.then(|| {
                     paused.measured = now;
-                    Change::Remeasure(self.capacity)
+                    Change::Remeasure(capacity)
                 });
             }
             let goes_on = now.duration_since(*paused.fits.get_or_insert(now)) >= NOTICE;
             if goes_on {
-                (self.paused, self.resumed, self.before) = (None, Some(now), Some(self.capacity));
+                (self.paused, self.resumed, self.before) = (None, Some(now), Some(capacity));
             }
             return goes_on.then_some(Change::Resumed);
         }
         if !self.is_known(now) || self.resumed.is_some_and(|at| now.duration_since(at) < GRACE) {
             return None;
         }
+        let needed = rate + others;
         if let Some(before) = self.before.take()
-            && self.capacity < rate.min(before)
+            && capacity < needed.min(before)
         {
             // If the connection is slow indeed, it falls again at once.
-            self.capacity = before;
             return Some(Change::Remeasure(before));
         }
-        if rate > self.capacity {
+        if needed > capacity {
             self.excess += TICK;
             self.least = self.least.min(rate);
         } else {
@@ -179,11 +165,92 @@ impl Downlink {
     }
 }
 
+/// The connection of one viewer.
+pub struct Downlink {
+    /// Estimated, bits per second.
+    pub capacity: u64,
+    /// In the order in which they were asked for.
+    videos: Vec<(TrackId, Fit)>,
+}
+
+impl Downlink {
+    pub fn new() -> Self {
+        Self { capacity: FIRST_GUESS, videos: vec![] }
+    }
+
+    /// These are wanted now, the most important one first. Nothing changes for those that were
+    /// before.
+    pub fn subscribe(&mut self, videos: &[TrackId], now: Instant) {
+        let mut old = std::mem::take(&mut self.videos);
+        let known = |id: &TrackId| {
+            let i = old.iter().position(|(o, _)| o == id);
+            i.map_or_else(|| (*id, Fit::new(now)), |i| old.swap_remove(i))
+        };
+        self.videos = videos.iter().map(known).collect();
+    }
+
+    fn fit(&self, video: TrackId) -> Option<&Fit> {
+        self.videos.iter().find(|(id, _)| *id == video).map(|(_, fit)| fit)
+    }
+
+    pub fn is_paused(&self, video: TrackId) -> bool {
+        self.fit(video).is_some_and(|f| f.paused.is_some())
+    }
+
+    /// Bits per second that the estimate should look for.
+    pub fn wanted(&self, now: Instant, rate: impl Fn(TrackId) -> u64) -> u64 {
+        if self.videos.is_empty() {
+            return 0;
+        }
+        let most = PLENTY.max(self.videos.iter().map(|(id, _)| rate(*id)).sum::<u64>() * 2);
+        // Probes go beyond that. Too far, and voices on a slow connection would suffer.
+        let is_known = self.videos.iter().all(|(_, f)| f.is_known(now));
+        if is_known { (self.capacity * 3 / 2).min(most) } else { most }
+    }
+
+    /// What this video may have at most for this viewer. `None` if that does not matter.
+    pub fn limit(&self, video: TrackId, now: Instant) -> Option<u64> {
+        self.fit(video).filter(|f| f.is_known(now) && f.counts())?;
+        let sharing = self.videos.iter().filter(|(_, f)| f.counts()).count() as u64;
+        Some(((self.capacity * 85 / 100).saturating_sub(SOUND) / sharing).max(LEAST_LIMIT))
+    }
+
+    /// To be called every [`TICK`] with the rates of the videos.
+    pub fn tick(&mut self, now: Instant, rate: impl Fn(TrackId) -> u64) -> Vec<(TrackId, Change)> {
+        let mut others = 0;
+        let mut changes = vec![];
+        for (id, fit) in &mut self.videos {
+            let rate = rate(*id);
+            if let Some(change) = fit.tick(now, self.capacity, rate, others) {
+                if let Change::Remeasure(from) = change {
+                    self.capacity = from;
+                }
+                changes.push((*id, change));
+            }
+            if fit.paused.is_none() {
+                others += rate;
+            }
+        }
+        changes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MEGABIT: u64 = 1_000_000;
+    const VIDEO: TrackId = 7;
+
+    fn watching(videos: &[TrackId], now: Instant) -> Downlink {
+        let mut link = Downlink::new();
+        link.subscribe(videos, now);
+        link
+    }
+
+    fn tick(link: &mut Downlink, now: Instant, rate: u64) -> Option<Change> {
+        link.tick(now, |_| rate).pop().map(|(_, change)| change)
+    }
 
     /// Lets time pass. Returns when the picture was paused or went on, in seconds.
     fn pass(link: &mut Downlink, now: &mut Instant, seconds: u64, rate: u64) -> Vec<u64> {
@@ -192,7 +259,7 @@ mod tests {
         let mut changes = vec![];
         for _ in 0..ticks {
             *now += TICK;
-            if matches!(link.tick(*now, rate), Some(Change::Paused | Change::Resumed)) {
+            if matches!(tick(link, *now, rate), Some(Change::Paused | Change::Resumed)) {
                 changes.push((*now - start).as_secs());
             }
         }
@@ -202,63 +269,63 @@ mod tests {
     #[test]
     fn a_stream_that_is_too_much_is_paused_until_it_fits() {
         let mut now = Instant::now();
-        let mut link = Downlink::new(now);
+        let mut link = watching(&[VIDEO], now);
         link.capacity = MEGABIT;
-        assert_eq!(link.limit(now), None);
+        assert_eq!(link.limit(VIDEO, now), None);
         assert_eq!(pass(&mut link, &mut now, 10, 2 * MEGABIT), [7]);
-        assert!(link.is_paused() && link.limit(now).is_none());
+        assert!(link.is_paused(VIDEO) && link.limit(VIDEO, now).is_none());
         // Still slow. Then it is faster, although not fast enough for what others get now.
         assert!(pass(&mut link, &mut now, 30, 8 * MEGABIT).is_empty());
         link.capacity = 3 * MEGABIT;
         // The sender hears what this viewer can take before the picture goes on.
         assert!(pass(&mut link, &mut now, 1, 8 * MEGABIT).is_empty());
-        assert_eq!((link.is_paused(), link.limit(now)), (true, Some(2_300_000)));
+        assert_eq!((link.is_paused(VIDEO), link.limit(VIDEO, now)), (true, Some(2_300_000)));
         assert_eq!(pass(&mut link, &mut now, 1, 3 * MEGABIT).len(), 1);
-        assert_eq!((link.is_paused(), link.limit(now)), (false, Some(2_300_000)));
+        assert_eq!((link.is_paused(VIDEO), link.limit(VIDEO, now)), (false, Some(2_300_000)));
         link.capacity = 1000;
-        assert_eq!(link.limit(now), Some(LEAST_LIMIT));
+        assert_eq!(link.limit(VIDEO, now), Some(LEAST_LIMIT));
     }
 
     #[test]
     fn pauses_grow_while_they_do_not_help() {
         let mut now = Instant::now();
-        let mut link = Downlink::new(now);
+        let mut link = watching(&[VIDEO], now);
         let mut pauses = vec![];
         for _ in 0..5 {
             loop {
                 link.capacity = MEGABIT;
-                if link.tick(now, 2 * MEGABIT) == Some(Change::Paused) {
+                if tick(&mut link, now, 2 * MEGABIT) == Some(Change::Paused) {
                     break;
                 }
                 now += TICK;
             }
             let from = now;
             link.capacity = 9 * MEGABIT;
-            while link.tick(now, 2 * MEGABIT) != Some(Change::Resumed) {
+            while tick(&mut link, now, 2 * MEGABIT) != Some(Change::Resumed) {
                 now += TICK;
             }
             pauses.push((now - from).as_secs());
         }
         assert_eq!(pauses, [6, 11, 21, 41, 61]);
         pass(&mut link, &mut now, 70, 2 * MEGABIT);
-        assert_eq!(link.pause, PAUSE);
+        assert_eq!(link.fit(VIDEO).unwrap().pause, PAUSE);
     }
 
     #[test]
     fn the_estimate_may_fall_when_the_picture_goes_on() {
         let mut now = Instant::now();
-        let mut link = Downlink::new(now);
+        let mut link = watching(&[VIDEO], now);
         link.capacity = MEGABIT;
         assert_eq!(pass(&mut link, &mut now, 8, 2 * MEGABIT).len(), 1);
         link.capacity = 4 * MEGABIT;
-        while link.is_paused() {
-            link.tick(now, 2 * MEGABIT);
+        while link.is_paused(VIDEO) {
+            tick(&mut link, now, 2 * MEGABIT);
             now += TICK;
         }
         // The sender still hears of it at once.
         link.capacity = MEGABIT / 2;
         assert!(pass(&mut link, &mut now, 2, 2 * MEGABIT).is_empty());
-        assert_eq!(link.limit(now), Some(175_000));
+        assert_eq!(link.limit(VIDEO, now), Some(175_000));
         // Then it is measured anew, once, from what it was.
         assert!(pass(&mut link, &mut now, 20, 2 * MEGABIT).is_empty());
         assert_eq!(link.capacity, 4 * MEGABIT);
@@ -270,12 +337,43 @@ mod tests {
     #[test]
     fn a_short_burst_is_forgiven() {
         let mut now = Instant::now();
-        let mut link = Downlink::new(now);
+        let mut link = watching(&[VIDEO], now);
         pass(&mut link, &mut now, 5, 0);
         for _ in 0..10 {
             assert!(pass(&mut link, &mut now, 2, 5 * MEGABIT).is_empty());
             assert!(pass(&mut link, &mut now, 5, MEGABIT).is_empty());
         }
+    }
+
+    #[test]
+    fn videos_share_a_connection_and_the_last_one_waits() {
+        let mut now = Instant::now();
+        let (first, last) = (1, 2);
+        let mut link = watching(&[first], now);
+        link.capacity = 4 * MEGABIT;
+        now += GRACE;
+        assert_eq!(link.limit(first, now), Some(3_150_000));
+        link.subscribe(&[first, last], now);
+        // Known already, and it has to make room at once.
+        assert_eq!((link.limit(first, now), link.limit(last, now)), (Some(1_575_000), None));
+        let mut run = |link: &mut Downlink, seconds: u64, rate: u64| {
+            let mut changes = vec![];
+            for _ in 0..seconds * 4 {
+                now += TICK;
+                changes.extend(link.tick(now, |_| rate));
+            }
+            (changes, link.limit(first, now), link.limit(last, now))
+        };
+        // Both fit, as their senders do what they are told.
+        assert_eq!(run(&mut link, 20, 3 * MEGABIT / 2), (vec![], Some(1_575_000), Some(1_575_000)));
+        // They cannot go that low: the first one has it all.
+        assert_eq!(run(&mut link, 7, 3 * MEGABIT), (vec![(last, Change::Paused)], Some(3_150_000), None));
+        assert!(!link.is_paused(first) && link.is_paused(last));
+        // Alone, the other one fits.
+        link.subscribe(&[last], Instant::now());
+        assert_eq!(run(&mut link, 10, 3 * MEGABIT).0, [(last, Change::Resumed)]);
+        link.subscribe(&[], Instant::now());
+        assert_eq!(link.wanted(Instant::now(), |_| MEGABIT), 0);
     }
 
     #[test]

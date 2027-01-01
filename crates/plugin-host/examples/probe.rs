@@ -103,21 +103,27 @@ fn main() -> Result<(), String> {
     let start = Instant::now();
     let feed: Feed = loop {
         match actions.recv_timeout(Duration::from_secs(30)).map_err(|_| "nothing is shown")? {
-            Any::Stream(Action::Start { room: ROOM, feed }) => break feed,
+            Any::Stream(Action::Start { room: ROOM, feed, .. }) => break feed,
             Any::Ui(ui::Action::Notify(text)) => return Err(text),
             _ => {}
         }
     };
     println!("started in {:?}", start.elapsed());
     let (tx, got) = mpsc::channel();
-    feed.set_bitrate(bitrate);
-    feed.attach(move |media| {
-        let _ = match media {
-            Media::Needs(needs) => return println!("{needs:?}"),
-            Media::Picture { data, .. } => tx.send(Got::Picture(data.len())),
-            Media::Sound(samples) => tx.send(Got::Sound(samples.to_vec())),
-        };
-    });
+    let attach = |feed: &Feed| {
+        let tx = tx.clone();
+        feed.set_bitrate(bitrate);
+        feed.attach(move |media| {
+            let _ = match media {
+                Media::Needs(needs) => return println!("{needs:?}"),
+                Media::Picture { data, .. } => tx.send(Got::Picture(data.len())),
+                Media::Sound(samples) => tx.send(Got::Sound(samples.to_vec())),
+            };
+        });
+    };
+    attach(&feed);
+    // The sound comes as a stream of its own.
+    let mut feeds = vec![feed];
     let (start, busy) = (Instant::now(), cpu());
     let (mut packets, mut bytes, mut heard) = (0u64, 0, vec![]);
     while start.elapsed() < Duration::from_secs(seconds) {
@@ -129,6 +135,10 @@ fn main() -> Result<(), String> {
         for action in actions.try_iter() {
             match action {
                 Any::Ui(ui::Action::Notify(text)) => println!("{text}"),
+                Any::Stream(Action::Start { feed, .. }) => {
+                    attach(&feed);
+                    feeds.push(feed);
+                }
                 Any::Stream(Action::End(_)) => return Err("ended".into()),
                 _ => {}
             }

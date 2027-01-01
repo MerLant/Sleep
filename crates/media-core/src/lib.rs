@@ -17,6 +17,8 @@ use tokio::net::UdpSocket;
 
 pub use peer::{EncodedFrame, Peer, PeerCommand, PeerError, PeerEvent};
 pub use str0m;
+pub use str0m::format::Codec;
+pub use str0m::media::Mid;
 pub use timers::PreciseTimers;
 
 pub const AUDIO_CLOCK: u32 = 48_000;
@@ -25,8 +27,8 @@ pub const VIDEO_CLOCK: u32 = 90_000;
 /// Constrained High, level 5.2: the lowest H.264 level that covers 4K60.
 const H264_PROFILE: u32 = 0x640c34;
 
-/// Both ends are ours, so one codec per kind is offered and there is nothing
-/// to fall back to. The SFU therefore never needs to transcode.
+/// Both ends are ours and offer all codecs that they can cut into packets. Who sends chooses one;
+/// nobody transcodes.
 pub fn rtc_config() -> RtcConfig {
     static CRYPTO: Once = Once::new();
     CRYPTO.call_once(|| {
@@ -40,7 +42,14 @@ pub fn rtc_config() -> RtcConfig {
         // reaches ~1.5 MB, i.e. about 1300 packets.
         .set_reordering_size_video(2048)
         .set_send_buffer_video(4096);
-    config.codec_config().add_h264(102.into(), Some(103.into()), true, H264_PROFILE);
+    let codecs = config.codec_config();
+    // The default of H.265 is at 102.
+    codecs.add_h264(127.into(), Some(121.into()), true, H264_PROFILE);
+    codecs.enable_h265(true);
+    codecs.enable_h266(true);
+    codecs.enable_vp8(true);
+    codecs.enable_vp9(true);
+    codecs.enable_av1(true);
     config
 }
 

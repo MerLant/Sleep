@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
 use sleep_plugin::state::State;
-use sleep_plugin::stream::{self, Feed, Media, Sink};
+use sleep_plugin::stream::{self, Content, Feed, Media, Sink};
 use sleep_plugin::ui;
 use sleep_plugin::{Action, Client};
 
@@ -61,17 +61,24 @@ impl Desk {
         matches!(self.next(), Action::Ui(ui::Action::Close))
     }
 
-    pub fn feed(&self) -> Feed {
+    /// Something goes to the room: what it is, and its note.
+    pub fn started(&self) -> (Content, String, Feed) {
         match self.next() {
-            Action::Stream(stream::Action::Start { room: ROOM, feed }) => feed,
+            Action::Stream(stream::Action::Start { room: ROOM, content, note, feed }) => (content, note, feed),
             _ => panic!("no stream"),
         }
     }
 
-    /// Whose stream is wanted.
-    pub fn sink(&self) -> (i64, Sink) {
+    pub fn feed(&self) -> Feed {
+        let (content, _, feed) = self.started();
+        assert!(matches!(content, Content::Picture(_)));
+        feed
+    }
+
+    /// Whose stream is wanted, and its number.
+    pub fn sink(&self) -> (i64, u64, Sink) {
         match self.next() {
-            Action::Stream(stream::Action::Receive { user, sink }) => (user, sink),
+            Action::Stream(stream::Action::Receive { user, stream, sink }) => (user, stream, sink),
             _ => panic!("no stream is wanted"),
         }
     }

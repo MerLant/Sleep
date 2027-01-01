@@ -1,6 +1,7 @@
 //! Runtime state: live connections, presence and voice membership.
 //! Everything here is rebuilt from scratch after a restart.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,7 +108,7 @@ impl Hub {
     }
 
     pub fn voice_states(&self) -> Vec<VoiceState> {
-        self.voice.iter().map(|v| v.state).collect()
+        self.voice.iter().map(|v| v.state.clone()).collect()
     }
 
     fn push(&self, id: ConnId, message: Utf8Bytes) {
@@ -136,14 +137,25 @@ impl Hub {
         });
     }
 
-    pub async fn join_voice(&self, conn: ConnId, user: UserId, channel_id: ChannelId, offer: String) {
+    pub async fn join_voice(
+        &self,
+        conn: ConnId,
+        user: UserId,
+        channel_id: ChannelId,
+        offer: String,
+        tracks: BTreeMap<String, TrackSpec>,
+    ) {
         self.leave_voice(user, |_| true);
+        let sent: Vec<_> = tracks.values().cloned().collect();
+        if !TrackSpec::all_valid(&sent) {
+            return self.send(conn, &ServerEvent::Error { message: "invalid tracks".into() });
+        }
         let session = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let answer = match self.sfu.join(session, user, channel_id, offer).await {
+        let answer = match self.sfu.join(session, user, channel_id, offer, tracks).await {
             Ok(answer) => answer,
             Err(e) => return self.send(conn, &ServerEvent::Error { message: e.to_string() }),
         };
-        let state = VoiceState { user_id: user, channel_id, muted: false, deafened: false, sharing: false };
+        let state = VoiceState { user_id: user, channel_id, muted: false, deafened: false, tracks: sent };
         let ticket =
             self.turn.as_ref().and_then(|t| Some(t.users.admit(session.to_string(), sleep_auth::new_token().ok()?)));
         let turn = self.turn.as_ref().zip(ticket.as_ref()).map(|(turn, ticket)| Turn {
@@ -152,7 +164,7 @@ impl Hub {
             password: ticket.password.clone(),
         });
         // Another device of this user may have joined during the await.
-        if let Some(old) = self.voice.insert(user, Voice { session, conn, state, _ticket: ticket }) {
+        if let Some(old) = self.voice.insert(user, Voice { session, conn, state: state.clone(), _ticket: ticket }) {
             self.sfu.leave(old.session);
             self.send(old.conn, &ServerEvent::VoiceClosed { session: old.session, reason: "joined elsewhere".into() });
         }
@@ -171,10 +183,10 @@ impl Hub {
         self.leave_voice(user, |v| v.conn == conn);
     }
 
-    pub fn update_voice(&self, conn: ConnId, user: UserId, muted: bool, deafened: bool, sharing: bool) {
+    pub fn update_voice(&self, conn: ConnId, user: UserId, muted: bool, deafened: bool) {
         let state = self.voice.get_mut(&user).filter(|v| v.conn == conn).map(|mut v| {
-            v.state = VoiceState { muted, deafened, sharing, ..v.state };
-            v.state
+            (v.state.muted, v.state.deafened) = (muted, deafened);
+            v.state.clone()
         });
         if let Some(state) = state {
             self.broadcast(&ServerEvent::VoiceUpdated { state });
@@ -187,9 +199,24 @@ impl Hub {
         }
     }
 
-    pub fn watch(&self, conn: ConnId, user: UserId, target: Option<UserId>) {
+    pub fn publish(&self, conn: ConnId, user: UserId, tracks: Vec<TrackSpec>) {
+        if !TrackSpec::all_valid(&tracks) {
+            return self.send(conn, &ServerEvent::Error { message: "invalid tracks".into() });
+        }
+        let state = self.voice.get_mut(&user).filter(|v| v.conn == conn).map(|mut v| {
+            // First, so that whoever hears of a track can subscribe to it.
+            self.sfu.publish(v.session, tracks.clone());
+            v.state.tracks = tracks;
+            v.state.clone()
+        });
+        if let Some(state) = state {
+            self.broadcast(&ServerEvent::VoiceUpdated { state });
+        }
+    }
+
+    pub fn subscribe(&self, conn: ConnId, user: UserId, tracks: Vec<Track>) {
         if let Some(v) = self.voice.get(&user).filter(|v| v.conn == conn) {
-            self.sfu.watch(v.session, target);
+            self.sfu.subscribe(v.session, tracks);
         }
     }
 
@@ -215,10 +242,10 @@ pub async fn relay_sfu_events(app: Shared, mut events: mpsc::UnboundedReceiver<S
                     hub.send(conn, &ServerEvent::VoiceOffer { session, offer: sdp, tracks });
                 }
             }
-            SfuEvent::Paused { session, user, source, paused } => {
+            SfuEvent::Paused { session, user, track, paused } => {
                 let conn = hub.voice.get(&user).filter(|v| v.session == session).map(|v| v.conn);
                 if let Some(conn) = conn {
-                    hub.send(conn, &ServerEvent::WatchPaused { user_id: source, paused });
+                    hub.send(conn, &ServerEvent::TrackPaused { track, paused });
                 }
             }
             SfuEvent::Closed { session, user, reason } => {

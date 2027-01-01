@@ -3,16 +3,16 @@
 //!
 //! `cargo run -p sleep-desktop --example bot -- <host:port> <token> [seconds]`
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use openh264_plugin::{Encoder, Frame};
-use sleep_media_audio::ScreenEncoder;
-use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
+use sleep_media_audio::StreamEncoder;
+use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
 use sleep_plugin::events::Listener;
 use sleep_plugin::ui::{self, Picture};
 use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig};
@@ -44,21 +44,28 @@ async fn main() -> Result<()> {
     };
 
     let address = tokio::net::lookup_host(server).await?.next().context("unknown host")?;
-    let (peer, offer) = Peer::connect(address)?;
+    let (peer, offer, [own_voice, own_clips]) = Peer::connect(address)?;
+    let spec = |name: &str, codec, on_request| TrackSpec { name: name.into(), codec, on_request, note: "bot".into() };
+    let always = [track::VOICE, track::SOUNDS].map(|name| spec(name, Codec::Opus, false));
+    let in_offer: BTreeMap<_, _> =
+        [own_voice, own_clips].map(|m| m.to_string()).into_iter().zip(always.clone()).collect();
+    let streams = [(PICTURE, Codec::H264), (SOUND, Codec::Opus)].map(|(name, codec)| spec(name, codec, true));
     let (tx, commands) = unbounded_channel();
     let (event_tx, mut events) = unbounded_channel();
     tokio::spawn(peer.run(commands, event_tx));
 
     // Picture and hum run on their own threads: drawing must not delay voice.
     let keyframe = Arc::new(AtomicBool::new(true));
-    let (video, wanted) = (tx.clone(), keyframe.clone());
-    std::thread::spawn(move || share(&video, &wanted).inspect_err(|e| println!("video: {e}")));
+    // Known once the server has made room for them.
+    let (own_video, own_sound) = (Lane::default(), Lane::default());
+    let (video, wanted, lane) = (tx.clone(), keyframe.clone(), own_video.clone());
+    std::thread::spawn(move || share(&video, &lane, &wanted).inspect_err(|e| println!("video: {e}")));
     let voice = tx.clone();
-    std::thread::spawn(move || hum(&voice, 0, 220.0, PeerCommand::Audio).inspect_err(|e| println!("voice: {e}")));
+    std::thread::spawn(move || hum(&voice, 0, 220.0, own_voice).inspect_err(|e| println!("voice: {e}")));
     let clips = tx.clone();
-    std::thread::spawn(move || hum(&clips, 1, 660.0, PeerCommand::Sounds).inspect_err(|e| println!("clips: {e}")));
-    let sound = tx.clone();
-    std::thread::spawn(move || play(&sound).inspect_err(|e| println!("sound: {e}")));
+    std::thread::spawn(move || hum(&clips, 1, 660.0, own_clips).inspect_err(|e| println!("clips: {e}")));
+    let (sound, lane) = (tx.clone(), own_sound.clone());
+    std::thread::spawn(move || play(&sound, &lane).inspect_err(|e| println!("sound: {e}")));
 
     // Watches whoever shares and reports what arrives.
     let (mut pictures, mut size) = (0u64, (0, 0));
@@ -86,7 +93,7 @@ async fn main() -> Result<()> {
                     ServerEvent::Ready { channels, me: id, .. } => {
                         me = id;
                         let voice = channels.iter().find(|c| c.kind == ChannelKind::Voice).context("no voice channel")?;
-                        send(&mut socket, ClientCommand::VoiceJoin { channel_id: voice.id, offer: offer.clone() }).await?;
+                        send(&mut socket, ClientCommand::VoiceJoin { channel_id: voice.id, offer: offer.clone(), tracks: in_offer.clone() }).await?;
                     }
                     ServerEvent::VoiceJoined { session: s, answer, turn, .. } => {
                         session = s;
@@ -94,23 +101,34 @@ async fn main() -> Result<()> {
                         if let Some(Turn { addresses, username, password }) = turn {
                             tx.send(PeerCommand::Turn { addresses, username, password })?;
                         }
-                        send(&mut socket, ClientCommand::VoiceUpdate { muted: false, deafened: false, sharing: true }).await?;
+                        let tracks = always.iter().chain(&streams).cloned().collect();
+                        send(&mut socket, ClientCommand::VoicePublish { tracks }).await?;
                         println!("joined");
                     }
-                    ServerEvent::VoiceUpdated { state } if state.sharing && state.user_id != me => {
-                        send(&mut socket, ClientCommand::VoiceWatch { user_id: Some(state.user_id) }).await?;
+                    ServerEvent::VoiceUpdated { state } if state.user_id != me => {
+                        let VoiceState { user_id, tracks, .. } = state;
+                        let wanted = tracks.into_iter().filter(|t| t.on_request);
+                        let tracks = wanted.map(|t| Track { user_id, name: t.name }).collect();
+                        send(&mut socket, ClientCommand::VoiceSubscribe { tracks }).await?;
                     }
                     ServerEvent::VoiceOffer { offer, tracks: now, .. } => {
-                        tracks = now.into_iter().map(|t| (t.mid, t.kind)).collect();
                         tx.send(PeerCommand::Offer(offer))?;
+                        tracks = now.into_iter().map(|t| (Mid::from(t.mid.as_str()), t.track)).collect::<HashMap<_, _>>();
+                        for (mid, track) in tracks.iter().filter(|(_, t)| t.user_id == me) {
+                            let _ = match track.name.as_str() {
+                                PICTURE => own_video.set(*mid),
+                                SOUND => own_sound.set(*mid),
+                                _ => Ok(()),
+                            };
+                        }
                     }
                     _ => {}
                 }
             }
             event = events.recv() => match event.context("peer is gone")? {
                 PeerEvent::Answer(answer) => send(&mut socket, ClientCommand::VoiceAnswer { session, answer }).await?,
-                PeerEvent::KeyframeRequested => { println!("keyframe requested"); keyframe.store(true, Ordering::Relaxed); }
-                PeerEvent::Media { mid, frame, .. } if tracks.get(&mid) == Some(&TrackKind::ScreenSound) => {
+                PeerEvent::KeyframeRequested(_) => { println!("keyframe requested"); keyframe.store(true, Ordering::Relaxed); }
+                PeerEvent::Media { mid, video: false, frame, .. } if tracks.get(&mid).is_some_and(|t| ![track::VOICE, track::SOUNDS].contains(&t.name.as_str())) => {
                     let mut pcm = [0.0f32; 2 * 5760];
                     let frames = opus.decode_float(&frame.data, &mut pcm, false)?;
                     sound.extend_from_slice(&pcm[..2 * frames]);
@@ -119,7 +137,7 @@ async fn main() -> Result<()> {
                         sound.clear();
                     }
                 }
-                PeerEvent::Media { mid, .. } if tracks.get(&mid) == Some(&TrackKind::Sounds) => {
+                PeerEvent::Media { mid, .. } if tracks.get(&mid).is_some_and(|t| t.name == track::SOUNDS) => {
                     clips += 1;
                     if clips % 50 == 1 { println!("soundpad packets received: {clips}"); }
                 }
@@ -139,12 +157,21 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn share(peer: &UnboundedSender<PeerCommand>, keyframe: &AtomicBool) -> Result<()> {
+/// The client numbers its streams, and that is the name of their tracks.
+const PICTURE: &str = "1";
+const SOUND: &str = "2";
+
+/// One of our own tracks.
+type Lane = Arc<OnceLock<Mid>>;
+
+fn share(peer: &UnboundedSender<PeerCommand>, lane: &Lane, keyframe: &AtomicBool) -> Result<()> {
     let (width, height, fps) = (1280u32, 720u32, 30u32);
     let config = EncoderConfig { width, height, fps, bitrate: 3_000_000 };
-    let to_peer = peer.clone();
+    let (to_peer, lane) = (peer.clone(), lane.clone());
     let on_packet = move |time, _, data: &[u8]| {
-        let _ = to_peer.send(PeerCommand::Video(EncodedFrame { time, data: data.into() }));
+        if let Some(mid) = lane.get() {
+            let _ = to_peer.send(PeerCommand::Send(*mid, Rtc::H264, EncodedFrame { time, data: data.into() }));
+        }
     };
     let mut encoder = Encoder::new(config, Box::new(on_packet)).map_err(|e| anyhow!(e))?;
     let start = Instant::now();
@@ -159,12 +186,7 @@ fn share(peer: &UnboundedSender<PeerCommand>, keyframe: &AtomicBool) -> Result<(
 
 /// A quiet tone, on for two seconds and off for two. `turn` says whether it is on in
 /// the first two or in the others.
-fn hum(
-    peer: &UnboundedSender<PeerCommand>,
-    turn: u64,
-    hz: f64,
-    command: fn(EncodedFrame) -> PeerCommand,
-) -> Result<()> {
+fn hum(peer: &UnboundedSender<PeerCommand>, turn: u64, hz: f64, mid: Mid) -> Result<()> {
     let mut opus = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Audio)?;
     let start = Instant::now();
     for n in 0u64.. {
@@ -172,7 +194,7 @@ fn hum(
             let tone = |i| ((n * 960 + i) as f64 * hz * std::f64::consts::TAU / 48_000.0).sin() as f32 * 0.02;
             let pcm: Vec<f32> = (0..960).map(tone).collect();
             let data = opus.encode_vec_float(&pcm, 1275)?.into();
-            if peer.send(command(EncodedFrame { time: n * 960, data })).is_err() {
+            if peer.send(PeerCommand::Send(mid, Rtc::Opus, EncodedFrame { time: n * 960, data })).is_err() {
                 return Ok(());
             }
         }
@@ -182,8 +204,8 @@ fn hum(
 }
 
 /// The sound of the test picture: a quiet tone that wanders from left to right.
-fn play(peer: &UnboundedSender<PeerCommand>) -> Result<()> {
-    let mut encoder = ScreenEncoder::new()?;
+fn play(peer: &UnboundedSender<PeerCommand>, lane: &Lane) -> Result<()> {
+    let mut encoder = StreamEncoder::new()?;
     let start = Instant::now();
     for n in 0u64.. {
         let samples: Vec<f32> = (n * 960..(n + 1) * 960)
@@ -195,7 +217,9 @@ fn play(peer: &UnboundedSender<PeerCommand>) -> Result<()> {
             .collect();
         let mut sent = Ok(());
         encoder.push(&samples, Instant::now(), |time, data| {
-            sent = peer.send(PeerCommand::ScreenSound(EncodedFrame { time, data }));
+            if let Some(mid) = lane.get() {
+                sent = peer.send(PeerCommand::Send(*mid, Rtc::Opus, EncodedFrame { time, data }));
+            }
         });
         if sent.is_err() {
             return Ok(());

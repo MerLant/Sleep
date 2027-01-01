@@ -69,10 +69,17 @@ pub(crate) enum Order {
     SignIn(Credentials),
     SendMessage(ChannelId, MessageBody),
     Typing(ChannelId),
-    /// What a plugin shows to the room, in place of what has been shown before.
-    Stream(Option<Feed>),
-    /// A plugin wants what this user streams, in place of what has been received before.
-    Receive(Option<(UserId, Sink)>),
+    /// What a plugin sends to the room on this track from now on.
+    Stream {
+        spec: TrackSpec,
+        feed: Option<Feed>,
+    },
+    /// What a plugin gets of the stream that this user has under this name.
+    Receive {
+        user: UserId,
+        name: String,
+        sink: Option<Sink>,
+    },
     Sound(Box<Settings>),
     /// From a plugin to its node for the microphone.
     Message {
@@ -426,8 +433,8 @@ impl Actor {
                 self.post(Method::POST, format!("/channels/{channel}/messages"), Some(body));
             }
             Order::Typing(channel_id) => self.to_server(ClientCommand::Typing { channel_id }),
-            Order::Stream(feed) => self.stream(feed),
-            Order::Receive(from) => self.receive(from),
+            Order::Stream { spec, feed } => self.stream(spec, feed),
+            Order::Receive { user, name, sink } => self.receive(user, name, sink),
             Order::Sound(sound) => {
                 self.sound = *sound;
                 self.apply_audio();
@@ -619,9 +626,9 @@ impl Actor {
                 self.end_voice();
                 self.notice(format!("Голосовой канал закрыт: {reason}"));
             }
-            ServerEvent::WatchPaused { user_id, paused } => {
+            ServerEvent::TrackPaused { track, paused } => {
                 if let Some(v) = &self.voice {
-                    v.paused(user_id, paused);
+                    v.paused(&track, paused);
                 }
             }
             ServerEvent::VoiceOffer { .. } | ServerEvent::VoiceClosed { .. } => {}
@@ -676,9 +683,9 @@ impl Actor {
             })
         });
         match started {
-            Ok((voice, offer)) => {
+            Ok((voice, offer, tracks)) => {
                 self.voice = Some(voice);
-                self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer });
+                self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer, tracks });
             }
             Err(e) => {
                 self.wanted = None;
@@ -710,10 +717,13 @@ impl Actor {
                     self.to_server(ClientCommand::VoiceAnswer { session, answer });
                 }
             }
-            PeerEvent::Media { mid, frame, contiguous, keyframe, .. } => voice.media(&mid, frame, contiguous, keyframe),
-            PeerEvent::KeyframeRequested => voice.keyframe_requested(),
+            PeerEvent::Media { mid, video: false, frame, .. } => voice.sound(mid, frame),
+            PeerEvent::Media { mid, frame, contiguous, keyframe, .. } => {
+                voice.picture(mid, frame, contiguous, keyframe)
+            }
+            PeerEvent::KeyframeRequested(mid) => voice.keyframe_requested(mid),
             PeerEvent::Bandwidth(bps) => voice.bandwidth(bps),
-            PeerEvent::ViewerLimit(bps) => voice.viewer_limit(bps),
+            PeerEvent::ViewerLimit(mid, bps) => voice.viewer_limit(mid, bps),
             PeerEvent::Closed(reason) => {
                 // A network change (Wi-Fi switch, sleep) lands here: rejoin.
                 warn!("media connection closed: {reason}");
@@ -766,34 +776,36 @@ impl Actor {
     }
 
     fn announce(&self) {
-        if let Some(v) = &self.voice {
+        if self.voice.is_some() {
             self.to_server(ClientCommand::VoiceUpdate {
                 // While they listen to themself, the others hear nothing.
                 muted: self.muted || self.deafened || self.check.is_some(),
                 deafened: self.deafened,
-                sharing: v.streaming(),
             });
         }
     }
 
-    fn receive(&mut self, from: Option<(UserId, Sink)>) {
+    fn receive(&mut self, user: UserId, name: String, sink: Option<Sink>) {
         let Some(voice) = &mut self.voice else { return };
-        let user_id = from.as_ref().map(|(user, _)| *user);
-        voice.receive(from);
-        self.to_server(ClientCommand::VoiceWatch { user_id });
+        voice.receive(user, name, sink);
+        let tracks = voice.subscriptions();
+        self.to_server(ClientCommand::VoiceSubscribe { tracks });
     }
 
-    fn stream(&mut self, feed: Option<Feed>) {
+    fn stream(&mut self, spec: TrackSpec, feed: Option<Feed>) {
         let Some(voice) = &mut self.voice else { return };
-        match feed {
-            Some(feed) => {
-                if let Err(e) = voice.stream(feed) {
-                    self.notice(format!("Показ не запущен: {e:#}"));
-                }
+        let started = match feed {
+            Some(feed) => voice.stream(spec, feed),
+            None => {
+                voice.stop_streaming(&spec.name);
+                Ok(())
             }
-            None => voice.stop_streaming(),
+        };
+        let tracks = voice.published();
+        self.to_server(ClientCommand::VoicePublish { tracks });
+        if let Err(e) = started {
+            self.notice(format!("Показ не запущен: {e:#}"));
         }
-        self.announce();
     }
 }
 

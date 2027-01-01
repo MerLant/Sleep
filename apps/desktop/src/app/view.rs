@@ -617,7 +617,7 @@ impl AppView {
                 let [before, after] = self.around(&Region::Room(id.0), cx);
                 let room =
                     div().relative().flex_none().flex().flex_col().children(before).child(header).children(moving);
-                let people: Vec<_> = people.into_iter().map(|p| self.participant(p, mine, MEMBER, cx)).collect();
+                let people: Vec<_> = people.into_iter().map(|p| self.participant(&p, mine, MEMBER, cx)).collect();
                 room.children(people).children(after)
             }),
         );
@@ -625,7 +625,7 @@ impl AppView {
     }
 
     /// Somebody in a room.
-    fn participant(&self, p: VoiceState, mine: bool, height: f32, cx: &mut Cx) -> AnyElement {
+    fn participant(&self, p: &VoiceState, mine: bool, height: f32, cx: &mut Cx) -> AnyElement {
         let user = p.user_id;
         let name = self.client.model.name(user).to_owned();
         let speaking = self.client.model.speaking.contains(&user);
@@ -683,16 +683,16 @@ impl AppView {
             .into_any_element()
     }
 
-    fn has_menu(&self, p: VoiceState) -> bool {
+    fn has_menu(&self, p: &VoiceState) -> bool {
         !self.heard(p).is_empty() || self.has_parts(&Region::PersonMenu(p.user_id.0))
     }
 
-    /// What of somebody can be made louder or quieter. Of our own sounds, we hear the clips.
-    fn heard(&self, p: VoiceState) -> Vec<(Heard, &'static str, &'static str)> {
+    /// What of somebody can be made louder or quieter. Of ourselves, we hear what goes beside the voice.
+    fn heard(&self, p: &VoiceState) -> Vec<(Heard, &'static str, &'static str)> {
         let mine = Some(p.user_id) == self.client.model.me;
         [
             (Heard::Voice, "volume-2", "Голос", !mine),
-            (Heard::Sounds, "music", "Саундпад", !mine || self.client.settings().plays_sounds()),
+            (Heard::Sounds, "music", "Другие звуки", !mine || self.client.settings().plays_sounds()),
         ]
         .into_iter()
         .filter(|(.., shown)| *shown)
@@ -701,8 +701,13 @@ impl AppView {
     }
 
     fn participant_menu(&mut self, cx: &mut Cx) -> Option<Div> {
-        let state =
-            *self.client.model.voice.get(&self.session.tuned?).filter(|v| self.client.model.in_room(v.channel_id))?;
+        let state = self
+            .client
+            .model
+            .voice
+            .get(&self.session.tuned?)
+            .filter(|v| self.client.model.in_room(v.channel_id))?
+            .clone();
         let user = state.user_id;
         let name = self.client.model.name(user).to_owned();
         let [before, after] = self.around(&Region::PersonMenu(user.0), cx);
@@ -736,7 +741,7 @@ impl AppView {
                     }))),
             )
             .children(before);
-        let tracks = self.heard(state);
+        let tracks = self.heard(&state);
         if !tracks.is_empty() {
             menu = menu.child(section("Громкость у вас"));
             for (heard, symbol, label) in tracks {
@@ -1236,7 +1241,7 @@ impl AppView {
         let slider = self.fader(user, heard, cx);
         let label = match heard {
             Heard::Voice => "Голос",
-            Heard::Sounds => "Саундпад",
+            Heard::Sounds => "Другие звуки",
         };
         div()
             .h_7()

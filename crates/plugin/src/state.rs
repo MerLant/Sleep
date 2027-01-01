@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::stream::Content;
+
 /// What the user sees. Ids are the server's.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
@@ -22,13 +24,14 @@ pub struct State {
     /// The topic that is open, and the messages of it that are loaded.
     pub topic: Option<i64>,
     pub messages: Arc<[Message]>,
-    /// Whose [stream](crate::stream::Incoming) the user gets, by whichever plugin.
-    pub watching: Option<i64>,
+    /// Whose [streams](crate::stream::Incoming) the user gets, by whichever plugin, and the
+    /// numbers of these.
+    pub receiving: Vec<(i64, u64)>,
     /// No page covers the [stage](crate::ui::Place::Stage).
     pub stage: bool,
     /// Which of the plugin's own pages is open.
     pub page: Option<String>,
-    /// Whether the others get the plugin's [stream](crate::stream::Outgoing).
+    /// Whether the others can get a [stream](crate::stream::Outgoing) of the plugin.
     pub streaming: bool,
     /// The plugin's own nodes that the user has added, now or before.
     pub nodes: Vec<Node>,
@@ -43,14 +46,24 @@ pub struct Person {
 }
 
 /// Somebody who is in a room.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Voice {
     pub room: i64,
     pub speaking: bool,
     pub muted: bool,
     pub deafened: bool,
-    /// Others in the room can get a [stream](crate::stream::Stream::receive) of theirs.
-    pub sharing: bool,
+    /// The oldest first. Others in the room can [get](crate::stream::Stream::receive) them.
+    pub streams: Vec<Stream>,
+}
+
+/// A picture or a sound that somebody sends to the room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stream {
+    /// Unlike all others of this person.
+    pub number: u64,
+    pub content: Content,
+    /// What the plugin that sends it wants others to know, in words of its own.
+    pub note: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

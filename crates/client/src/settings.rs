@@ -10,7 +10,7 @@ use sleep_protocol::UserId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Heard {
     Voice,
-    /// Clips they play. Of ourselves, those we play and hear.
+    /// What they play beside their voice. Of ourselves, those we play and hear.
     Sounds,
 }
 

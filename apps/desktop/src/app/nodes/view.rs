@@ -193,7 +193,7 @@ impl AppView {
                 .into_any_element(),
             SOUNDS => hint("Громкость каждый выбирает сам", color::muted()).into_any_element(),
             PEOPLE => hint("Каждый отдельно", color::muted()).into_any_element(),
-            PEOPLE_SOUNDS => hint("Их саундпады", color::muted()).into_any_element(),
+            PEOPLE_SOUNDS => hint("Их другие звуки", color::muted()).into_any_element(),
             _ => return vec![level],
         };
         vec![level, below]

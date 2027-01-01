@@ -19,6 +19,7 @@ mod decoder;
 mod view;
 
 use sleep_plugin::sound::{Control, Param};
+use sleep_plugin::stream::Codec;
 use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
 use sleep_plugin_kit::programs::Sound;
 
@@ -29,6 +30,7 @@ const CURSOR: Param =
 const OFFER: Offer = Offer {
     sources: capture::sources,
     start: capture::start,
+    codec: Codec::H264,
     sound: SOUND,
     sizes: SIZES,
     rates: RATES,

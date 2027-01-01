@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
-use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
+use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
 use sleep_protocol::*;
 use sleep_server::{Config, Media, Server};
 use tokio::net::TcpStream;
@@ -153,10 +153,12 @@ async fn events_presence_and_logout() {
 async fn join_voice(
     rig: &Rig,
     token: &str,
-) -> (tokio::sync::mpsc::UnboundedSender<PeerCommand>, tokio::sync::mpsc::UnboundedReceiver<PeerEvent>) {
+) -> (tokio::sync::mpsc::UnboundedSender<PeerCommand>, tokio::sync::mpsc::UnboundedReceiver<PeerEvent>, Mid) {
     let mut socket = rig.socket(token).await;
-    let (peer, offer) = Peer::connect(rig.server.addr).unwrap();
-    socket.send(&ClientCommand::VoiceJoin { channel_id: ChannelId(2), offer }).await;
+    let (peer, offer, [mid]) = Peer::connect(rig.server.addr).unwrap();
+    let voice = TrackSpec { name: track::VOICE.into(), codec: Codec::Opus, on_request: false, note: String::new() };
+    let tracks = [(mid.to_string(), voice)].into();
+    socket.send(&ClientCommand::VoiceJoin { channel_id: ChannelId(2), offer, tracks }).await;
     let (session, answer, turn) = socket
         .until(|e| match e {
             ServerEvent::VoiceJoined { session, answer, turn, .. } => Some((session, answer, turn)),
@@ -193,7 +195,7 @@ async fn join_voice(
             }
         }
     });
-    (tx, media)
+    (tx, media, mid)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -216,11 +218,15 @@ async fn voice_without_udp() {
 
 async fn hear_each_other(rig: Rig) {
     let (ann, bob) = rig.two_users().await;
-    let (speaker, _keep) = join_voice(&rig, &ann).await;
-    let (_listener, mut heard) = join_voice(&rig, &bob).await;
+    let (speaker, _keep, mid) = join_voice(&rig, &ann).await;
+    let (_listener, mut heard, _) = join_voice(&rig, &bob).await;
     tokio::spawn(async move {
         for i in 0..400 {
-            let _ = speaker.send(PeerCommand::Audio(EncodedFrame { time: i * 960, data: vec![0xfc, 7, 7].into() }));
+            let _ = speaker.send(PeerCommand::Send(
+                mid,
+                Rtc::Opus,
+                EncodedFrame { time: i * 960, data: vec![0xfc, 7, 7].into() },
+            ));
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });

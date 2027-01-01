@@ -29,8 +29,8 @@ use gpui::{
 };
 use openh264_plugin::{Encoder, Frame};
 use sleep_plugin::events::Listener;
-use sleep_plugin::state::{Person, State, Voice};
-use sleep_plugin::stream::{self, Ask, Received, Sink};
+use sleep_plugin::state::{Person, State, Stream, Voice};
+use sleep_plugin::stream::{self, Ask, Codec, Content, Received, Sink};
 use sleep_plugin::ui::{Input, Picture, Pictures, Place, Surface, What};
 use sleep_plugin::{Action, Client};
 use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig, suggested_bitrate};
@@ -92,6 +92,7 @@ struct Counters {
 
 /// Somebody who shares their screen.
 const SHARER: i64 = 7;
+const STREAM: u64 = 1;
 const ROOM: i64 = 1;
 
 /// Has the plugin watch somebody, as if the user had clicked on its button.
@@ -102,12 +103,18 @@ fn watch(folder: &Path) -> Result<(Surface, Sink)> {
     let listener = Box::leak(Box::new(Listener::new(move |a| drop(tx.send(a)))));
     let data = std::env::temp_dir().join(format!("sleep-player-{}", std::process::id()));
     let client = Client::new(listener.events(), library.directory.clone(), data);
-    let voice = Voice { room: ROOM, speaking: false, muted: false, deafened: false, sharing: true };
+    let voice = Voice {
+        room: ROOM,
+        speaking: false,
+        muted: false,
+        deafened: false,
+        streams: vec![Stream { number: STREAM, content: Content::Picture(Codec::H264), note: String::new() }],
+    };
     let sharer = Person { id: SHARER, name: "Тест".into(), online: true, voice: Some(voice) };
     let state = State { people: vec![sharer], room: Some(ROOM), connected: true, stage: true, ..State::default() };
     client.set_state(Arc::new(state));
     let plugin = Box::leak(Box::new((library.exports.open)(client).map_err(|e| anyhow!(e))?));
-    plugin.input(&format!("watch:{SHARER}"), Input::Click);
+    plugin.input(&format!("watch:{SHARER}:{STREAM}"), Input::Click);
     let sink = actions.try_iter().find_map(|a| match a {
         Action::Stream(stream::Action::Receive { sink, .. }) => Some(sink),
         _ => None,

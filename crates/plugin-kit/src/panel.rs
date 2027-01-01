@@ -7,6 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use sleep_plugin::sound::{Control, Param};
+use sleep_plugin::stream::Codec;
 use sleep_plugin::ui::{
     Align, Color, Image, Input, Look, Part, Region, View, button, choice, column, icon, icon_button, image, note,
     param, row, section, slider, text, wrap,
@@ -30,6 +31,8 @@ pub struct Offer {
     /// for permission.
     pub sources: fn() -> Result<Vec<Source>, String>,
     pub start: Start,
+    /// Of what `start` sends.
+    pub codec: Codec,
     /// Without it, nothing is heard.
     pub sound: Option<Sound>,
     /// Names with the largest width and height. At first, the first one is chosen.
@@ -125,8 +128,8 @@ impl Plugin for SharePage {
             match &self.showing {
                 Some(showing) => showing.change(request, sounds),
                 None => {
-                    let Offer { start, sound, .. } = self.offer;
-                    self.showing = Some(Showing::start(&self.client, room, start, sound, request, sounds));
+                    let Offer { start, codec, sound, .. } = self.offer;
+                    self.showing = Some(Showing::start(&self.client, room, (start, codec), sound, request, sounds));
                 }
             }
             return;
@@ -517,6 +520,7 @@ mod tests {
     static STARTED: Mutex<Vec<Request>> = Mutex::new(vec![]);
 
     const OPEN: Offer = Offer {
+        codec: Codec::H264,
         start: |request, sink| {
             STARTED.lock().unwrap().push(request);
             sink.packet(0, &[1]);

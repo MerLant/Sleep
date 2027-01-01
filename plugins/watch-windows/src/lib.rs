@@ -9,8 +9,9 @@ mod decoder;
 mod gpu;
 mod view;
 
-use sleep_plugin_kit::watching::Watcher;
+use sleep_plugin::stream::Codec;
+use sleep_plugin_kit::watching::{Decoders, Watcher};
 
-sleep_plugin::export!(|client| {
-    Ok(Box::new(Watcher::new(|native, pictures| Ok(Box::new(decoder::Viewer::new(native, pictures)?)), client)))
-});
+const DECODERS: Decoders = &[(Codec::H264, |native, pictures| Ok(Box::new(decoder::Viewer::new(native, pictures)?)))];
+
+sleep_plugin::export!(|client| Ok(Box::new(Watcher::new(DECODERS, client))));

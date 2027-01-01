@@ -3,11 +3,11 @@
 //! choice, see [`extensions`], and wired up as they like, all in one [`graph`]; every
 //! received voice has its own.
 //!
-//! Clips that nodes play beside the microphone are a track of their own, so that
+//! Sounds that nodes play beside the microphone are a track of their own, so that
 //! every listener can set their volume apart from the voice.
 //!
-//! The sound of a shared screen goes its own way, in stereo and without nodes: it
-//! is encoded by [`ScreenEncoder`], and joins the voices in the mix.
+//! The sound of a stream goes its own way, in stereo and without nodes: it
+//! is encoded by [`StreamEncoder`], and joins the voices in the mix.
 //!
 //! Device callbacks only move samples through lock-free rings. All processing
 //! happens on one worker thread, which owns every codec and buffer.
@@ -23,7 +23,7 @@ mod meter;
 mod nodes;
 mod pipeline;
 mod readings;
-mod screen;
+mod stream;
 #[cfg(test)]
 mod testing;
 
@@ -35,8 +35,8 @@ pub use graph::Track;
 pub use meter::{Meters, NodeMeter, Timing};
 pub use pipeline::Health;
 pub use readings::{Lag, Readings, Way};
-pub use screen::ScreenEncoder;
 pub use sleep_plugin::sound::{Control, MONO, Param};
+pub use stream::StreamEncoder;
 
 /// Everything between the device layer and the codec is at 48 kHz.
 pub const SAMPLE_RATE: u32 = sleep_plugin::sound::SAMPLE_RATE;

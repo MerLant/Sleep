@@ -88,13 +88,14 @@ async fn handle(app: &Shared, conn: ConnId, me: UserId, command: ClientCommand) 
         ClientCommand::Typing { channel_id } => {
             hub.broadcast(&ServerEvent::Typing { channel_id, user_id: me });
         }
-        ClientCommand::VoiceJoin { channel_id, offer } => match app.storage.channel(channel_id).await {
-            Ok(c) if c.kind == ChannelKind::Voice => hub.join_voice(conn, me, channel_id, offer).await,
+        ClientCommand::VoiceJoin { channel_id, offer, tracks } => match app.storage.channel(channel_id).await {
+            Ok(c) if c.kind == ChannelKind::Voice => hub.join_voice(conn, me, channel_id, offer, tracks).await,
             _ => hub.send(conn, &ServerEvent::Error { message: "no such voice channel".into() }),
         },
         ClientCommand::VoiceAnswer { session, answer } => hub.voice_answer(me, session, answer),
-        ClientCommand::VoiceUpdate { muted, deafened, sharing } => hub.update_voice(conn, me, muted, deafened, sharing),
-        ClientCommand::VoiceWatch { user_id } => hub.watch(conn, me, user_id),
+        ClientCommand::VoiceUpdate { muted, deafened } => hub.update_voice(conn, me, muted, deafened),
+        ClientCommand::VoicePublish { tracks } => hub.publish(conn, me, tracks),
+        ClientCommand::VoiceSubscribe { tracks } => hub.subscribe(conn, me, tracks),
         ClientCommand::VoiceLeave => hub.leave_voice_on(conn, me),
     }
 }

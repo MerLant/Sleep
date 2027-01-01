@@ -2,10 +2,10 @@
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sleep_plugin::Client;
-use sleep_plugin::stream::{FIRST_BITRATE, Needs, Outgoing};
+use sleep_plugin::stream::{Codec, Content, FIRST_BITRATE, Needs, Outgoing};
 
 use crate::attempt;
 use crate::capture::{Capture, Request, Start};
@@ -37,6 +37,10 @@ enum Wish {
 struct Line {
     client: Client,
     room: i64,
+    codec: Codec,
+    /// The note of both streams, by which [watching](crate::watching) finds the sound of a
+    /// picture: nobody else has it.
+    note: String,
     turn: Mutex<Turn>,
 }
 
@@ -45,6 +49,8 @@ struct Turn {
     over: bool,
     /// Begins with the first picture, so that the others are told only when there is one.
     outgoing: Option<Outgoing>,
+    /// Begins with the first sound.
+    sound: Option<Outgoing>,
     /// Captures are counted from 1.
     current: u64,
     shown: Request,
@@ -83,6 +89,7 @@ impl Turn {
         self.over = true;
         self.next = None;
         self.outgoing = None;
+        self.sound = None;
     }
 }
 
@@ -129,7 +136,7 @@ impl Sink {
         }
     }
 
-    /// Sends one access unit, in the order of the stream. The time is on a 90 kHz clock.
+    /// Sends one picture, in the order of the stream. The time is on a 90 kHz clock.
     pub fn packet(&self, time: u64, data: &[u8]) {
         // Held while sending, so that nothing comes after the end.
         let mut turn = self.line.turn();
@@ -146,7 +153,8 @@ impl Sink {
         }
         let (time, needs) = (turn.time(time), turn.needs);
         let begin = || {
-            let outgoing = self.line.client.stream().start(self.line.room);
+            let Line { client, room, codec, note, .. } = &*self.line;
+            let outgoing = client.stream().start(*room, Content::Picture(*codec), note.clone());
             outgoing.needs(needs);
             outgoing
         };
@@ -183,7 +191,7 @@ impl Showing {
     pub fn start(
         client: &Client,
         room: i64,
-        start: Start,
+        (start, codec): (Start, Codec),
         sound: Option<Sound>,
         request: Request,
         sounds: Sounds,
@@ -191,6 +199,7 @@ impl Showing {
         let turn = Turn {
             over: false,
             outgoing: None,
+            sound: None,
             current: 1,
             shown: request,
             needs: Needs::default(),
@@ -199,7 +208,8 @@ impl Showing {
             offset: 0,
             last: 0,
         };
-        let line = Arc::new(Line { client: client.clone(), room, turn: Mutex::new(turn) });
+        let note = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string();
+        let line = Arc::new(Line { client: client.clone(), room, codec, note, turn: Mutex::new(turn) });
         let ((wishes, inbox), (wanted, heard)) = (channel(), channel());
         let _ = wanted.send(sounds);
         let new = Self { room, line: line.clone(), wishes: wishes.clone(), sounds: wanted };
@@ -328,8 +338,11 @@ fn run(
 fn hear(line: &Arc<Line>, sound: Sound, wanted: &Receiver<Sounds>) {
     let (to, told) = (line.clone(), line.clone());
     let on_samples = move |samples: &[f32]| {
-        if let Some(outgoing) = &to.turn().outgoing {
-            outgoing.sound(samples);
+        let mut turn = to.turn();
+        // It comes after the picture.
+        if turn.outgoing.is_some() {
+            let begin = || to.client.stream().start(to.room, Content::Sound, to.note.clone());
+            turn.sound.get_or_insert_with(begin).sound(samples);
         }
     };
     let on_failed = move |sound: &Listen, e: String| {
@@ -363,7 +376,7 @@ mod tests {
     }
 
     fn show(desk: &Desk, start: Start, sound: Option<Sound>, source: &str, sounds: Sounds) -> Showing {
-        Showing::start(&desk.client, ROOM, start, sound, request(source), sounds)
+        Showing::start(&desk.client, ROOM, (start, Codec::H264), sound, request(source), sounds)
     }
 
     // ---- with an encoder ----
@@ -506,8 +519,10 @@ mod tests {
 
         let showing = show(&desk, slow, Some(LOUD), "screen", program("1"));
         go.send(()).unwrap();
-        let feed = desk.feed();
-        let got = Got::from(&feed);
+        let (_, note, feed) = desk.started();
+        let (content, same, heard) = desk.started();
+        assert!(content == Content::Sound && same == note);
+        let got = Got::from(&heard);
         until(|| got.sound() > 0);
         // Another program at any time, without another capture of the picture.
         showing.change(showing.shown(), program("2"));

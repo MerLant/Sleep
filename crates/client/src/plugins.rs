@@ -5,15 +5,19 @@ use std::sync::Arc;
 
 use sleep_media_audio::Extension;
 use sleep_media_audio::graph::Graph;
+use sleep_plugin::stream::Content;
 use sleep_plugin::ui::View;
 use sleep_plugin::{Action, sound, state, stream};
 use sleep_plugin_host::host::{Event, Host};
 use sleep_plugin_host::loader::{Plugin, loaded};
 use sleep_plugin_host::nodes;
-use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, User, UserId};
+use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, TrackSpec, User, UserId, VoiceState};
 
 use crate::backend::{Order, Update};
 use crate::client::Client;
+use crate::codecs;
+use crate::model::Model;
+use crate::voice::own_tracks;
 
 /// What the user looks at, which only the program knows. A program without a window has
 /// nothing to say here.
@@ -31,21 +35,48 @@ struct Running {
     host: Host,
 }
 
+/// What a plugin sends to the others.
+struct Streaming {
+    plugin: &'static str,
+    /// Of the stream.
+    id: u64,
+    spec: TrackSpec,
+}
+
 /// Somebody's stream that a plugin gets.
 struct Receiving {
     plugin: &'static str,
     /// Of the stream.
     id: u64,
     user: UserId,
+    stream: u64,
+}
+
+/// What this person streams. The number of a stream is the name of its track.
+fn streams(state: &VoiceState) -> Vec<state::Stream> {
+    let stream = |t: &TrackSpec| {
+        let content = codecs::for_plugin(t.codec).map_or(Content::Sound, Content::Picture);
+        Some(state::Stream { number: t.name.parse().ok()?, content, note: t.note.clone() })
+    };
+    let mut streams: Vec<_> = state.tracks.iter().filter(|t| t.on_request).filter_map(stream).collect();
+    streams.sort_by_key(|s| s.number);
+    streams
+}
+
+/// Whether this user has this stream in the room we are in.
+fn can_receive(model: &Model, user: UserId, stream: u64) -> bool {
+    model.voice.get(&user).is_some_and(|v| streams(v).iter().any(|s| s.number == stream) && model.in_room(v.channel_id))
 }
 
 #[derive(Default)]
 pub struct Plugins {
     /// In the order in which they were switched on.
     running: Vec<Running>,
-    /// The one that shows something to the others, and the id of its stream.
-    streaming: Option<(&'static str, u64)>,
-    receiving: Option<Receiving>,
+    streaming: Vec<Streaming>,
+    /// How many there have been: no number is used again.
+    streamed: u64,
+    /// Every stream is there once.
+    receiving: Vec<Receiving>,
     /// Those of the open topic, as plugins get them.
     messages: Option<(ChannelId, Arc<[state::Message]>)>,
 }
@@ -68,7 +99,7 @@ impl Plugins {
 
     /// Whether the others get something from a plugin.
     pub fn streaming(&self) -> bool {
-        self.streaming.is_some()
+        !self.streaming.is_empty()
     }
 
     /// To be called when the window is drawn.
@@ -79,7 +110,8 @@ impl Plugins {
     /// Drops what an update has made obsolete.
     pub(crate) fn forget(&mut self, update: &Update) {
         if matches!(update, Update::Voice(_) | Update::SignedOut(_)) {
-            (self.streaming, self.receiving) = (None, None);
+            self.streaming.clear();
+            self.receiving.clear();
         }
         let anew = matches!(update, Update::SignedOut(_) | Update::Server(ServerEvent::Ready { .. }));
         self.messages.take_if(|(topic, _)| anew || update.messages_of() == Some(*topic));
@@ -111,34 +143,31 @@ impl Client {
 
     /// Only the plugins have the buttons that stop them.
     fn stop_orphaned_streams(&mut self) {
-        if self.plugins.streaming.is_some_and(|(folder, _)| self.plugins.host(folder).is_none()) {
-            self.stop_streaming();
-        }
-        if self.plugins.receiving.as_ref().is_some_and(|r| self.plugins.host(r.plugin).is_none()) {
-            self.stop_receiving();
-        }
+        let hosts: Vec<_> = self.plugins.hosts().map(|(folder, _)| folder).collect();
+        self.stop_streaming(|s| !hosts.contains(&s.plugin));
+        self.stop_receiving(|r| !hosts.contains(&r.plugin));
     }
 
-    fn stop_receiving(&mut self) {
-        self.plugins.receiving = None;
-        self.backend.send(Order::Receive(None));
-    }
-
-    /// Whether this user streams something in the room we are in.
-    fn can_receive(&self, user: UserId) -> bool {
-        self.model.voice.get(&user).is_some_and(|v| v.sharing && self.model.in_room(v.channel_id))
+    fn stop_receiving(&mut self, which: impl FnMut(&mut Receiving) -> bool) {
+        for Receiving { user, stream, .. } in self.plugins.receiving.extract_if(.., which) {
+            self.backend.send(Order::Receive { user, name: stream.to_string(), sink: None });
+        }
     }
 
     /// They or we have left, or they have stopped.
     pub(crate) fn stop_obsolete_receiving(&mut self) {
-        if self.plugins.receiving.as_ref().is_some_and(|r| !self.can_receive(r.user)) {
-            self.stop_receiving();
+        let model = &self.model;
+        for Receiving { user, stream, .. } in
+            self.plugins.receiving.extract_if(.., |r| !can_receive(model, r.user, r.stream))
+        {
+            self.backend.send(Order::Receive { user, name: stream.to_string(), sink: None });
         }
     }
 
-    fn stop_streaming(&mut self) {
-        self.plugins.streaming = None;
-        self.backend.send(Order::Stream(None));
+    fn stop_streaming(&mut self, which: impl FnMut(&mut Streaming) -> bool) {
+        for Streaming { spec, .. } in self.plugins.streaming.extract_if(.., which) {
+            self.backend.send(Order::Stream { spec, feed: None });
+        }
     }
 
     pub(crate) fn plugin_event(&mut self, folder: &'static str, event: Event) -> Option<Update> {
@@ -166,30 +195,41 @@ impl Client {
         match action {
             Action::Ui(action) => return Some(Update::PluginUi(&plugin.folder, action)),
             Action::Sound(action) => self.sound_action(plugin, action),
-            Action::Stream(stream::Action::Start { room, feed }) => {
+            Action::Stream(stream::Action::Start { room, content, note, feed }) => {
+                let number = self.plugins.streamed + 1;
+                let codec = match content {
+                    Content::Picture(codec) => codecs::of_plugin(codec),
+                    Content::Sound => sleep_protocol::Codec::Opus,
+                };
+                let spec = TrackSpec { name: number.to_string(), codec, on_request: true, note };
+                let others = self.plugins.streaming.iter().map(|s| s.spec.clone());
+                let fits = TrackSpec::all_valid(&own_tracks(others.chain([spec.clone()])));
                 // The room it was meant for. Otherwise it ends here, as `feed` is dropped.
-                if self.model.room.is_some_and(|r| r.connected && r.channel.0 == room) {
-                    self.plugins.streaming = Some((&plugin.folder, feed.id()));
-                    self.backend.send(Order::Stream(Some(feed)));
+                if fits && self.model.room.is_some_and(|r| r.connected && r.channel.0 == room) {
+                    self.plugins.streamed = number;
+                    self.plugins.streaming.push(Streaming {
+                        plugin: &plugin.folder,
+                        id: feed.id(),
+                        spec: spec.clone(),
+                    });
+                    self.backend.send(Order::Stream { spec, feed: Some(feed) });
                 }
             }
             Action::Stream(stream::Action::End(id)) => {
-                if self.plugins.streaming == Some((&plugin.folder, id)) {
-                    self.stop_streaming();
-                }
+                self.stop_streaming(|s| (s.plugin, s.id) == (&plugin.folder, id));
             }
-            Action::Stream(stream::Action::Receive { user, sink }) => {
+            Action::Stream(stream::Action::Receive { user, stream, sink }) => {
                 // Otherwise it ends here, as `sink` is dropped.
                 let user = UserId(user);
-                if self.model.room.is_some_and(|r| r.connected) && self.can_receive(user) {
-                    self.plugins.receiving = Some(Receiving { plugin: &plugin.folder, id: sink.id(), user });
-                    self.backend.send(Order::Receive(Some((user, sink))));
+                if self.model.room.is_some_and(|r| r.connected) && can_receive(&self.model, user, stream) {
+                    let receiving = &mut self.plugins.receiving;
+                    receiving.retain(|r| (r.user, r.stream) != (user, stream));
+                    receiving.push(Receiving { plugin: &plugin.folder, id: sink.id(), user, stream });
+                    self.backend.send(Order::Receive { user, name: stream.to_string(), sink: Some(sink) });
                 }
             }
             Action::Stream(stream::Action::Leave(id)) => {
-                if self.plugins.receiving.as_ref().is_some_and(|r| (r.plugin, r.id) == (&plugin.folder, id)) {
-                    self.stop_receiving();
-                }
+                self.stop_receiving(|r| (r.plugin, r.id) == (&plugin.folder, id));
             }
         }
         None
@@ -241,7 +281,7 @@ impl Client {
         let mut all = std::mem::take(&mut self.plugins.running);
         for Running { plugin, host, .. } in &mut all {
             let page = seen.page.as_ref().filter(|(by, _)| *by == plugin.folder).map(|(_, id)| id.clone());
-            let streaming = self.plugins.streaming.is_some_and(|(by, _)| by == plugin.folder);
+            let streaming = self.plugins.streaming.iter().any(|s| s.plugin == plugin.folder);
             let nodes = self.own_nodes(&plugin.folder);
             host.tell(state::State { page, streaming, nodes, ..everything.clone() });
         }
@@ -290,7 +330,7 @@ impl Client {
                 speaking: model.speaking.contains(&user.id),
                 muted: v.muted,
                 deafened: v.deafened,
-                sharing: v.sharing,
+                streams: streams(v),
             }),
         };
         state::State {
@@ -305,7 +345,7 @@ impl Client {
             deafened: model.deafened,
             topic: seen.topic.map(|c| c.0),
             messages,
-            watching: self.plugins.receiving.as_ref().map(|r| r.user.0),
+            receiving: self.plugins.receiving.iter().map(|r| (r.user.0, r.stream)).collect(),
             stage: seen.stage,
             page: None,
             streaming: false,
@@ -330,6 +370,10 @@ mod tests {
     use crate::backend::Incoming;
     use crate::settings::Settings;
     use crate::storage::Fixed;
+
+    fn sound(name: &str, note: &str) -> TrackSpec {
+        TrackSpec { name: name.into(), codec: Codec::Opus, on_request: true, note: note.into() }
+    }
 
     struct Nothing;
     impl Node for Nothing {
@@ -366,7 +410,8 @@ mod tests {
         fn input(&mut self, id: &str, _: Input) {
             match id {
                 "volume" => self.0.sound().configure("test_pad", "volume", 70.0),
-                "stream" => self.1 = Some(self.0.stream().start(2)),
+                "stream" => self.1 = Some(self.0.stream().start(2, Content::Sound, "")),
+                "wordy" => self.1 = Some(self.0.stream().start(2, Content::Sound, "x".repeat(2000))),
                 "end" => self.1 = None,
                 "notify" => self.0.ui().notify("привет"),
                 _ => panic!("expected in this test"),
@@ -461,6 +506,10 @@ mod tests {
         assert!(!c.plugins.streaming());
         c.update(Update::Voice(Some(ChannelId(2))).into());
         c.update(Update::VoiceConnected.into());
+        input(c, "wordy");
+        input(c, "notify");
+        until(c, u, &seen, |_, left| notified(left)).await;
+        assert!(!c.plugins.streaming());
         input(c, "stream");
         until(c, u, &seen, |c, _| label(c).ends_with("true")).await;
         input(c, "end");
@@ -479,7 +528,7 @@ mod tests {
     struct Watches(Api, Option<stream::Incoming>);
     impl Draws for Watches {
         fn view(&mut self) -> Vec<Part> {
-            let watching = self.0.state().watching;
+            let watching = self.0.state().receiving.first().map(|(user, _)| *user);
             // The backend is in no room, so there every stream is over at once.
             let over = watching.is_none() && self.1.as_ref().is_some_and(stream::Incoming::is_over);
             vec![Part::stage(text(format!("{watching:?} {over}")))]
@@ -488,7 +537,7 @@ mod tests {
             self.1 = None;
             if let Ok(user) = id.parse() {
                 let client = self.0.clone();
-                self.1 = Some(self.0.stream().receive(user, move |_| client.ui().redraw()));
+                self.1 = Some(self.0.stream().receive(user, 1, move |_| client.ui().redraw()));
             }
         }
     }
@@ -509,8 +558,9 @@ mod tests {
             voice: vec![],
         };
         c.update(Update::Server(ready).into());
-        let shares = |user_id, sharing| {
-            let state = VoiceState { user_id, channel_id: room, muted: false, deafened: false, sharing };
+        let shares = |user_id, sharing: bool| {
+            let tracks = own_tracks(sharing.then(|| sound("1", "")).into_iter());
+            let state = VoiceState { user_id, channel_id: room, muted: false, deafened: false, tracks };
             Incoming::from(Update::Server(ServerEvent::VoiceUpdated { state }))
         };
         c.update(Update::Voice(Some(room)).into());
@@ -528,21 +578,31 @@ mod tests {
         c.update(shares(bob, true));
         until(c, u, &seen, |c, _| shown(c) == "Some(1) false").await;
         c.update(shares(bob, false));
-        assert!(c.plugins.receiving.is_some());
+        assert!(!c.plugins.receiving.is_empty());
         // They stop.
         c.update(shares(ann, false));
-        assert!(c.plugins.receiving.is_none());
+        assert!(c.plugins.receiving.is_empty());
 
         // The plugin leaves, or is switched off.
         c.update(shares(ann, true));
         input(c, "1");
-        until(c, u, &seen, |c, _| c.plugins.receiving.is_some()).await;
+        until(c, u, &seen, |c, _| !c.plugins.receiving.is_empty()).await;
         input(c, "nobody");
-        until(c, u, &seen, |c, _| c.plugins.receiving.is_none()).await;
+        until(c, u, &seen, |c, _| c.plugins.receiving.is_empty()).await;
         input(c, "1");
-        until(c, u, &seen, |c, _| c.plugins.receiving.is_some()).await;
+        until(c, u, &seen, |c, _| !c.plugins.receiving.is_empty()).await;
         c.switch_off("test");
-        assert!(c.plugins.receiving.is_none() && c.plugins.stage().is_none());
+        assert!(c.plugins.receiving.is_empty() && c.plugins.stage().is_none());
+    }
+
+    #[test]
+    fn plugins_see_what_a_stream_is() {
+        let picture = TrackSpec { codec: Codec::Av1, ..sound("3", "b") };
+        let tracks = own_tracks([sound("12", "a"), picture].into_iter());
+        let state = VoiceState { user_id: UserId(1), channel_id: ChannelId(1), muted: false, deafened: false, tracks };
+        let expected = [(3, Content::Picture(stream::Codec::Av1), "b"), (12, Content::Sound, "a")];
+        let expected = expected.map(|(number, content, note)| state::Stream { number, content, note: note.into() });
+        assert_eq!(streams(&state), expected);
     }
 
     #[test]

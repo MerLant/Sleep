@@ -1,4 +1,4 @@
-//! Debug builds only: `SLEEP_SCRIPT="join,click:Смотреть экран,settings"` performs UI actions
+//! Debug builds only: `SLEEP_SCRIPT="join,click:Смотреть стрим,settings"` performs UI actions
 //! one after another, through the handlers buttons use. They are two seconds apart, or
 //! `SLEEP_SCRIPT_PAUSE` milliseconds.
 

@@ -2,7 +2,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -95,7 +95,7 @@ impl Default for Gains {
 pub enum AudioEvent {
     /// An Opus packet of the voice to send; `time` is on the 48 kHz media clock.
     Packet { time: u64, data: Arc<[u8]> },
-    /// One of the clips that go beside the voice, on the same clock.
+    /// What goes beside the voice, on the same clock.
     Sounds { time: u64, data: Arc<[u8]> },
     /// `None` is the local user.
     Speaking { source: Option<i64>, speaking: bool },
@@ -112,9 +112,9 @@ enum Control {
     Packet { source: i64, time: u64, data: Arc<[u8]> },
     Sounds { source: i64, time: u64, data: Arc<[u8]> },
     Remove(i64),
-    Stream { time: u64, data: Arc<[u8]> },
-    StreamGain(f32),
-    StreamStop,
+    Stream { id: u64, time: u64, data: Arc<[u8]> },
+    StreamGain(u64, f32),
+    StreamStop(u64),
     Message { id: String, message: Box<dyn Any + Send> },
     Stop,
 }
@@ -150,14 +150,15 @@ impl AudioEngine {
         let _ = self.control.send(Control::Packet { source, time, data });
     }
 
-    /// Queues a received Opus packet of a clip that somebody plays.
+    /// Queues a received Opus packet of what somebody plays beside their voice.
     pub fn play_sounds(&self, source: i64, time: u64, data: Arc<[u8]>) {
         let _ = self.control.send(Control::Sounds { source, time, data });
     }
 
-    /// For the sound of a stream. There is one at a time: drop the old one first.
+    /// For the sound of one more stream.
     pub fn stream(&self) -> StreamPlayer {
-        StreamPlayer(self.control.clone())
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        StreamPlayer { id: NEXT.fetch_add(1, Ordering::Relaxed), control: self.control.clone() }
     }
 
     pub fn nodes(&self) -> Nodes {
@@ -182,24 +183,27 @@ impl Nodes {
 }
 
 /// Plays the sound of somebody's stream, until it is dropped.
-pub struct StreamPlayer(mpsc::Sender<Control>);
+pub struct StreamPlayer {
+    id: u64,
+    control: mpsc::Sender<Control>,
+}
 
 impl StreamPlayer {
     /// Queues a received Opus packet.
     pub fn play(&self, time: u64, data: Arc<[u8]>) {
-        let _ = self.0.send(Control::Stream { time, data });
+        let _ = self.control.send(Control::Stream { id: self.id, time, data });
     }
 
     /// Changes how loud it is, 1 at first. May be called from any thread.
     pub fn gain(&self) -> impl Fn(f32) + Send + 'static {
-        let control = self.0.clone();
-        move |gain| drop(control.send(Control::StreamGain(gain)))
+        let (id, control) = (self.id, self.control.clone());
+        move |gain| drop(control.send(Control::StreamGain(id, gain)))
     }
 }
 
 impl Drop for StreamPlayer {
     fn drop(&mut self) {
-        let _ = self.0.send(Control::StreamStop);
+        let _ = self.control.send(Control::StreamStop(self.id));
     }
 }
 
@@ -251,7 +255,7 @@ struct Uplink {
     /// What nodes put beside the voice.
     sounds: Outgoing,
     pipeline: Pipeline,
-    /// Open while somebody speaks, and while a clip sounds.
+    /// Open while somebody speaks, and while a node plays something.
     holds: [Hold; 2],
     /// What the user hears of their own nodes.
     monitor: Monitor,
@@ -307,7 +311,7 @@ impl Uplink {
         } else {
             self.echo = None;
         }
-        // Not with every change, or a clip would end when the user moves a slider.
+        // Not with every change, or a sound would end when the user moves a slider.
         if settings.muted && !self.muted {
             self.pipeline.stop();
             self.monitor = Monitor::default();
@@ -338,7 +342,7 @@ impl Uplink {
             levels.into_iter().for_each(|(at, peak)| self.meter.level(at, peak));
         }
         self.voice.push(voice, speaks);
-        // Several clips at once may be too loud together.
+        // Several sounds at once may be too loud together.
         self.sounds.push(&sounds.map(soft_clip), sounding);
         if self.voice.frame.len() < FRAME {
             return;
@@ -482,7 +486,7 @@ impl Part {
     }
 }
 
-/// One remote participant: the voice, and the clips beside it.
+/// One remote participant: the voice, and the sounds beside it.
 struct Voice {
     voice: Part,
     sounds: Part,
@@ -529,15 +533,43 @@ struct Devices {
     failed: Arc<AtomicBool>,
 }
 
+/// The sound of somebody's stream.
+struct Stream {
+    /// From the first packet on.
+    playback: Option<Playback<2>>,
+    gain: f32,
+    fader: Fader,
+}
+
+impl Stream {
+    fn new() -> Self {
+        Self { playback: None, gain: 1.0, fader: Fader::default() }
+    }
+
+    fn push(&mut self, time: u64, data: Arc<[u8]>) {
+        if self.playback.is_none() {
+            self.playback = Playback::new().inspect_err(|e| warn!("{e}")).ok();
+        }
+        if let Some(playback) = &mut self.playback {
+            playback.jitter.push(time, data);
+        }
+    }
+
+    fn mix_into(&mut self, mix: &mut [[f32; CHUNK]; 2]) {
+        let Some(playback) = &mut self.playback else { return };
+        let factor = self.fader.next(self.gain);
+        for (mix, side) in mix.iter_mut().zip(playback.next()) {
+            mix.iter_mut().zip(side).enumerate().for_each(|(i, (m, s))| *m += s * factor(i));
+        }
+    }
+}
+
 struct Worker {
     settings: Settings,
     emit: Box<dyn FnMut(AudioEvent) + Send>,
     uplink: Uplink,
     voices: HashMap<i64, Voice>,
-    /// The sound of somebody's stream.
-    stream: Option<Playback<2>>,
-    stream_gain: f32,
-    stream_fader: Fader,
+    streams: HashMap<u64, Stream>,
     monitor_fader: Fader,
     /// While somebody looks at the nodes.
     delays: Option<Delays>,
@@ -557,9 +589,7 @@ impl Worker {
             emit,
             uplink,
             voices: HashMap::new(),
-            stream: None,
-            stream_gain: 1.0,
-            stream_fader: Fader::default(),
+            streams: HashMap::new(),
             monitor_fader: Fader::default(),
             delays,
             meter: Meter::new(Track::Voices),
@@ -682,16 +712,9 @@ impl Worker {
             Control::Remove(source) => {
                 self.voices.remove(&source);
             }
-            Control::Stream { time, data } => {
-                if self.stream.is_none() {
-                    self.stream = Playback::new().inspect_err(|e| warn!("{e}")).ok();
-                }
-                if let Some(stream) = &mut self.stream {
-                    stream.jitter.push(time, data);
-                }
-            }
-            Control::StreamGain(gain) => self.stream_gain = gain,
-            Control::StreamStop => (self.stream, self.stream_gain) = (None, 1.0),
+            Control::Stream { id, time, data } => self.streams.entry(id).or_insert_with(Stream::new).push(time, data),
+            Control::StreamGain(id, gain) => self.streams.entry(id).or_insert_with(Stream::new).gain = gain,
+            Control::StreamStop(id) => drop(self.streams.remove(&id)),
             Control::Message { id, message } => {
                 if !self.settings.muted {
                     self.uplink.pipeline.message(&id, message);
@@ -833,11 +856,11 @@ impl Worker {
             let mut checked = [0.0; CHUNK];
             self.uplink.own.mix(&mut checked);
             // Taken in any case, so that nothing piles up.
-            let stream = self.stream.as_mut().map_or([[0.0; CHUNK]; 2], Playback::next);
-            let factor = self.stream_fader.next(self.stream_gain);
-            let sides = stream.map(|side| -> [f32; CHUNK] {
+            let mut streams = [[0.0; CHUNK]; 2];
+            self.streams.values_mut().for_each(|s| s.mix_into(&mut streams));
+            let sides = streams.map(|side| -> [f32; CHUNK] {
                 std::array::from_fn(|i| {
-                    let others = if self.settings.deafened { 0.0 } else { mix[i] + side[i] * factor(i) };
+                    let others = if self.settings.deafened { 0.0 } else { mix[i] + side[i] };
                     soft_clip(others + checked[i])
                 })
             });
@@ -860,7 +883,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ScreenEncoder;
+    use crate::StreamEncoder;
     use crate::testing::{BEEPER, beeper, slot};
 
     #[test]
@@ -924,7 +947,7 @@ mod tests {
     /// Left and right carry different tones: they must neither mix nor swap.
     #[test]
     fn the_sound_of_a_screen_stays_stereo() {
-        let mut encoder = ScreenEncoder::new().unwrap();
+        let mut encoder = StreamEncoder::new().unwrap();
         let mut playback = Playback::<2>::new().unwrap();
         let start = Instant::now();
         let mut heard = [vec![], vec![]];
@@ -949,6 +972,52 @@ mod tests {
                 body.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32 * 48_000.0 / body.len() as f32;
             assert!((rms - 0.212).abs() < 0.02 && (hz - expected).abs() < 20.0, "{rms} at {hz} Hz");
         }
+    }
+
+    #[test]
+    fn streams_sound_together_each_with_its_own_volume() {
+        let (control, inbox) = mpsc::channel();
+        let players = [7, 8].map(|id| StreamPlayer { id, control: control.clone() });
+        let settings = Settings { graph: Graph::plain(), ..Settings::default() };
+        let mut worker = Worker::new(settings.clone(), Uplink::new(&settings).unwrap(), Box::new(|_| {}));
+        // One is on the left, the other one on the right.
+        let packets = [0, 1].map(|side| {
+            let tone = |i: usize| (i as f32 * 400.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.3;
+            let samples: Vec<_> =
+                (0..100 * FRAME).flat_map(|i| [0, 1].map(|s| if s == side { tone(i) } else { 0.0 })).collect();
+            let mut packets = vec![];
+            StreamEncoder::new().unwrap().push(&samples, Instant::now(), |time, data| packets.push((time, data)));
+            packets
+        });
+        // How loud both sides are, without the first moments.
+        let heard = |worker: &mut Worker, players: &[Option<&StreamPlayer>; 2], range: std::ops::Range<usize>| {
+            let (mut power, settled) = ([0.0; 2], range.start + 25);
+            for n in range {
+                for (player, packets) in players.iter().zip(&packets) {
+                    let (time, data) = packets[n].clone();
+                    player.inspect(|p| p.play(time, data));
+                }
+                inbox.try_iter().for_each(|c| assert!(!worker.control(c)));
+                for _ in 0..2 {
+                    let mut mix = [[0.0; CHUNK]; 2];
+                    worker.streams.values_mut().for_each(|s| s.mix_into(&mut mix));
+                    if n >= settled {
+                        power.iter_mut().zip(mix).for_each(|(p, side)| *p += side.iter().map(|s| s * s).sum::<f32>());
+                    }
+                }
+            }
+            power.map(|p: f32| (p / (25 * FRAME) as f32).sqrt())
+        };
+        players[1].gain()(0.5);
+        let [first, second] = players;
+        let [left, right] = heard(&mut worker, &[Some(&first), Some(&second)], 0..50);
+        assert!((left - 0.212).abs() < 0.03 && (right - 0.106).abs() < 0.03, "{left} and {right}");
+        drop(first);
+        let [left, right] = heard(&mut worker, &[None, Some(&second)], 50..100);
+        assert!(left < 0.01 && (right - 0.106).abs() < 0.03, "{left} and {right}");
+        drop(second);
+        inbox.try_iter().for_each(|c| assert!(!worker.control(c)));
+        assert!(worker.streams.is_empty());
     }
 
     #[test]
@@ -1057,7 +1126,7 @@ mod tests {
     }
 
     /// The gate is closed, and the microphone is noisy: others must hear the
-    /// clip and only the clip.
+    /// sound and only the sound.
     #[test]
     fn a_sound_is_sent_without_speech_and_without_microphone_noise() {
         let mut uplink = beeping(1.0, "0-100");

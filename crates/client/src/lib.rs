@@ -21,6 +21,7 @@
 
 pub mod backend;
 mod client;
+mod codecs;
 pub mod model;
 mod plugins;
 pub mod settings;
