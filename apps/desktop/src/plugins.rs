@@ -18,10 +18,6 @@ use sleep_plugin::PLUGIN_FILE;
 use sleep_plugin_host::loader;
 use sleep_plugin_package::{Manifest, Package};
 
-/// What to do without a video plugin. Which one works on this system is not for the
-/// client to know.
-pub const INSTALL_VIDEO: &str = "Перетащите файл плагина в это окно. Какой подходит вашей системе, написано в README";
-
 pub fn directory() -> Result<PathBuf> {
     Ok(dirs::config_dir().context("no config directory")?.join("sleep").join("plugins"))
 }

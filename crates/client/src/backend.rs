@@ -9,15 +9,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::Mutex;
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::{AudioEngine, Check, Meters};
+use sleep_media_audio::{AudioEngine, Check, Meters, Settings};
 use sleep_media_core::{PeerEvent, local_ip_towards};
-use sleep_plugin::stream::Feed;
+use sleep_plugin::stream::{Feed, Sink};
 use sleep_plugin::ui;
 use sleep_plugin_host::host;
-use sleep_plugin_host::viewer::{Picture, Shown, Viewer};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::AbortHandle;
@@ -25,7 +23,6 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::settings::Sound;
 use crate::storage::Storage;
 use crate::voice::{Voice, alone};
 
@@ -74,9 +71,9 @@ pub(crate) enum Order {
     Typing(ChannelId),
     /// What a plugin shows to the room, in place of what has been shown before.
     Stream(Option<Feed>),
-    /// The viewer is part of the window, if that can show it.
-    Watch(Option<(UserId, Viewer)>),
-    Sound(Box<Sound>),
+    /// A plugin wants what this user streams, in place of what has been received before.
+    Receive(Option<(UserId, Sink)>),
+    Sound(Box<Settings>),
     /// From a plugin to its node for the microphone.
     Message {
         node: String,
@@ -110,16 +107,6 @@ pub enum Update {
         inputs: Vec<String>,
         outputs: Vec<String>,
     },
-    /// This user's screen is no longer shown, and why, if the user should know. Does not
-    /// come when we leave the room.
-    WatchEnded {
-        user: UserId,
-        reason: Option<String>,
-    },
-    /// A new picture is waiting in the [`Screen`].
-    Picture,
-    /// The view shows this user's screen, in this size.
-    Drawn(UserId, (u32, u32)),
     Invite(String),
     Notice(String),
     /// Of the nodes, while the user looks at them.
@@ -167,17 +154,6 @@ impl Update {
     }
 }
 
-/// The newest picture of a viewer that does not draw by itself. The UI takes it;
-/// older ones are dropped.
-#[derive(Clone, Default)]
-pub struct Screen(Arc<Mutex<Option<Picture>>>);
-
-impl Screen {
-    pub fn take(&self) -> Option<Picture> {
-        self.0.lock().take()
-    }
-}
-
 pub(crate) struct Backend {
     orders: UnboundedSender<Order>,
     updates: UnboundedSender<Incoming>,
@@ -187,7 +163,7 @@ impl Backend {
     /// Signs in to this server if the storage has a token for it.
     pub fn start(
         server: String,
-        sound: Sound,
+        sound: Settings,
         storage: Arc<dyn Storage>,
     ) -> Result<(Self, UnboundedReceiver<Incoming>)> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
@@ -217,22 +193,6 @@ impl Backend {
     pub fn on_plugin(&self, plugin: &'static str) -> impl FnMut(host::Event) + Send + 'static {
         let updates = self.updates.clone();
         move |event| drop(updates.send(Incoming(Event::Plugin(plugin, event))))
-    }
-
-    /// Passes on what a viewer of this user's screen reports. Pictures are left in
-    /// `screen`.
-    pub fn on_shown(&self, user: UserId, screen: Screen) -> impl FnMut(Shown) + Send + 'static {
-        let updates = self.updates.clone();
-        move |shown| {
-            let update = match shown {
-                // Notify only when the UI has taken the previous picture.
-                Shown::Picture(picture) => screen.0.lock().replace(picture).is_none().then_some(Update::Picture),
-                Shown::Drawn { width, height } => Some(Update::Drawn(user, (width, height))),
-            };
-            if let Some(update) = update {
-                let _ = updates.send(update.into());
-            }
-        }
     }
 }
 
@@ -354,7 +314,7 @@ struct Login {
 }
 
 struct Actor {
-    sound: Sound,
+    sound: Settings,
     storage: Arc<dyn Storage>,
     muted: bool,
     deafened: bool,
@@ -377,7 +337,7 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(sound: Sound, storage: Arc<dyn Storage>, updates: UnboundedSender<Incoming>) -> Self {
+    fn new(sound: Settings, storage: Arc<dyn Storage>, updates: UnboundedSender<Incoming>) -> Self {
         let (internal, inbox) = unbounded_channel();
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
         Self {
@@ -467,7 +427,7 @@ impl Actor {
             }
             Order::Typing(channel_id) => self.to_server(ClientCommand::Typing { channel_id }),
             Order::Stream(feed) => self.stream(feed),
-            Order::Watch(viewer) => self.watch(viewer),
+            Order::Receive(from) => self.receive(from),
             Order::Sound(sound) => {
                 self.sound = *sound;
                 self.apply_audio();
@@ -659,6 +619,11 @@ impl Actor {
                 self.end_voice();
                 self.notice(format!("Голосовой канал закрыт: {reason}"));
             }
+            ServerEvent::WatchPaused { user_id, paused } => {
+                if let Some(v) = &self.voice {
+                    v.paused(user_id, paused);
+                }
+            }
             ServerEvent::VoiceOffer { .. } | ServerEvent::VoiceClosed { .. } => {}
             ServerEvent::Error { message } => self.notice(message),
             event => {
@@ -772,18 +737,15 @@ impl Actor {
         }
     }
 
-    fn audio_settings(&self) -> sleep_media_audio::Settings {
-        let Sound { engine, screens } = &self.sound;
-        let watched = self.voice.as_ref().and_then(Voice::watched);
+    fn audio_settings(&self) -> Settings {
         let me = self.login.as_ref().and_then(|l| l.me);
-        sleep_media_audio::Settings {
-            screen_gain: watched.and_then(|user| screens.get(&user)).copied().unwrap_or(1.0),
-            monitor_gain: me.and_then(|me| engine.gains.get(&me.0)).map_or(1.0, |g| g.sounds),
+        Settings {
+            monitor_gain: me.and_then(|me| self.sound.gains.get(&me.0)).map_or(1.0, |g| g.sounds),
             muted: self.muted || self.deafened,
             deafened: self.deafened,
             metered: self.metered,
             check: self.check,
-            ..engine.clone()
+            ..self.sound.clone()
         }
     }
 
@@ -814,17 +776,11 @@ impl Actor {
         }
     }
 
-    fn watch(&mut self, viewer: Option<(UserId, Viewer)>) {
+    fn receive(&mut self, from: Option<(UserId, Sink)>) {
         let Some(voice) = &mut self.voice else { return };
-        voice.stop_watching();
-        let error = viewer.and_then(|(user, viewer)| Some((user, voice.watch(user, viewer).err()?)));
-        let watched = voice.watched();
-        if let Some((user, e)) = error {
-            self.update(Update::WatchEnded { user, reason: Some(format!("{e:#}")) });
-        }
-        // Every screen has its own volume.
-        self.apply_audio();
-        self.to_server(ClientCommand::VoiceWatch { user_id: watched });
+        let user_id = from.as_ref().map(|(user, _)| *user);
+        voice.receive(from);
+        self.to_server(ClientCommand::VoiceWatch { user_id });
     }
 
     fn stream(&mut self, feed: Option<Feed>) {
@@ -928,7 +884,7 @@ mod tests {
     fn signing_out_discards_queued_and_late_replies() {
         let (updates, _rx) = unbounded_channel();
         let mut actor =
-            Actor::new(Sound::default(), Arc::new(Fixed { token: String::new(), files: "".into() }), updates);
+            Actor::new(Settings::default(), Arc::new(Fixed { token: String::new(), files: "".into() }), updates);
         let old = actor.internal.clone();
         assert!(old.send(Internal::Expired).is_ok());
         actor.sign_out_quietly();

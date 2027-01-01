@@ -1,4 +1,4 @@
-//! Debug builds only: `SLEEP_SCRIPT="join,watch,settings"` performs UI actions
+//! Debug builds only: `SLEEP_SCRIPT="join,click:Смотреть экран,settings"` performs UI actions
 //! one after another, through the handlers buttons use. They are two seconds apart, or
 //! `SLEEP_SCRIPT_PAUSE` milliseconds.
 
@@ -10,7 +10,6 @@ use gpui::{
     ScrollDelta, ScrollEvent, TouchPhase, Window,
 };
 use sleep_client::Command;
-use sleep_client::settings::Heard;
 use sleep_media_audio::Check;
 use sleep_media_audio::graph::Wire;
 use sleep_plugin::ui::{Input, View};
@@ -40,18 +39,10 @@ impl AppView {
             ("join", _) => {
                 let voice = self.client.model.channels.iter().find(|c| c.kind == ChannelKind::Voice).map(|c| c.id);
                 if let Some(id) = voice {
-                    self.join_voice(id, None);
+                    self.join_voice(id);
                 }
             }
             ("leave", _) => self.leave_voice(),
-            ("watch", _) => {
-                let sharer =
-                    self.client.model.voice.values().find(|v| v.sharing && Some(v.user_id) != self.client.model.me);
-                if let Some(user) = sharer.map(|v| v.user_id) {
-                    self.watch(user, window, cx);
-                }
-            }
-            ("unwatch", _) => self.stop_watching(cx),
             // Things of plugins: `click:Без звука` clicks the first one whose name begins
             // so, and `set:cursor=0` or `type:name=text` changes the one with this id.
             ("click", name) => {
@@ -76,12 +67,6 @@ impl AppView {
                 };
                 if let Some((owner, _)) = self.plugin_views().into_iter().find(|(_, view)| has(view)) {
                     self.view_input(&owner, id, input);
-                }
-            }
-            // Of the watched screen.
-            ("volume", percent) => {
-                if let (Some(user), Ok(percent)) = (self.watched(), percent.parse()) {
-                    self.set_volume(user, Heard::Screen, percent);
                 }
             }
             // All the volumes of the first of the others.
@@ -157,9 +142,12 @@ impl AppView {
             // For a window that nobody sees: it is not drawn, so a screenshot is no help.
             ("state", _) => {
                 let voice = self.client.model.room.map(|r| (r.channel.0, r.connected, self.client.plugins.streaming()));
-                let watching = self.watched().map(|u| u.0);
-                let moving = self.session.moving().map(|(room, watch)| (room.0, watch.map(|u| u.0)));
-                tracing::info!(?voice, ?watching, ?moving, picture = ?self.session.watching.as_ref().and_then(|w| w.size), "state");
+                let moving = self.session.moving().map(|room| room.0);
+                let mut stage = vec![];
+                if let Some((_, view)) = self.client.plugins.stage() {
+                    view.walk(&mut |v| stage.extend(v.label().map(str::to_owned)));
+                }
+                tracing::info!(?voice, ?moving, ?stage, "state");
             }
             // `key:escape` presses the key.
             ("key", key) => {

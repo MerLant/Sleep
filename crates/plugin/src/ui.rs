@@ -6,10 +6,14 @@
 //! client's GUI library, so it needs no rebuild when that changes, and cannot hold up the
 //! window.
 
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Client;
+use crate::events::Events;
 use crate::sound::{Control, Param};
 
 // ---- what a plugin asks for ----
@@ -22,6 +26,8 @@ pub enum Action {
     Notify(String),
     Open(String),
     Close,
+    ShowStage,
+    Join(i64),
     ChooseFiles { id: String, prompt: String },
 }
 
@@ -46,6 +52,16 @@ impl Ui<'_> {
     /// Closes the page, if it is one of the plugin's.
     pub fn close(&self) {
         self.0.ask(Action::Close);
+    }
+
+    /// Closes whatever page is open, so that the [stage](Place::Stage) is in sight.
+    pub fn show_stage(&self) {
+        self.0.ask(Action::ShowStage);
+    }
+
+    /// Goes to this room, as if the user had clicked on it: they may be asked first.
+    pub fn join(&self, room: i64) {
+        self.0.ask(Action::Join(room));
     }
 
     /// Lets the user choose files. They come as [`Input::Files`] with this id, unless
@@ -96,8 +112,12 @@ pub enum Place {
     /// A page of the plugin's own, in the middle of the window. [`Ui::open`]
     /// opens it. Let the view [grow](View::grow) to fill it.
     Page { id: String, title: String },
+    /// The middle of the window while no page is open, without a title. It stays when a page
+    /// covers it, and the user can hide the messages beside it. If several plugins have
+    /// something there, the one that was switched on last is seen.
+    Stage,
     /// Above the whole window; use [`View::at`]. Clicks beside the elements go
-    /// through. A screen that is watched may be drawn above it.
+    /// through. A [surface](Surface) may be drawn above it.
     Window,
 }
 
@@ -116,6 +136,8 @@ pub enum Region {
     Topic(i64),
     /// Somebody, wherever they are listed.
     Person(i64),
+    /// Somebody in a room, in the list of rooms.
+    Participant(i64),
     /// What opens with a click on somebody in the user's room.
     PersonMenu(i64),
     /// Messages and their field.
@@ -123,8 +145,6 @@ pub enum Region {
     Message(i64),
     /// The field for a new message.
     Field,
-    /// The bar below the watched screen.
-    Screen,
     Settings,
     /// The settings of a node.
     Node(String),
@@ -154,6 +174,10 @@ impl Part {
 
     pub fn page(id: impl Into<String>, title: impl Into<String>, view: View) -> Self {
         Self { place: Place::Page { id: id.into(), title: title.into() }, view }
+    }
+
+    pub fn stage(view: View) -> Self {
+        Self { place: Place::Stage, view }
     }
 
     pub fn window(view: View) -> Self {
@@ -187,6 +211,7 @@ pub enum What {
     /// The name of a Lucide icon.
     Icon(String),
     Image(Image),
+    Surface(Surface),
     Button {
         label: String,
         icon: Option<String>,
@@ -231,6 +256,88 @@ pub enum Image {
         height: u32,
         data: Arc<[u8]>,
     },
+}
+
+/// A moving picture that the plugin draws by itself. Keep it as long as it is the same one: a
+/// clone is, a new one is not.
+#[derive(Clone)]
+pub struct Surface(Arc<Mutex<Open>>);
+
+type Open = Box<dyn FnMut(bool, Pictures) -> Result<*mut c_void, String> + Send>;
+
+impl Surface {
+    /// `open` is called on the main thread when the surface is shown for the first time. If
+    /// the flag is set, it may return a view for the plugin to draw in, an `NSView` or an
+    /// `HWND`, new and of that thread. Otherwise, or if it returns null, the plugin sends
+    /// [`Pictures`]. It has to be able to do that: if the window cannot take the view, `open` is
+    /// called again, without the flag, and replaces what was before.
+    ///
+    /// The client puts the view into its window, and from then on decides about its place and
+    /// size. The plugin fits the picture into it, keeps its proportions, and leaves the rest
+    /// black. The view has to exist until `open` is dropped or called again, so keep it there.
+    /// That may happen on any thread.
+    pub fn new(mut open: impl FnMut(bool, Pictures) -> Result<*mut c_void, String> + Send + 'static) -> Self {
+        // This is compiled into the plugin, and only there its panics can be caught.
+        let open = move |native, pictures| {
+            let opened = catch_unwind(AssertUnwindSafe(|| open(native, pictures)));
+            opened.unwrap_or_else(|_| Err("паника в плагине".into()))
+        };
+        Self(Arc::new(Mutex::new(Box::new(open))))
+    }
+
+    /// For the client, on the main thread. Without a view, the plugin sends pictures.
+    pub fn open(&self, native: bool, pictures: Pictures) -> Result<Option<NonNull<c_void>>, String> {
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        open(native, pictures).map(|view| NonNull::new(view).filter(|_| native))
+    }
+
+    /// The same for all clones, and different for all others that exist.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+}
+
+impl PartialEq for Surface {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl std::fmt::Debug for Surface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Surface")
+    }
+}
+
+/// Rows of 8-bit BGRA without gaps.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// Takes the pictures of a [`Surface`] that has no view, from any thread. Older ones are
+/// dropped if they come too fast.
+#[derive(Clone)]
+pub struct Pictures(Events<Picture>);
+
+impl Pictures {
+    /// For the client, and for tests.
+    pub fn new(events: Events<Picture>) -> Self {
+        Self(events)
+    }
+
+    /// Rows of `stride` bytes, 8-bit BGRA.
+    pub fn send(&self, width: u32, height: u32, stride: u32, data: &[u8]) {
+        let (row, stride) = (width as usize * 4, stride as usize);
+        if row == 0 || height == 0 || stride < row {
+            return eprintln!("skipping a picture of an impossible size");
+        }
+        let rows = &data[..stride * height as usize];
+        let data =
+            if stride == row { rows.to_vec() } else { rows.chunks(stride).flat_map(|r| &r[..row]).copied().collect() };
+        self.0.send(Picture { width, height, data });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -368,6 +475,11 @@ pub fn icon(name: impl Into<String>) -> View {
 
 pub fn image(image: Image) -> View {
     What::Image(image).into()
+}
+
+/// Fills what it is in, which has to have a size.
+pub fn surface(surface: Surface) -> View {
+    What::Surface(surface).into()
 }
 
 /// Nothing, which takes the room that is left.
@@ -614,5 +726,30 @@ mod tests {
         assert_eq!(view.find(|t| t == "Окно"), Some("source:1"));
         // It cannot be clicked.
         assert_eq!(view.find(|t| t == "Звук"), None);
+    }
+
+    #[test]
+    fn a_surface_has_a_view_or_sends_pictures() {
+        let mut view = 1u8;
+        let view = std::ptr::from_mut(&mut view).addr();
+        let surface = Surface::new(move |_, pictures| {
+            // Two rows of one pixel, with a gap after each.
+            pictures.send(1, 2, 8, &[1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0, 0, 0]);
+            Ok(view as *mut c_void)
+        });
+        let (tx, got) = std::sync::mpsc::channel();
+        let listener = crate::events::Listener::new(move |p: Picture| drop(tx.send((p.width, p.height, p.data))));
+        let pictures = Pictures::new(listener.events());
+        assert!(surface.open(true, pictures.clone()).unwrap().is_some());
+        assert!(surface.open(false, pictures.clone()).unwrap().is_none());
+        assert_eq!(got.recv().unwrap(), (1, 2, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert!(surface == surface.clone());
+
+        // Cut off: stopped before anybody reads beyond the end.
+        let broken = Surface::new(|_, pictures| {
+            pictures.send(1, 2, 8, &[1, 2, 3]);
+            Ok(std::ptr::null_mut())
+        });
+        assert!(broken.open(true, pictures).unwrap_err().contains("паника") && broken != surface);
     }
 }

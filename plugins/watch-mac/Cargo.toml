@@ -1,0 +1,26 @@
+[package]
+name = "sleep-plugin-watch-mac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sleep]
+name = "Просмотр экрана на Mac"
+about = "Открывает чужой экран на видеоядре Mac, без копирования кадров"
+platforms = ["macos"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+objc2-foundation.workspace = true
+objc2-video-toolbox.workspace = true
+sleep-plugin.workspace = true
+sleep-plugin-kit.workspace = true

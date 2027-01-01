@@ -7506,7 +7506,6 @@ dependencies = [
  "objc2-video-toolbox",
  "openh264",
  "sleep-plugin",
- "sleep-plugin-host",
  "sleep-plugin-kit",
 ]
 
@@ -7518,7 +7517,6 @@ dependencies = [
  "pinray",
  "pipewire",
  "sleep-plugin",
- "sleep-plugin-host",
  "sleep-plugin-kit",
 ]
 
@@ -7528,10 +7526,43 @@ version = "0.1.0"
 dependencies = [
  "openh264",
  "sleep-plugin",
- "sleep-plugin-host",
  "sleep-plugin-kit",
  "windows 0.62.2",
  "windows-core 0.62.2",
+]
+
+[[package]]
+name = "sleep-plugin-watch-mac"
+version = "0.1.0"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-video-toolbox",
+ "sleep-plugin",
+ "sleep-plugin-kit",
+]
+
+[[package]]
+name = "sleep-plugin-watch-portable"
+version = "0.1.0"
+dependencies = [
+ "openh264",
+ "sleep-plugin",
+ "sleep-plugin-kit",
+]
+
+[[package]]
+name = "sleep-plugin-watch-windows"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
+ "sleep-plugin-kit",
+ "windows 0.62.2",
 ]
 
 [[package]]

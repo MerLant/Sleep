@@ -1,26 +1,21 @@
-//! One stay in a voice channel: the WebRTC peer, audio devices, the outgoing
-//! screen share and the incoming one.
+//! One stay in a voice channel: the WebRTC peer, audio devices, and the streams that plugins
+//! send and get.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
-use sleep_media_audio::{AudioEngine, AudioEvent, Nodes, ScreenEncoder};
+use sleep_media_audio::{AudioEngine, AudioEvent, Nodes, ScreenEncoder, StreamPlayer};
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_plugin::stream::{FIRST_BITRATE, Feed, Media};
-use sleep_plugin_host::viewer::Viewer;
+use sleep_plugin::stream::{Ask, FIRST_BITRATE, Feed, Media, Picture, Received, Sink};
 use sleep_protocol::{ChannelId, TrackInfo, TrackKind, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::backend::{Incoming, Update};
-
-/// Queued access units are bounded: stale video is useless.
-const DECODE_QUEUE: usize = 30;
 
 pub struct Voice {
     pub channel: ChannelId,
@@ -30,7 +25,7 @@ pub struct Voice {
     audio: Option<AudioEngine>,
     tracks: HashMap<String, TrackInfo>,
     stream: Option<Streaming>,
-    watching: Option<Watching>,
+    receiving: Option<Receiving>,
 }
 
 /// What a plugin shows to the others.
@@ -54,15 +49,11 @@ fn allowed_bitrate(ours: u32, viewers: u32, least: u32) -> u32 {
     ours.min(viewers.max(least))
 }
 
-struct Watching {
+/// What a plugin gets of somebody.
+struct Receiving {
     user: UserId,
-    units: SyncSender<Unit>,
-}
-
-struct Unit {
-    frame: EncodedFrame,
-    keyframe: bool,
-    contiguous: bool,
+    sink: Sink,
+    player: Option<StreamPlayer>,
 }
 
 /// What the user should know, in a room or without one.
@@ -122,7 +113,7 @@ impl Voice {
             audio: Some(engine),
             tracks: HashMap::new(),
             stream: None,
-            watching: None,
+            receiving: None,
         };
         Ok((voice, offer))
     }
@@ -150,22 +141,24 @@ impl Voice {
     pub fn media(&mut self, mid: &str, frame: EncodedFrame, contiguous: bool, keyframe: bool) {
         let Some(track) = self.tracks.get(mid) else { return };
         let user = track.user_id;
-        match (track.kind, &self.audio) {
-            (TrackKind::Screen, _) => {
-                if let Some(watching) = &self.watching
-                    && watching.user == user
-                    && watching.units.try_send(Unit { frame, keyframe, contiguous }).is_err()
-                {
-                    // Too slow to keep up; the decoder resumes at a keyframe.
-                    let _ = self.peer.send(PeerCommand::RequestKeyframe(mid.to_owned()));
+        let receiving = self.receiving.as_ref().filter(|r| r.user == user);
+        match track.kind {
+            TrackKind::Screen => {
+                if let Some(Receiving { sink, .. }) = receiving {
+                    let EncodedFrame { time, data } = frame;
+                    sink.send(Received::Picture(Picture { time, data, keyframe, contiguous }));
                 }
             }
-            (TrackKind::Voice, Some(audio)) => audio.play(user.0, frame.time, frame.data),
-            (TrackKind::Sounds, Some(audio)) => audio.play_sounds(user.0, frame.time, frame.data),
-            (TrackKind::ScreenSound, Some(audio)) if self.watched() == Some(user) => {
-                audio.play_screen(frame.time, frame.data)
+            TrackKind::ScreenSound => {
+                if let Some(player) = receiving.and_then(|r| r.player.as_ref()) {
+                    player.play(frame.time, frame.data);
+                }
             }
-            _ => {}
+            TrackKind::Voice | TrackKind::Sounds => {
+                let Some(audio) = &self.audio else { return };
+                let play = if track.kind == TrackKind::Voice { AudioEngine::play } else { AudioEngine::play_sounds };
+                play(audio, user.0, frame.time, frame.data);
+            }
         }
     }
 
@@ -179,27 +172,33 @@ impl Voice {
         }
     }
 
-    /// Feeds `user`'s screen to the viewer.
-    pub fn watch(&mut self, user: UserId, viewer: Viewer) -> Result<()> {
-        let mid =
-            self.tracks.values().find(|t| t.user_id == user && t.kind == TrackKind::Screen).map(|t| t.mid.clone());
-        let (units, queue) = sync_channel(DECODE_QUEUE);
-        let peer = self.peer.clone();
-        std::thread::Builder::new().name("video-decode".into()).spawn(move || {
-            decode(&queue, viewer, || {
+    /// What this user streams goes to a plugin, and its sound to the speakers.
+    pub fn receive(&mut self, from: Option<(UserId, Sink)>) {
+        // The old one falls silent before there is another.
+        self.receiving = None;
+        let Some((user, sink)) = from else { return };
+        let player = self.audio.as_ref().map(AudioEngine::stream);
+        let gain = player.as_ref().map(StreamPlayer::gain);
+        let track = self.tracks.values().find(|t| t.user_id == user && t.kind == TrackKind::Screen);
+        let (peer, mid) = (self.peer.clone(), track.map(|t| t.mid.clone()));
+        sink.attach(move |ask| match ask {
+            Ask::Keyframe => {
                 if let Some(mid) = &mid {
                     let _ = peer.send(PeerCommand::RequestKeyframe(mid.clone()));
                 }
-            });
-        })?;
-        self.watching = Some(Watching { user, units });
-        Ok(())
+            }
+            Ask::Volume(volume) => {
+                if let Some(gain) = &gain {
+                    gain(volume);
+                }
+            }
+        });
+        self.receiving = Some(Receiving { user, sink, player });
     }
 
-    pub fn stop_watching(&mut self) {
-        self.watching = None;
-        if let Some(audio) = &self.audio {
-            audio.stop_screen();
+    pub fn paused(&self, user: UserId, paused: bool) {
+        if let Some(receiving) = self.receiving.as_ref().filter(|r| r.user == user) {
+            receiving.sink.send(Received::Paused(paused));
         }
     }
 
@@ -241,11 +240,6 @@ impl Voice {
         self.stream.is_some()
     }
 
-    /// Whose screen we watch.
-    pub fn watched(&self) -> Option<UserId> {
-        self.watching.as_ref().map(|w| w.user)
-    }
-
     pub fn keyframe_requested(&mut self) {
         if let Some(s) = &self.stream {
             s.feed.request_keyframe();
@@ -280,26 +274,6 @@ impl Drop for Voice {
     }
 }
 
-fn decode(units: &Receiver<Unit>, mut viewer: Viewer, request_keyframe: impl Fn()) {
-    let mut synced = false;
-    let mut asked: Option<Instant> = None;
-    while let Ok(unit) = units.recv() {
-        if unit.keyframe {
-            synced = true;
-        } else if !unit.contiguous {
-            synced = false;
-        }
-        if synced && let Err(e) = viewer.decode(&unit.frame.data, unit.frame.time) {
-            warn!("video: {e}");
-            synced = false;
-        }
-        if !synced && asked.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
-            asked = Some(Instant::now());
-            request_keyframe();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use sleep_plugin::Client;
@@ -330,7 +304,7 @@ mod tests {
     fn a_stream_goes_out_until_it_is_stopped() {
         let (peer, mut sent) = unbounded_channel();
         let (channel, tracks) = (ChannelId(1), HashMap::new());
-        let mut voice = Voice { channel, session: None, peer, audio: None, tracks, stream: None, watching: None };
+        let mut voice = Voice { channel, session: None, peer, audio: None, tracks, stream: None, receiving: None };
         let mut sent = || -> Vec<String> {
             let sent = std::iter::from_fn(|| sent.try_recv().ok());
             sent.map(|c| match c {
@@ -366,5 +340,38 @@ mod tests {
         second.picture(10, &[4]);
         assert!(second.is_over() && !voice.streaming());
         assert_eq!(sent(), ["wants 0"]);
+    }
+
+    #[test]
+    fn a_plugin_gets_the_stream_of_one_person() {
+        let (peer, mut sent) = unbounded_channel();
+        let track =
+            |mid: &str, user, kind| (mid.to_owned(), TrackInfo { mid: mid.into(), user_id: UserId(user), kind });
+        let tracks = [track("a", 1, TrackKind::Screen), track("b", 2, TrackKind::Screen)].into();
+        let mut voice =
+            Voice { channel: ChannelId(1), session: None, peer, audio: None, tracks, stream: None, receiving: None };
+        let (tx, actions) = std::sync::mpsc::channel();
+        let listener = Listener::new(move |a| drop(tx.send(a)));
+        let client = Client::new(listener.events(), "".into(), "".into());
+        let (tx, got) = std::sync::mpsc::channel();
+        let incoming = client.stream().receive(2, move |r| drop(tx.send(r)));
+        let Ok(sleep_plugin::Action::Stream(Action::Receive { user, sink })) = actions.recv() else {
+            panic!("not asked")
+        };
+        voice.receive(Some((UserId(user), sink)));
+
+        let frame = |n: u8| EncodedFrame { time: n.into(), data: [n].into() };
+        voice.media("a", frame(1), true, true);
+        voice.media("b", frame(2), false, true);
+        voice.paused(UserId(1), true);
+        voice.paused(UserId(2), true);
+        incoming.request_keyframe();
+        assert!(matches!(sent.try_recv(), Ok(PeerCommand::RequestKeyframe(mid)) if mid == "b"));
+        voice.receive(None);
+        voice.media("b", frame(3), true, true);
+        let picture = Picture { time: 2, data: [2].into(), keyframe: true, contiguous: false };
+        let expected = [Received::Picture(picture), Received::Paused(true), Received::Ended];
+        assert_eq!(got.try_iter().collect::<Vec<_>>(), expected);
+        assert!(incoming.is_over());
     }
 }

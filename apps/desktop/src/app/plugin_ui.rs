@@ -4,13 +4,13 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ContentMask, DispatchPhase, Div, Entity, FontWeight, HitboxBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PathPromptOptions, Pixels, Point, SharedString,
-    Stateful, Subscription, Window, canvas, div, fill, img, point, px, rgba, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathBuilder, PathPromptOptions, Pixels, Point,
+    SharedString, Stateful, Subscription, Task, Window, canvas, div, fill, img, point, px, rgba, size,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input as InputField, InputEvent, InputState};
@@ -20,9 +20,14 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
 use sleep_client::Seen;
 use sleep_media_audio::Control;
-use sleep_plugin::ui::{self, Align, Color, Image, Input, Look, Pointer, Region, Shape, Side, Style, View, What};
+use sleep_plugin::events::Listener;
+use sleep_plugin::ui::{
+    self, Align, Color, Image, Input, Look, Picture, Pictures, Pointer, Region, Shape, Side, Style, Surface, View, What,
+};
 use sleep_plugin_host::host::{Beside, Parts};
+use sleep_protocol::ChannelId;
 use sleep_ui::{color, icon};
+use tokio::sync::mpsc::unbounded_channel;
 
 use super::{AppView, Center, Stage};
 
@@ -88,6 +93,26 @@ enum Widget {
 
 type WidgetId = (Owner, String);
 
+/// A surface that is shown, or could be. Fields are dropped in this order: the window lets go
+/// of the view before the plugin does.
+enum Opened {
+    Native {
+        view: NativeView,
+        _surface: Surface,
+    },
+    Frames(Frames),
+    /// The plugin knows, and it is up to it what to do.
+    Failed,
+}
+
+/// Pictures of a surface without a view: we draw them.
+struct Frames {
+    _listener: Listener<Picture>,
+    image: Option<Arc<gpui::RenderImage>>,
+    _arrived: Task<()>,
+    _surface: Surface,
+}
+
 /// Everything [`AppView`] keeps for plugins.
 #[derive(Default)]
 pub struct PluginUi {
@@ -95,7 +120,9 @@ pub struct PluginUi {
     widgets: HashMap<WidgetId, Widget>,
     /// Textures by the address of their pixels, which are kept so that no others get it.
     pictures: HashMap<*const u8, (Arc<[u8]>, Arc<gpui::RenderImage>)>,
-    /// Views have changed, `widgets` and `pictures` have not yet.
+    /// By [`Surface::id`].
+    surfaces: HashMap<usize, Opened>,
+    /// Views have changed, `widgets`, `pictures` and `surfaces` have not yet.
     stale: bool,
     /// The canvas the mouse button went down on.
     pressed: Option<WidgetId>,
@@ -137,6 +164,17 @@ impl AppView {
                 }
             }
             ui::Action::Close => self.close_page(folder),
+            ui::Action::ShowStage => {
+                if self.stage == Stage::Main {
+                    self.center = Center::Content;
+                }
+            }
+            ui::Action::Join(room) => {
+                // Only the client knows which rooms there are.
+                if let Some(room) = self.client.model.channel(ChannelId(room)).map(|c| c.id) {
+                    self.join_voice(room);
+                }
+            }
             ui::Action::ChooseFiles { id, prompt } => {
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -192,7 +230,7 @@ impl AppView {
             Center::Page(by, id) => Some((*by, id.clone())),
             _ => None,
         };
-        let seen = Seen { topic: self.session.selected, page };
+        let seen = Seen { topic: self.session.selected, page, stage: self.center == Center::Content };
         self.client.tell_plugins(&seen);
         self.client.plugins.drawn();
         if !std::mem::take(&mut self.plugin_ui.stale) {
@@ -201,12 +239,18 @@ impl AppView {
         let views = self.plugin_views();
         let mut old_widgets = std::mem::take(&mut self.plugin_ui.widgets);
         let mut old_pictures = std::mem::take(&mut self.plugin_ui.pictures);
+        let mut old_surfaces = std::mem::take(&mut self.plugin_ui.surfaces);
         for (owner, view) in &views {
             view.walk(&mut |view| {
                 if let What::Image(Image::Pixels { width, height, data }) = &view.what {
                     let known = old_pictures.remove(&data.as_ptr());
                     let picture = known.or_else(|| Some((data.clone(), texture(*width, *height, data)?)));
                     self.plugin_ui.pictures.extend(picture.map(|p| (data.as_ptr(), p)));
+                }
+                if let What::Surface(surface) = &view.what {
+                    let known = old_surfaces.remove(&surface.id());
+                    let surfaces = &mut self.plugin_ui.surfaces;
+                    surfaces.entry(surface.id()).or_insert_with(|| known.unwrap_or_else(|| open(surface, window, cx)));
                 }
                 let Some(id) = &view.id else { return };
                 let id = (owner.clone(), id.clone());
@@ -222,6 +266,22 @@ impl AppView {
         for (_, picture) in old_pictures.into_values() {
             cx.drop_image(picture, None);
         }
+        for old in old_surfaces.into_values() {
+            if let Opened::Frames(Frames { image: Some(image), .. }) = old {
+                cx.drop_image(image, None);
+            }
+        }
+    }
+
+    /// A new picture of this surface.
+    fn show_frame(&mut self, surface: usize, Picture { width, height, data }: Picture, cx: &mut Cx) {
+        let Some(Opened::Frames(frames)) = self.plugin_ui.surfaces.get_mut(&surface) else { return };
+        let Some(buffer) = image::RgbaImage::from_raw(width, height, data) else { return };
+        let frame = gpui::RenderImage::new(vec![image::Frame::new(buffer)]);
+        if let Some(old) = frames.image.replace(Arc::new(frame)) {
+            cx.drop_image(old, None);
+        }
+        cx.notify();
     }
 
     /// The user has changed a field or a slider.
@@ -280,6 +340,17 @@ impl AppView {
         self.plugin_ui.parts.window.iter().map(|p| self.beside("window", p, cx)).collect()
     }
 
+    /// Whether a plugin has something in the middle of the window, and nothing covers it.
+    pub fn has_stage(&self) -> bool {
+        self.center == Center::Content && self.client.plugins.stage().is_some()
+    }
+
+    pub fn stage_view(&self, cx: &mut Cx) -> Option<AnyElement> {
+        let (folder, view) = self.client.plugins.stage()?;
+        let body = self.draw(Owner::Plugin(folder), &format!("{folder}-stage"), view, false, cx);
+        Some(div().size_full().flex().flex_col().child(body).into_any_element())
+    }
+
     pub fn page_view(&self, folder: &'static str, page: &str, cx: &mut Cx) -> AnyElement {
         let shown = self.client.plugins.host(folder).and_then(|h| h.page(page));
         let body = match shown {
@@ -319,10 +390,12 @@ impl AppView {
             What::Wrap(_) => base.flex().flex_wrap().content_start().children(all(false, cx)),
             What::Layers(children) => {
                 let base = if style.at.is_some() { base } else { base.relative() };
-                // The first one decides about the size.
+                // The first one decides about the size, unless they take the room that is left.
                 let layers = all(false, cx).into_iter().zip(children).enumerate();
-                base.children(layers.map(|(i, (layer, child))| {
-                    let place = div().when(i > 0, |d| d.absolute().inset_0());
+                let grow = style.grow;
+                base.children(layers.map(move |(i, (layer, child))| {
+                    let place = div().when(i == 0 && grow, |d| d.size_full());
+                    let place = place.when(i > 0, |d| d.absolute().inset_0().flex().flex_col());
                     if child.style.at.is_some() { layer } else { place.child(layer).into_any_element() }
                 }))
             }
@@ -343,6 +416,16 @@ impl AppView {
                         base.children(known.map(|(_, picture)| sized(img(picture.clone()))))
                     }
                 }
+            }
+            What::Surface(surface) => {
+                let shown = match self.plugin_ui.surfaces.get(&surface.id()) {
+                    Some(Opened::Native { view, .. }) => Some(view.clone().into_any_element()),
+                    Some(Opened::Frames(Frames { image: Some(image), .. })) => {
+                        Some(img(image.clone()).object_fit(gpui::ObjectFit::Contain).size_full().into_any_element())
+                    }
+                    _ => None,
+                };
+                base.size_full().children(shown)
             }
             What::Button { label, icon: symbol, look, small, chosen, enabled } => {
                 let button = Button::new(inner)
@@ -466,6 +549,51 @@ fn click(
 fn texture(width: u32, height: u32, data: &[u8]) -> Option<Arc<gpui::RenderImage>> {
     let buffer = image::RgbaImage::from_raw(width, height, data.to_vec())?;
     Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Puts the plugin's view into the window. Without one, because the plugin or the system has
+/// no such thing, we draw the pictures.
+fn open(surface: &Surface, window: &mut Window, cx: &mut Cx) -> Opened {
+    // Waits until we come to draw it; older ones are dropped.
+    let newest = Arc::<Mutex<Option<Picture>>>::default();
+    let (wake, mut woken) = unbounded_channel();
+    let waiting = newest.clone();
+    let listener = Listener::new(move |picture| {
+        let old = waiting.lock().unwrap_or_else(PoisonError::into_inner).replace(picture);
+        if old.is_none() {
+            let _ = wake.send(());
+        }
+    });
+    let pictures = Pictures::new(listener.events());
+    match surface.open(true, pictures.clone()) {
+        Ok(None) => {}
+        // SAFETY: we are on the main thread, and the plugin promises a new view of the system's
+        // kind, which exists as long as the surface.
+        Ok(Some(view)) => match unsafe { NativeView::new(view, window, cx) } {
+            Ok(native) => {
+                native.set_background(gpui::black(), cx);
+                return Opened::Native { view: native, _surface: surface.clone() };
+            }
+            Err(e) => {
+                tracing::info!("the plugin cannot draw in this window: {e:#}");
+                if surface.open(false, pictures).is_err() {
+                    return Opened::Failed;
+                }
+            }
+        },
+        Err(_) => return Opened::Failed,
+    }
+    let id = surface.id();
+    let arrived = cx.spawn(async move |this, cx| {
+        while woken.recv().await.is_some() {
+            let picture = newest.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let Some(picture) = picture else { continue };
+            if this.update(cx, |this, cx| this.show_frame(id, picture, cx)).is_err() {
+                return;
+            }
+        }
+    });
+    Opened::Frames(Frames { _listener: listener, image: None, _arrived: arrived, _surface: surface.clone() })
 }
 
 /// What the element needs to keep, if it does. `known` is what it has kept so far.

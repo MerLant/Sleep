@@ -9,7 +9,7 @@
 //! | [`Client::state`] | what the user sees: rooms, people, messages |
 //! | [`Client::ui`] | drawing in the window |
 //! | [`Client::sound`] | nodes that make, change or hear sound |
-//! | [`Client::stream`] | a picture with sound for the room, and showing those of others |
+//! | [`Client::stream`] | a picture with sound for the room, and getting those of others |
 //!
 //! The client knows no feature of any plugin. If a plugin lacks something, a door gets
 //! something general that others can use as well; the feature itself stays in the plugin.

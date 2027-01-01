@@ -104,7 +104,7 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# GPUI 0.3 with native views on Windows, where the video plugin draws:
+# GPUI 0.3 with native views on Windows, where watch-windows draws:
 # https://github.com/zed-industries/gpui/pull/407. The commit before the pull
 # request was merged with main: gpui-component 1.2 does not build with newer ones.
 # To be removed when a release of GPUI has them.

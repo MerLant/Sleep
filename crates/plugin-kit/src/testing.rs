@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
 use sleep_plugin::state::State;
-use sleep_plugin::stream::{self, Feed, Media};
+use sleep_plugin::stream::{self, Feed, Media, Sink};
 use sleep_plugin::ui;
 use sleep_plugin::{Action, Client};
 
@@ -65,6 +65,14 @@ impl Desk {
         match self.next() {
             Action::Stream(stream::Action::Start { room: ROOM, feed }) => feed,
             _ => panic!("no stream"),
+        }
+    }
+
+    /// Whose stream is wanted.
+    pub fn sink(&self) -> (i64, Sink) {
+        match self.next() {
+            Action::Stream(stream::Action::Receive { user, sink }) => (user, sink),
+            _ => panic!("no stream is wanted"),
         }
     }
 

@@ -1,32 +1,33 @@
-//! A picture with sound that the user shows to the room, and showing those of others.
+//! A picture with sound that the user shows to the room, and those of the others.
 //!
-//! What is shown, and how it is captured, encoded and mixed, is the plugin's own
-//! business: the client takes a finished stream, and says how many bits there are for it.
+//! The client only carries them. What is shown, and how it is captured, encoded and mixed, is
+//! the plugin's own business: the client takes a finished stream, and says how many bits there
+//! are for it. So is whom the user watches, and how that is decoded and drawn: the client hands
+//! over what has arrived, and plays the sound.
 //!
 //! The other side of a call may use another plugin, so the picture is always H.264,
 //! Annex B, up to the constrained high profile: no B-frames, one reference picture,
 //! parameter sets in front of every keyframe, one access unit at a time, and the BT.601
 //! matrix.
 
-use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::Client;
-use crate::events::Events;
 
 /// What a plugin can ask for: see [`Client::stream`].
 pub struct Stream<'a>(pub(crate) &'a Client);
 
 pub enum Action {
     /// Something is to be shown in the room with this id.
-    Start {
-        room: i64,
-        feed: Feed,
-    },
+    Start { room: i64, feed: Feed },
     /// The plugin has ended the stream with this [id](Feed::id).
     End(u64),
-    Watch(Watch),
+    /// The stream of this user is wanted.
+    Receive { user: i64, sink: Sink },
+    /// The stream with this [id](Sink::id) is not wanted any more.
+    Leave(u64),
 }
 
 impl Stream<'_> {
@@ -36,9 +37,8 @@ impl Stream<'_> {
     /// The client may end it as well, or not begin at all: if the user is not in that room,
     /// or shows something else. See [`Outgoing::is_over`].
     pub fn start(&self, room: i64) -> Outgoing {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let line = Arc::new(Line {
-            id: NEXT.fetch_add(1, Relaxed),
+            id: next(),
             bitrate: AtomicU32::new(FIRST_BITRATE),
             keyframe: AtomicBool::new(false),
             over: AtomicBool::new(false),
@@ -48,11 +48,40 @@ impl Stream<'_> {
         Outgoing(Arc::new(Sending { line, client: self.0.clone() }))
     }
 
-    /// Offers to show what others stream. If several plugins do, the one that was switched
-    /// on last is used.
-    pub fn watch(&self, watch: Watch) {
-        self.0.ask(Action::Watch(watch));
+    /// Gets what this person, who [shares](crate::state::Voice::sharing) something in the
+    /// user's room, sends there, until the result is dropped. There is one such stream at a
+    /// time: another one, also of another plugin, ends it. So does the client when one of the
+    /// two leaves or the person stops, or at once if there is nothing to get.
+    ///
+    /// `get` runs on threads of the client's and must not block. It begins with a keyframe.
+    pub fn receive(&self, user: i64, mut get: impl FnMut(Received) + Send + 'static) -> Incoming {
+        let pipe = Arc::new_cyclic(|own: &Weak<Pipe>| {
+            let (own, client) = (own.clone(), self.0.clone());
+            let id = next();
+            let mut works = true;
+            // This is compiled into the plugin, and only there its panics can be caught.
+            let get = move |received| {
+                if works && catch_unwind(AssertUnwindSafe(|| get(received))).is_err() {
+                    works = false;
+                    if let Some(pipe) = own.upgrade() {
+                        pipe.over.store(true, Relaxed);
+                    }
+                    client.ask(Action::Leave(id));
+                    client.ui().redraw();
+                }
+            };
+            let wishes = Mutex::new(Wishes { volume: 1.0, answer: None });
+            Pipe { id, over: AtomicBool::new(false), get: Mutex::new(Some(Box::new(get))), wishes }
+        });
+        self.0.ask(Action::Receive { user, sink: Sink(pipe.clone()) });
+        Incoming { pipe, client: self.0.clone() }
     }
+}
+
+/// An id for a stream, unlike all others of the plugin.
+fn next() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Relaxed)
 }
 
 // ---- to the room ----
@@ -210,71 +239,136 @@ impl Drop for Feed {
 
 // ---- from the others ----
 
-/// A decoded picture: rows of 8-bit BGRA without gaps.
-pub struct Picture {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<u8>,
-}
-
-/// What a viewer reports.
-pub enum Shown {
-    /// For the client to draw.
+/// What comes out of an [`Incoming`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Received {
     Picture(Picture),
-    /// The view shows pictures of this size from now on.
-    Drawn { width: u32, height: u32 },
+    /// Our connection is too slow for the picture, or fast enough again. The sound goes on.
+    Paused(bool),
+    /// The last one: the client has ended it, or never begun.
+    Ended,
 }
 
-/// Takes the pictures of one viewer, from any thread.
-#[derive(Clone)]
-pub struct Pictures(Events<Shown>);
+/// An access unit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    /// On a 90 kHz clock, which may start anew.
+    pub time: u64,
+    pub data: Arc<[u8]>,
+    pub keyframe: bool,
+    /// Nothing between it and the one before was lost.
+    pub contiguous: bool,
+}
 
-impl Pictures {
-    /// For the client.
-    pub fn new(events: Events<Shown>) -> Self {
-        Self(events)
+/// What the plugin wants of a stream it gets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ask {
+    Keyframe,
+    /// A factor for the sound; 1 changes nothing.
+    Volume(f32),
+}
+
+type Get = Box<dyn FnMut(Received) + Send>;
+type Answer = Box<dyn FnMut(Ask) + Send>;
+
+struct Pipe {
+    id: u64,
+    over: AtomicBool,
+    get: Mutex<Option<Get>>,
+    wishes: Mutex<Wishes>,
+}
+
+struct Wishes {
+    volume: f32,
+    answer: Option<Answer>,
+}
+
+impl Pipe {
+    fn wishes(&self) -> MutexGuard<'_, Wishes> {
+        self.wishes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A picture for the client to draw: rows of `stride` bytes, 8-bit BGRA.
-    pub fn send(&self, width: u32, height: u32, stride: u32, data: &[u8]) {
-        let (row, stride) = (width as usize * 4, stride as usize);
-        if row == 0 || height == 0 || stride < row {
-            return eprintln!("skipping a picture of an impossible size");
+    fn get(&self) -> MutexGuard<'_, Option<Get>> {
+        self.get.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The plugin's end of somebody's stream, for any thread. Dropping it ends it, and waits for
+/// a call that is being made.
+pub struct Incoming {
+    pipe: Arc<Pipe>,
+    client: Client,
+}
+
+impl Incoming {
+    /// Different for every stream that is received.
+    pub fn id(&self) -> u64 {
+        self.pipe.id
+    }
+
+    /// Asks the sender for a keyframe, after which the picture can be decoded again. Not too
+    /// often: everybody who watches gets it.
+    pub fn request_keyframe(&self) {
+        if let Some(answer) = &mut self.pipe.wishes().answer {
+            answer(Ask::Keyframe);
         }
-        let rows = &data[..stride * height as usize];
-        let data =
-            if stride == row { rows.to_vec() } else { rows.chunks(stride).flat_map(|r| &r[..row]).copied().collect() };
-        self.0.send(Shown::Picture(Picture { width, height, data }));
     }
 
-    /// The view shows pictures of this size: for the first one, and whenever
-    /// the size changes.
-    pub fn drawn(&self, width: u32, height: u32) {
-        self.0.send(Shown::Drawn { width, height });
+    /// A factor for the sound, 1 at first. The client plays it with everything else the user
+    /// hears.
+    pub fn set_volume(&self, volume: f32) {
+        let mut wishes = self.pipe.wishes();
+        wishes.volume = volume;
+        if let Some(answer) = &mut wishes.answer {
+            answer(Ask::Volume(volume));
+        }
     }
-}
 
-/// Shows one stream. May be dropped on any thread.
-pub trait Viewer: Send {
-    /// Takes one access unit. `time` is on a 90 kHz clock, and may start anew.
-    /// After an error, the next one is a keyframe.
-    fn decode(&mut self, data: &[u8], time: u64) -> Result<(), String>;
-    /// What it draws in, an `NSView` or an `HWND` of the main thread. Null if it
-    /// sends pictures.
-    ///
-    /// The client puts it into its window, and from then on decides about its
-    /// place and size; the plugin fits the picture into it, keeps its
-    /// proportions, and leaves the rest black. The window may hold on to it for
-    /// a moment after the viewer is dropped.
-    fn view(&self) -> *mut c_void {
-        std::ptr::null_mut()
+    /// Whether the client has ended it. It never begins again.
+    pub fn is_over(&self) -> bool {
+        self.pipe.over.load(Relaxed)
     }
 }
 
-/// Runs on the main thread. If the flag is set, the viewer may have a view of its
-/// own; otherwise it has to send pictures. Every plugin has to be able to do that:
-/// if the window cannot take the view, the client opens another viewer without.
-pub type Watch = fn(bool, Pictures) -> Result<Box<dyn Viewer>, String>;
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let get = self.pipe.get().take();
+        drop(get);
+        self.client.ask(Action::Leave(self.pipe.id));
+    }
+}
+
+/// The client's end of somebody's stream. Dropping it ends the stream.
+pub struct Sink(Arc<Pipe>);
+
+impl Sink {
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// From now on, `answer` gets what the plugin wants, on its threads. The volume comes
+    /// first.
+    pub fn attach(&self, mut answer: impl FnMut(Ask) + Send + 'static) {
+        let mut wishes = self.0.wishes();
+        answer(Ask::Volume(wishes.volume));
+        wishes.answer = Some(Box::new(answer));
+    }
+
+    pub fn send(&self, received: Received) {
+        if let Some(get) = &mut *self.0.get() {
+            get(received);
+        }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.0.over.store(true, Relaxed);
+        let answer = self.0.wishes().answer.take();
+        drop(answer);
+        self.send(Received::Ended);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -324,5 +418,54 @@ mod tests {
         assert!(actions.try_recv().is_err());
         drop(clone);
         assert!(matches!(actions.try_recv(), Ok(Any::Stream(Action::End(id))) if id == feed.id()));
+    }
+
+    #[test]
+    fn what_others_stream_comes_until_one_side_ends_it() {
+        let (tx, actions) = mpsc::channel();
+        let listener = Listener::new(move |a| drop(tx.send(a)));
+        let client = Client::new(listener.events(), "".into(), "".into());
+        let start = || {
+            let (tx, got) = mpsc::channel();
+            let get = move |received| {
+                assert!(received != Received::Paused(false), "expected in this test");
+                drop(tx.send(received));
+            };
+            let incoming = client.stream().receive(7, get);
+            let Ok(Any::Stream(Action::Receive { user: 7, sink })) = actions.try_recv() else { panic!("not asked") };
+            (incoming, sink, got)
+        };
+        let left = |id| matches!(actions.try_recv(), Ok(Any::Stream(Action::Leave(of))) if of == id);
+
+        let (incoming, sink, got) = start();
+        // The client is not ready yet; it learns only what it cannot do without.
+        incoming.set_volume(0.5);
+        incoming.request_keyframe();
+        let (tx, asked) = mpsc::channel();
+        sink.attach(move |ask| tx.send(ask).unwrap_or_default());
+        incoming.request_keyframe();
+        incoming.set_volume(2.0);
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), [Ask::Volume(0.5), Ask::Keyframe, Ask::Volume(2.0)]);
+        let picture = Picture { time: 1, data: [1].into(), keyframe: true, contiguous: true };
+        sink.send(Received::Picture(picture.clone()));
+        // The client ends it.
+        drop(sink);
+        assert!(incoming.is_over() && asked.recv().is_err());
+        assert_eq!(got.try_iter().collect::<Vec<_>>(), [Received::Picture(picture), Received::Ended]);
+        let id = incoming.id();
+        drop(incoming);
+        assert!(left(id));
+
+        // The plugin ends it: nothing comes any more.
+        let (incoming, sink, got) = start();
+        drop(incoming);
+        sink.send(Received::Paused(true));
+        assert!(left(sink.id()) && got.recv().is_err());
+
+        // It fails, which is no harm to the client.
+        let (incoming, sink, got) = start();
+        sink.send(Received::Paused(false));
+        sink.send(Received::Paused(true));
+        assert!(incoming.is_over() && left(sink.id()) && got.try_recv().is_err());
     }
 }

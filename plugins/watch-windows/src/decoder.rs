@@ -4,16 +4,15 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
-use sleep_plugin::stream::{self, Pictures};
 use sleep_plugin_kit::annexb::{NAL_SPS, nal_type, nals};
+use sleep_plugin_kit::watching::{self, Pictures};
 use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Interface, Result};
 
-use crate::encoder::{texture_of, to_system};
-use crate::gpu::{Colours, Converter, Gpu, Usage, text};
+use crate::gpu::{Colours, Converter, Gpu, Usage, text, texture_of, to_system};
 use crate::view::{Picture, View};
 
 pub struct Viewer {
@@ -38,7 +37,7 @@ impl Viewer {
     }
 }
 
-impl stream::Viewer for Viewer {
+impl watching::Viewer for Viewer {
     fn decode(&mut self, data: &[u8], time: u64) -> std::result::Result<(), String> {
         let decoder = match self.decoder.take() {
             Some(decoder) => decoder,

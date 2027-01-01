@@ -78,10 +78,14 @@ impl Plugin for SharePage {
         };
         let switch = icon_button("open", "monitor-up", tooltip).chosen(open).enabled(state.connected);
         let switch = if shown.is_some() { switch.look(Look::Danger) } else { switch };
-        let switch = Part::before(Region::Switches, switch);
+        let mut parts = vec![Part::before(Region::Switches, switch)];
+        if let Some(me) = state.me.filter(|_| state.streaming) {
+            let mark = icon("monitor-up").text_size(14.0).color(Color::Moon).tooltip("Вы показываете экран");
+            parts.push(Part::after(Region::Participant(me), mark));
+        }
         if !open {
             self.basics = None;
-            return vec![switch];
+            return parts;
         }
         if state.room.is_none() {
             self.client.ui().close();
@@ -98,7 +102,8 @@ impl Plugin for SharePage {
         let line = row([]).height(1.0).background(Color::Line);
         let all = column(basics.view()).gap(16.0).padding(16.0).grow().scroll();
         let page = column([all, line, bottom]).gap(0.0).grow();
-        vec![switch, Part::page(PAGE, "Показ экрана", page)]
+        parts.push(Part::page(PAGE, "Показ экрана", page));
+        parts
     }
 
     fn input(&mut self, id: &str, input: Input) {

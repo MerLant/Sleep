@@ -106,7 +106,6 @@ impl Plugin for Paint {
             (Region::PersonMenu(me), "PersonMenu"),
             (Region::Chat, "Chat"),
             (Region::Field, "Field"),
-            (Region::Screen, "Screen"),
             (Region::Settings, "Settings"),
             (Region::Node("rn_noise".into()), "Node"),
         ];
@@ -114,6 +113,8 @@ impl Plugin for Paint {
         parts.extend(app.rooms.iter().map(|r| Part::after(Region::Room(r.id), row([mark("Room")]))));
         parts.extend(app.topics.iter().map(|t| Part::after(Region::Topic(t.id), mark("Topic"))));
         parts.extend(app.people.iter().map(|p| Part::after(Region::Person(p.id), mark("Person"))));
+        let here = app.people.iter().filter(|p| p.voice.is_some());
+        parts.extend(here.map(|p| Part::after(Region::Participant(p.id), mark("Participant"))));
         parts.extend(
             app.messages.iter().map(|m| {
                 Part::after(Region::Message(m.id), row([mark(&format!("{} знаков", m.text.chars().count()))]))

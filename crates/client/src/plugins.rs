@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use sleep_media_audio::Extension;
 use sleep_media_audio::graph::Graph;
+use sleep_plugin::ui::View;
 use sleep_plugin::{Action, sound, state, stream};
 use sleep_plugin_host::host::{Event, Host};
 use sleep_plugin_host::loader::{Plugin, loaded};
 use sleep_plugin_host::nodes;
-use sleep_plugin_host::viewer::Watcher;
-use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, User};
+use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, User, UserId};
 
 use crate::backend::{Order, Update};
 use crate::client::Client;
@@ -22,13 +22,21 @@ pub struct Seen {
     pub topic: Option<ChannelId>,
     /// The plugin's folder, and the id of its page.
     pub page: Option<(&'static str, String)>,
+    /// No page covers the stage.
+    pub stage: bool,
 }
 
 struct Running {
     plugin: &'static Plugin,
     host: Host,
-    /// If it can show what others stream.
-    watcher: Option<Watcher>,
+}
+
+/// Somebody's stream that a plugin gets.
+struct Receiving {
+    plugin: &'static str,
+    /// Of the stream.
+    id: u64,
+    user: UserId,
 }
 
 #[derive(Default)]
@@ -37,6 +45,7 @@ pub struct Plugins {
     running: Vec<Running>,
     /// The one that shows something to the others, and the id of its stream.
     streaming: Option<(&'static str, u64)>,
+    receiving: Option<Receiving>,
     /// Those of the open topic, as plugins get them.
     messages: Option<(ChannelId, Arc<[state::Message]>)>,
 }
@@ -51,10 +60,10 @@ impl Plugins {
         self.hosts().find(|(f, _)| *f == folder).map(|(_, host)| host)
     }
 
-    /// The plugin that was switched on last, if several can: what the user has just added is
-    /// what they want.
-    pub fn watcher(&self) -> Option<Watcher> {
-        self.running.iter().rev().find_map(|r| r.watcher)
+    /// What is in the middle of the window, and the plugin it is from: the one that was
+    /// switched on last, if several have something there.
+    pub fn stage(&self) -> Option<(&'static str, &Arc<View>)> {
+        self.running.iter().rev().find_map(|r| Some((r.plugin.folder.as_str(), r.host.stage()?)))
     }
 
     /// Whether the others get something from a plugin.
@@ -70,7 +79,7 @@ impl Plugins {
     /// Drops what an update has made obsolete.
     pub(crate) fn forget(&mut self, update: &Update) {
         if matches!(update, Update::Voice(_) | Update::SignedOut(_)) {
-            self.streaming = None;
+            (self.streaming, self.receiving) = (None, None);
         }
         let anew = matches!(update, Update::SignedOut(_) | Update::Server(ServerEvent::Ready { .. }));
         self.messages.take_if(|(topic, _)| anew || update.messages_of() == Some(*topic));
@@ -87,23 +96,43 @@ impl Client {
                 None => self.start_plugin(plugin),
             }
         }
-        self.stop_orphaned_stream();
+        self.stop_orphaned_streams();
     }
 
     fn start_plugin(&mut self, plugin: &'static Plugin) {
         match self.storage.plugin_files(&plugin.folder) {
             Ok(files) => {
                 let host = Host::start(plugin, files, self.backend.on_plugin(&plugin.folder));
-                self.plugins.running.push(Running { plugin, host, watcher: None });
+                self.plugins.running.push(Running { plugin, host });
             }
             Err(e) => self.backend.notice(format!("Плагин «{}» не запущен: {e}", plugin.folder)),
         }
     }
 
-    /// Only the plugin has the button that stops it.
-    fn stop_orphaned_stream(&mut self) {
+    /// Only the plugins have the buttons that stop them.
+    fn stop_orphaned_streams(&mut self) {
         if self.plugins.streaming.is_some_and(|(folder, _)| self.plugins.host(folder).is_none()) {
             self.stop_streaming();
+        }
+        if self.plugins.receiving.as_ref().is_some_and(|r| self.plugins.host(r.plugin).is_none()) {
+            self.stop_receiving();
+        }
+    }
+
+    fn stop_receiving(&mut self) {
+        self.plugins.receiving = None;
+        self.backend.send(Order::Receive(None));
+    }
+
+    /// Whether this user streams something in the room we are in.
+    fn can_receive(&self, user: UserId) -> bool {
+        self.model.voice.get(&user).is_some_and(|v| v.sharing && self.model.in_room(v.channel_id))
+    }
+
+    /// They or we have left, or they have stopped.
+    pub(crate) fn stop_obsolete_receiving(&mut self) {
+        if self.plugins.receiving.as_ref().is_some_and(|r| !self.can_receive(r.user)) {
+            self.stop_receiving();
         }
     }
 
@@ -122,7 +151,7 @@ impl Client {
             }
             Event::Failed(e) => {
                 self.plugins.running.remove(i);
-                self.stop_orphaned_stream();
+                self.stop_orphaned_streams();
                 self.backend.notice(format!("Плагин «{folder}» остановлен: {e}"));
                 Some(Update::PluginsShown)
             }
@@ -137,9 +166,6 @@ impl Client {
         match action {
             Action::Ui(action) => return Some(Update::PluginUi(&plugin.folder, action)),
             Action::Sound(action) => self.sound_action(plugin, action),
-            Action::Stream(stream::Action::Watch(watch)) => {
-                self.plugins.running[running].watcher = Some(Watcher::new(plugin, watch));
-            }
             Action::Stream(stream::Action::Start { room, feed }) => {
                 // The room it was meant for. Otherwise it ends here, as `feed` is dropped.
                 if self.model.room.is_some_and(|r| r.connected && r.channel.0 == room) {
@@ -150,6 +176,19 @@ impl Client {
             Action::Stream(stream::Action::End(id)) => {
                 if self.plugins.streaming == Some((&plugin.folder, id)) {
                     self.stop_streaming();
+                }
+            }
+            Action::Stream(stream::Action::Receive { user, sink }) => {
+                // Otherwise it ends here, as `sink` is dropped.
+                let user = UserId(user);
+                if self.model.room.is_some_and(|r| r.connected) && self.can_receive(user) {
+                    self.plugins.receiving = Some(Receiving { plugin: &plugin.folder, id: sink.id(), user });
+                    self.backend.send(Order::Receive(Some((user, sink))));
+                }
+            }
+            Action::Stream(stream::Action::Leave(id)) => {
+                if self.plugins.receiving.as_ref().is_some_and(|r| (r.plugin, r.id) == (&plugin.folder, id)) {
+                    self.stop_receiving();
                 }
             }
         }
@@ -255,6 +294,7 @@ impl Client {
             }),
         };
         state::State {
+            server: self.settings().server.clone(),
             me: Some(me.0),
             people: model.members().into_iter().map(person).collect(),
             rooms: channels(ChannelKind::Voice),
@@ -265,7 +305,8 @@ impl Client {
             deafened: model.deafened,
             topic: seen.topic.map(|c| c.0),
             messages,
-            watching: self.watched().map(|u| u.0),
+            watching: self.plugins.receiving.as_ref().map(|r| r.user.0),
+            stage: seen.stage,
             page: None,
             streaming: false,
             nodes: vec![],
@@ -434,57 +475,74 @@ mod tests {
         until(c, u, &seen, |_, left| matches!(left, Some(Update::Notice(t)) if t.contains("остановлен"))).await;
     }
 
-    struct Blind;
-    impl stream::Viewer for Blind {
-        fn decode(&mut self, _: &[u8], _: u64) -> Result<(), String> {
-            Ok(())
+    /// Gets what its input says, and shows whose stream it gets.
+    struct Watches(Api, Option<stream::Incoming>);
+    impl Draws for Watches {
+        fn view(&mut self) -> Vec<Part> {
+            let watching = self.0.state().watching;
+            // The backend is in no room, so there every stream is over at once.
+            let over = watching.is_none() && self.1.as_ref().is_some_and(stream::Incoming::is_over);
+            vec![Part::stage(text(format!("{watching:?} {over}")))]
+        }
+        fn input(&mut self, id: &str, _: Input) {
+            self.1 = None;
+            if let Ok(user) = id.parse() {
+                let client = self.0.clone();
+                self.1 = Some(self.0.stream().receive(user, move |_| client.ui().redraw()));
+            }
         }
     }
 
     #[tokio::test]
-    async fn a_screen_is_watched_while_it_is_shared_and_the_plugin_runs() {
-        let (mut client, mut updates) = start(|client| {
-            client.stream().watch(|_, _| Ok(Box::new(Blind)));
-            Ok(Box::new(()))
-        });
+    async fn a_stream_is_received_while_it_is_shared_and_the_plugin_runs() {
+        let (mut client, mut updates) = start(|client| Ok(Box::new(Watches(client, None))));
         let (c, u) = (&mut client, &mut updates);
         let seen = Seen::default();
-        // In any order.
-        let signed_out = std::cell::Cell::new(false);
-        let ready = |c: &Client, left: &Option<Update>| {
-            signed_out.set(signed_out.get() || matches!(left, Some(Update::SignedOut(_))));
-            signed_out.get() && c.plugins.watcher().is_some()
-        };
-        until(c, u, &seen, ready).await;
+        until(c, u, &seen, |_, left| matches!(left, Some(Update::SignedOut(_)))).await;
         let (ann, bob, room) = (UserId(1), UserId(2), ChannelId(1));
+        let ready = ServerEvent::Ready {
+            protocol: PROTOCOL_VERSION,
+            me: UserId(3),
+            users: vec![],
+            channels: vec![],
+            online: vec![],
+            voice: vec![],
+        };
+        c.update(Update::Server(ready).into());
         let shares = |user_id, sharing| {
             let state = VoiceState { user_id, channel_id: room, muted: false, deafened: false, sharing };
             Incoming::from(Update::Server(ServerEvent::VoiceUpdated { state }))
         };
-        let watch = |c: &mut Client, user| {
-            let viewer = c.plugins.watcher().unwrap().open(false, |_| {}).unwrap();
-            c.watch(user, viewer);
-        };
         c.update(Update::Voice(Some(room)).into());
+        c.update(Update::VoiceConnected.into());
         c.update(shares(ann, true));
-        c.update(shares(bob, true));
+        let input = |c: &Client, id: &str| c.plugins.host("test").unwrap().input(id, Input::Click);
+        let shown = |c: &Client| c.plugins.stage().and_then(|(_, v)| v.label()).unwrap_or_default().to_owned();
 
-        watch(c, ann);
+        input(c, "1");
+        until(c, u, &seen, |c, _| shown(c) == "Some(1) false").await;
+        // Somebody who shares nothing: it ends at once.
+        input(c, "2");
+        until(c, u, &seen, |c, _| shown(c) == "None true").await;
+        input(c, "1");
+        c.update(shares(bob, true));
+        until(c, u, &seen, |c, _| shown(c) == "Some(1) false").await;
         c.update(shares(bob, false));
-        assert_eq!(c.watched(), Some(ann));
+        assert!(c.plugins.receiving.is_some());
+        // They stop.
         c.update(shares(ann, false));
-        assert_eq!(c.watched(), None);
-        let ended = |left: &Option<Update>, of, told: bool| matches!(left, Some(Update::WatchEnded { user, reason }) if *user == of && reason.is_some() == told);
-        until(c, u, &seen, |_, left| ended(left, ann, false)).await;
+        assert!(c.plugins.receiving.is_none());
 
-        // What comes late of one screen does not end another.
-        c.update(shares(bob, true));
-        watch(c, bob);
-        assert!(c.update(Update::WatchEnded { user: ann, reason: None }.into()).is_none());
-        assert_eq!(c.watched(), Some(bob));
+        // The plugin leaves, or is switched off.
+        c.update(shares(ann, true));
+        input(c, "1");
+        until(c, u, &seen, |c, _| c.plugins.receiving.is_some()).await;
+        input(c, "nobody");
+        until(c, u, &seen, |c, _| c.plugins.receiving.is_none()).await;
+        input(c, "1");
+        until(c, u, &seen, |c, _| c.plugins.receiving.is_some()).await;
         c.switch_off("test");
-        assert_eq!(c.watched(), None);
-        until(c, u, &seen, |_, left| ended(left, bob, true)).await;
+        assert!(c.plugins.receiving.is_none() && c.plugins.stage().is_none());
     }
 
     #[test]

@@ -157,6 +157,11 @@ impl Host {
         self.parts.iter().map(|p| &p.view)
     }
 
+    /// What it shows in the middle of the window.
+    pub fn stage(&self) -> Option<&Arc<View>> {
+        self.parts.iter().find(|p| p.place == Place::Stage).map(|p| &p.view)
+    }
+
     /// The title and the content of one of its pages.
     pub fn page(&self, page: &str) -> Option<(&str, &Arc<View>)> {
         self.parts.iter().find_map(|p| match &p.place {
@@ -201,7 +206,7 @@ impl Parts {
                 match &part.place {
                     Place::At(region, side) => all.regions.entry(region.clone()).or_default().push(beside(*side)),
                     Place::Window => all.window.push(beside(Side::Over)),
-                    Place::Page { .. } => {}
+                    Place::Page { .. } | Place::Stage => {}
                 }
             }
         }

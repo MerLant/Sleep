@@ -36,15 +36,13 @@ const MAX_DECODED: usize = 5760;
 pub struct Settings {
     pub input: Option<String>,
     pub output: Option<String>,
-    /// What happens to all sound but that of screens.
+    /// What happens to all sound but that of streams.
     pub graph: Graph,
     /// The voice is sent while the user speaks. Otherwise always.
     pub only_speech: bool,
     /// How loud everyone is. Who is missing stays as they are.
     pub gains: HashMap<i64, Gains>,
-    /// The same for the watched screen,
-    pub screen_gain: f32,
-    /// and for what the user hears of their own nodes.
+    /// The same for what the user hears of their own nodes.
     pub monitor_gain: f32,
     pub muted: bool,
     pub deafened: bool,
@@ -71,7 +69,6 @@ impl Default for Settings {
             graph: Graph::default(),
             only_speech: true,
             gains: HashMap::new(),
-            screen_gain: 1.0,
             monitor_gain: 1.0,
             muted: false,
             deafened: false,
@@ -115,8 +112,9 @@ enum Control {
     Packet { source: i64, time: u64, data: Arc<[u8]> },
     Sounds { source: i64, time: u64, data: Arc<[u8]> },
     Remove(i64),
-    Screen { time: u64, data: Arc<[u8]> },
-    ScreenStop,
+    Stream { time: u64, data: Arc<[u8]> },
+    StreamGain(f32),
+    StreamStop,
     Message { id: String, message: Box<dyn Any + Send> },
     Stop,
 }
@@ -157,14 +155,9 @@ impl AudioEngine {
         let _ = self.control.send(Control::Sounds { source, time, data });
     }
 
-    /// Queues a received Opus packet of the watched screen.
-    pub fn play_screen(&self, time: u64, data: Arc<[u8]>) {
-        let _ = self.control.send(Control::Screen { time, data });
-    }
-
-    /// Falls silent. The next packet belongs to another screen.
-    pub fn stop_screen(&self) {
-        let _ = self.control.send(Control::ScreenStop);
+    /// For the sound of a stream. There is one at a time: drop the old one first.
+    pub fn stream(&self) -> StreamPlayer {
+        StreamPlayer(self.control.clone())
     }
 
     pub fn nodes(&self) -> Nodes {
@@ -185,6 +178,28 @@ impl Nodes {
     /// while it is not wired up, or the user is muted.
     pub fn message(&self, id: String, message: Box<dyn Any + Send>) {
         let _ = self.0.send(Control::Message { id, message });
+    }
+}
+
+/// Plays the sound of somebody's stream, until it is dropped.
+pub struct StreamPlayer(mpsc::Sender<Control>);
+
+impl StreamPlayer {
+    /// Queues a received Opus packet.
+    pub fn play(&self, time: u64, data: Arc<[u8]>) {
+        let _ = self.0.send(Control::Stream { time, data });
+    }
+
+    /// Changes how loud it is, 1 at first. May be called from any thread.
+    pub fn gain(&self) -> impl Fn(f32) + Send + 'static {
+        let control = self.0.clone();
+        move |gain| drop(control.send(Control::StreamGain(gain)))
+    }
+}
+
+impl Drop for StreamPlayer {
+    fn drop(&mut self) {
+        let _ = self.0.send(Control::StreamStop);
     }
 }
 
@@ -519,9 +534,10 @@ struct Worker {
     emit: Box<dyn FnMut(AudioEvent) + Send>,
     uplink: Uplink,
     voices: HashMap<i64, Voice>,
-    /// The sound of the watched screen.
-    screen: Option<Playback<2>>,
-    screen_fader: Fader,
+    /// The sound of somebody's stream.
+    stream: Option<Playback<2>>,
+    stream_gain: f32,
+    stream_fader: Fader,
     monitor_fader: Fader,
     /// While somebody looks at the nodes.
     delays: Option<Delays>,
@@ -541,8 +557,9 @@ impl Worker {
             emit,
             uplink,
             voices: HashMap::new(),
-            screen: None,
-            screen_fader: Fader::default(),
+            stream: None,
+            stream_gain: 1.0,
+            stream_fader: Fader::default(),
             monitor_fader: Fader::default(),
             delays,
             meter: Meter::new(Track::Voices),
@@ -665,15 +682,16 @@ impl Worker {
             Control::Remove(source) => {
                 self.voices.remove(&source);
             }
-            Control::Screen { time, data } => {
-                if self.screen.is_none() {
-                    self.screen = Playback::new().inspect_err(|e| warn!("{e}")).ok();
+            Control::Stream { time, data } => {
+                if self.stream.is_none() {
+                    self.stream = Playback::new().inspect_err(|e| warn!("{e}")).ok();
                 }
-                if let Some(screen) = &mut self.screen {
-                    screen.jitter.push(time, data);
+                if let Some(stream) = &mut self.stream {
+                    stream.jitter.push(time, data);
                 }
             }
-            Control::ScreenStop => self.screen = None,
+            Control::StreamGain(gain) => self.stream_gain = gain,
+            Control::StreamStop => (self.stream, self.stream_gain) = (None, 1.0),
             Control::Message { id, message } => {
                 if !self.settings.muted {
                     self.uplink.pipeline.message(&id, message);
@@ -815,9 +833,9 @@ impl Worker {
             let mut checked = [0.0; CHUNK];
             self.uplink.own.mix(&mut checked);
             // Taken in any case, so that nothing piles up.
-            let screen = self.screen.as_mut().map_or([[0.0; CHUNK]; 2], Playback::next);
-            let factor = self.screen_fader.next(self.settings.screen_gain);
-            let sides = screen.map(|side| -> [f32; CHUNK] {
+            let stream = self.stream.as_mut().map_or([[0.0; CHUNK]; 2], Playback::next);
+            let factor = self.stream_fader.next(self.stream_gain);
+            let sides = stream.map(|side| -> [f32; CHUNK] {
                 std::array::from_fn(|i| {
                     let others = if self.settings.deafened { 0.0 } else { mix[i] + side[i] * factor(i) };
                     soft_clip(others + checked[i])

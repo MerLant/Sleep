@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use sleep_media_audio::graph::Graph;
 use sleep_plugin_host::loader;
-use sleep_plugin_host::viewer::{Shown, Viewer};
 use sleep_protocol::{ChannelId, MAX_MESSAGE_CHARS, MessageBody, UserId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::backend::{Backend, Command, Credentials, Event, Incoming, Order, Screen, Update};
+use crate::backend::{Backend, Command, Credentials, Event, Incoming, Order, Update};
 use crate::model::Model;
 use crate::plugins::{Plugins, Seen};
 use crate::settings::{Heard, Settings};
@@ -18,19 +17,12 @@ use crate::storage::Storage;
 /// The others show it for a little longer.
 const TYPING_EVERY: Duration = Duration::from_secs(3);
 
-struct Watching {
-    user: UserId,
-    /// The one that shows it.
-    plugin: &'static str,
-}
-
 /// Everything a program has of the client. What is done with it is up to the program.
 pub struct Client {
     pub model: Model,
     pub plugins: Plugins,
     /// Private, as every change has to go through [`change`](Self::change).
     settings: Settings,
-    watching: Option<Watching>,
     /// When the others were last told that we type, and where.
     typed: Option<(ChannelId, Instant)>,
     pub(crate) backend: Backend,
@@ -45,7 +37,7 @@ impl Client {
         let storage: Arc<dyn Storage> = Arc::new(storage);
         let (backend, updates) = Backend::start(settings.server.clone(), settings.audible(), storage.clone())?;
         let (model, plugins) = Default::default();
-        let mut client = Self { model, plugins, settings, watching: None, typed: None, backend, storage };
+        let mut client = Self { model, plugins, settings, typed: None, backend, storage };
         client.sync_plugins();
         Ok((client, updates))
     }
@@ -64,16 +56,8 @@ impl Client {
         self.model.update(&update);
         self.plugins.forget(&update);
         match &update {
-            Update::SignedOut(_) => (self.watching, self.typed) = (None, None),
-            Update::Voice(_) => self.watching = None,
-            Update::Server(_) => self.stop_obsolete_watching(),
-            Update::WatchEnded { user, .. } => {
-                // Of somebody we watched before.
-                if self.watched().is_some_and(|now| now != *user) {
-                    return None;
-                }
-                self.watching = None;
-            }
+            Update::SignedOut(_) => self.typed = None,
+            Update::Server(_) => self.stop_obsolete_receiving(),
             _ => {}
         }
         Some(update)
@@ -127,46 +111,6 @@ impl Client {
             self.typed = Some((channel, Instant::now()));
             self.backend.send(Order::Typing(channel));
         }
-    }
-
-    // ---- somebody's screen ----
-
-    /// Passes on what a viewer of this user's screen reports. Pictures are left in
-    /// `screen`.
-    pub fn on_shown(&self, user: UserId, screen: Screen) -> impl FnMut(Shown) + Send + 'static {
-        self.backend.on_shown(user, screen)
-    }
-
-    /// Shows the screen of somebody in our room, in place of the one before, until they stop
-    /// sharing it, they or we leave, or the plugin is switched off.
-    pub fn watch(&mut self, user: UserId, viewer: Viewer) {
-        self.watching = Some(Watching { user, plugin: viewer.plugin() });
-        self.backend.send(Order::Watch(Some((user, viewer))));
-        self.stop_obsolete_watching();
-    }
-
-    pub fn stop_watching(&mut self) {
-        if self.watching.take().is_some() {
-            self.backend.send(Order::Watch(None));
-        }
-    }
-
-    pub fn watched(&self) -> Option<UserId> {
-        self.watching.as_ref().map(|w| w.user)
-    }
-
-    fn stop_obsolete_watching(&mut self) {
-        let Some(user) = self.watched() else { return };
-        if !self.model.voice.get(&user).is_some_and(|v| v.sharing && self.model.in_room(v.channel_id)) {
-            self.end_watching(None);
-        }
-    }
-
-    /// Not by the user, so the program has to be told.
-    fn end_watching(&mut self, reason: Option<String>) {
-        let Some(user) = self.watched() else { return };
-        self.stop_watching();
-        self.backend.update(Update::WatchEnded { user, reason });
     }
 
     // ---- settings ----
@@ -235,13 +179,10 @@ impl Client {
         });
     }
 
-    /// Its nodes, its UI and the screen it shows stop at once; the library stays in memory
+    /// Its nodes, its UI and its streams stop at once; the library stays in memory
     /// until exit.
     pub fn switch_off(&mut self, folder: &str) {
         self.change(|s| s.plugins.retain(|p| p != folder));
-        if self.watching.as_ref().is_some_and(|w| w.plugin == folder) {
-            self.end_watching(Some("видеоплагин выключен".into()));
-        }
         self.sync_plugins();
     }
 }

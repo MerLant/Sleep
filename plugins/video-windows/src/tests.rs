@@ -1,22 +1,22 @@
-use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use openh264_plugin::Frame;
-use sleep_plugin::export::Exports;
-use sleep_plugin::ui::Image;
-use sleep_plugin_host::loader::Plugin;
-use sleep_plugin_host::viewer::{Picture, Shown, Viewer, Watcher};
+use sleep_plugin::events::Listener;
+use sleep_plugin::ui::{self, Image, Picture};
 use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
+use sleep_plugin_kit::watching::{Pictures, Viewer};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use super::gpu::{Gpu, Usage};
-use super::{encoder, preview};
+use super::{decoder, encoder, preview};
 
 /// The other codec, to check that they understand each other. Two libraries
 /// that export the same symbol cannot be linked together, hence its source.
 #[path = "../../video-portable/src/codec.rs"]
 mod openh264_plugin;
+#[path = "../../watch-portable/src/decoder.rs"]
+mod openh264_viewer;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -54,21 +54,16 @@ impl Codec {
         (encode, packets)
     }
 
-    fn viewer(self) -> (Viewer, mpsc::Receiver<Picture>) {
-        let exports = match self {
-            Hardware => super::SLEEP_PLUGIN.exports,
-            Software => Exports::new(|client| {
-                client.stream().watch(|_, pictures| Ok(Box::new(openh264_plugin::Viewer::new(pictures)?)));
-                Ok(Box::new(()))
-            }),
+    fn viewer(self) -> (Box<dyn Viewer>, mpsc::Receiver<Picture>) {
+        let (tx, got) = mpsc::channel();
+        // It lives as long as the test.
+        let listener = Box::leak(Box::new(Listener::new(move |p: Picture| drop(tx.send(p)))));
+        let pictures = Pictures::new(ui::Pictures::new(listener.events()), |_, _| {});
+        let viewer: Box<dyn Viewer> = match self {
+            Hardware => Box::new(decoder::Viewer::new(false, pictures).unwrap()),
+            Software => Box::new(openh264_viewer::Viewer::new(pictures).unwrap()),
         };
-        let plugin = Plugin::new(Path::new("test"), exports).unwrap();
-        let (tx, pictures) = mpsc::channel();
-        let viewer = Watcher::of(plugin).unwrap().open(false, move |shown| match shown {
-            Shown::Picture(p) => drop(tx.send(p)),
-            Shown::Drawn { .. } => panic!("there is no view"),
-        });
-        (viewer.unwrap(), pictures)
+        (viewer, got)
     }
 }
 

@@ -17,17 +17,12 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, Result};
 
-use crate::gpu::{Colours, Converter, Gpu, some, text};
+use crate::gpu::{Colours, Converter, Gpu, some, text, texture_of, to_system};
 
 /// A picture is encoded within milliseconds; after this long something is wrong.
 const STUCK: Duration = Duration::from_secs(1);
 /// Textures for the encoder: it holds some while it works.
 const SURFACES: u32 = 8;
-
-/// Media Foundation counts in units of 100 ns, streams at 90 kHz.
-pub fn to_system(time: u64) -> i64 {
-    (time * 1000 / 9) as i64
-}
 
 fn from_system(time: i64) -> u64 {
     (time.max(0) as u64 * 9).div_ceil(1000)
@@ -241,16 +236,6 @@ fn video_type(format: &GUID, config: &EncoderConfig) -> Result<IMFMediaType> {
         video.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32)?;
         video.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         Ok(video)
-    }
-}
-
-pub fn texture_of(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32)> {
-    // SAFETY: the pointer is for an interface of the type that is asked for.
-    unsafe {
-        let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
-        let mut texture = std::ptr::null_mut();
-        buffer.GetResource(&ID3D11Texture2D::IID, &mut texture)?;
-        Ok((ID3D11Texture2D::from_raw(texture), buffer.GetSubresourceIndex()?))
     }
 }
 

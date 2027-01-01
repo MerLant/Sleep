@@ -29,7 +29,7 @@ mod testing;
 
 pub use delay::Delay;
 pub use device::{input_devices, output_devices};
-pub use engine::{AudioEngine, AudioEvent, Check, Gains, Nodes, Settings};
+pub use engine::{AudioEngine, AudioEvent, Check, Gains, Nodes, Settings, StreamPlayer};
 pub use extension::{CLARITY, Extension, RNNOISE, Values, add_nodes, extensions};
 pub use graph::Track;
 pub use meter::{Meters, NodeMeter, Timing};

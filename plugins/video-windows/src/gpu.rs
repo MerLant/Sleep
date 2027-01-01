@@ -1,5 +1,5 @@
 //! The graphics card: Direct3D 11, its converter of sizes and colours, and what
-//! Media Foundation needs to use both.
+//! Media Foundation needs to use both. The plugin that watches has it from here as well.
 
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager, MFSTARTUP_LITE, MFStartup,
+    IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample, MF_VERSION, MFCreateDXGIDeviceManager, MFSTARTUP_LITE, MFStartup,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::core::{Interface, Result};
@@ -216,5 +216,20 @@ impl Converter {
             ManuallyDrop::drop(&mut stream.pInputSurface);
             done
         }
+    }
+}
+
+/// Media Foundation counts in units of 100 ns, streams at 90 kHz.
+pub fn to_system(time: u64) -> i64 {
+    (time * 1000 / 9) as i64
+}
+
+pub fn texture_of(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32)> {
+    // SAFETY: the pointer is for an interface of the type that is asked for.
+    unsafe {
+        let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+        let mut texture = std::ptr::null_mut();
+        buffer.GetResource(&ID3D11Texture2D::IID, &mut texture)?;
+        Ok((ID3D11Texture2D::from_raw(texture), buffer.GetSubresourceIndex()?))
     }
 }

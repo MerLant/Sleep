@@ -9,19 +9,14 @@ mod view;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    AppContext, Context, Entity, ListAlignment, ListState, NativeView, PathPromptOptions, Subscription, Task, Window,
-    px,
-};
+use gpui::{AppContext, Context, Entity, ListAlignment, ListState, PathPromptOptions, Subscription, Task, Window, px};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
-use sleep_client::backend::{Credentials, HistoryRequest, Screen};
+use sleep_client::backend::{Credentials, HistoryRequest};
 use sleep_client::settings::{Heard, Volumes};
 use sleep_client::{Client, Command, Incoming, Update};
-use sleep_plugin_host::viewer::{Picture, Viewer, Watcher};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -41,7 +36,7 @@ enum Stage {
 /// What is between the list and the messages. If nothing is, messages take its place.
 #[derive(Default, PartialEq)]
 enum Center {
-    /// The screen we watch, if any.
+    /// What a plugin has on the stage, if any does.
     #[default]
     Content,
     /// Everybody on the server.
@@ -77,7 +72,7 @@ enum Deleting {
 #[derive(PartialEq)]
 enum Pending {
     Delete(Deleting),
-    Move(ChannelId, Option<UserId>),
+    Move(ChannelId),
     Plugin(String, Ask),
 }
 
@@ -104,18 +99,6 @@ impl Listed {
     }
 }
 
-struct Watching {
-    user: UserId,
-    size: Option<(u32, u32)>,
-    paused: bool,
-    surface: Surface,
-}
-
-enum Surface {
-    Native(NativeView),
-    Frames(Screen, Option<Arc<gpui::RenderImage>>),
-}
-
 /// Discarded as a unit when leaving the server.
 #[derive(Default)]
 struct Session {
@@ -123,18 +106,15 @@ struct Session {
     /// `Some` while the field for the name of a new room or topic is open.
     creating: Option<ChannelKind>,
     pending: Option<Pending>,
-    /// Whose screen to open as soon as the room is connected.
-    to_watch: Option<UserId>,
     invite: Option<String>,
     typing: HashMap<UserId, (ChannelId, Instant)>,
     /// Whose menu is open.
     tuned: Option<UserId>,
     drafts: HashMap<ChannelId, String>,
-    /// The screen we watch takes the place of messages, too. Kept for the next one.
+    /// The stage takes the place of messages, too. Kept for the next one.
     chat_hidden: bool,
     /// The sliders of volumes, made when they are first shown.
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
-    watching: Option<Watching>,
 }
 
 impl Session {
@@ -144,9 +124,9 @@ impl Session {
         confirmed
     }
 
-    fn moving(&self) -> Option<(ChannelId, Option<UserId>)> {
+    fn moving(&self) -> Option<ChannelId> {
         match self.pending {
-            Some(Pending::Move(channel, watch)) => Some((channel, watch)),
+            Some(Pending::Move(channel)) => Some(channel),
             _ => None,
         }
     }
@@ -313,7 +293,6 @@ impl AppView {
             Update::SignedIn => self.stage = Stage::Main,
             Update::SignedOut(reason) => {
                 self.stage = Stage::SignedOut(reason);
-                self.clear_viewer(cx);
                 self.session = Session::default();
                 self.center = Center::default();
                 self.tab = Tab::default();
@@ -332,53 +311,19 @@ impl AppView {
                 if self.session.moving().is_some() {
                     self.session.pending = None;
                 }
-                self.clear_viewer(cx);
-            }
-            Update::VoiceConnected => {
-                if let Some(user) = self.session.to_watch.take()
-                    && self
-                        .client
-                        .model
-                        .voice
-                        .get(&user)
-                        .is_some_and(|v| v.sharing && self.client.model.in_room(v.channel_id))
-                {
-                    self.watch(user, window, cx);
-                }
             }
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
             Update::PluginsShown => self.plugins_changed(),
             Update::PluginUi(plugin, action) => self.ui_action(plugin, action, cx),
-            Update::WatchEnded { reason, .. } => {
-                self.clear_viewer(cx);
-                if let Some(reason) = reason {
-                    self.notify(format!("Просмотр остановлен: {reason}"), cx);
-                }
-            }
-            Update::Picture => {
-                if let Some(Watching { surface: Surface::Frames(screen, image), size, .. }) = &mut self.session.watching
-                    && let Some(Picture { width, height, data }) = screen.take()
-                    && let Some(buffer) = image::RgbaImage::from_raw(width, height, data)
-                {
-                    let frame = gpui::RenderImage::new(vec![image::Frame::new(buffer)]);
-                    if let Some(old) = image.replace(Arc::new(frame)) {
-                        cx.drop_image(old, None);
-                    }
-                    *size = Some((width, height));
-                }
-            }
-            Update::Drawn(user, dimensions) => {
-                if let Some(w) =
-                    self.session.watching.as_mut().filter(|w| w.user == user && matches!(w.surface, Surface::Native(_)))
-                {
-                    w.size = Some(dimensions);
-                }
-            }
             Update::Invite(code) => self.session.invite = Some(code),
             Update::Notice(text) => self.notify(text, cx),
             Update::Meters(meters) => self.nodes.metered(meters),
             // All there is to it has been done by the client.
-            Update::Online(_) | Update::History(..) | Update::Muted { .. } | Update::Speaking { .. } => {}
+            Update::Online(_)
+            | Update::VoiceConnected
+            | Update::History(..)
+            | Update::Muted { .. }
+            | Update::Speaking { .. } => {}
         }
     }
 
@@ -421,11 +366,6 @@ impl AppView {
                 let here = self.client.model.voice.get(&user).filter(|v| self.client.model.in_room(v.channel_id));
                 if self.session.tuned == Some(user) && here.is_none() {
                     self.session.tuned = None;
-                }
-            }
-            ServerEvent::WatchPaused { user_id, paused } => {
-                if let Some(w) = self.session.watching.as_mut().filter(|w| w.user == *user_id) {
-                    w.paused = *paused;
                 }
             }
             _ => {}
@@ -575,7 +515,7 @@ impl AppView {
         });
     }
 
-    /// Dismiss only the first active layer, leaving the call and screen open.
+    /// Dismiss only the first active layer, leaving the call and the stage as they are.
     fn escape(&mut self) -> bool {
         if self.session.pending.take().is_some()
             || self.session.tuned.take().is_some()
@@ -588,26 +528,23 @@ impl AppView {
 
     // ---- voice ----
 
-    /// Goes to a room, and there opens somebody's screen.
-    fn join_voice(&mut self, channel: ChannelId, watch: Option<UserId>) {
+    fn join_voice(&mut self, channel: ChannelId) {
         if self.client.model.in_room(channel) {
             return;
         }
         if self.client.plugins.streaming() {
-            self.session.pending = Some(Pending::Move(channel, watch));
+            self.session.pending = Some(Pending::Move(channel));
             return;
         }
-        self.move_to(channel, watch);
+        self.move_to(channel);
     }
 
-    fn move_to(&mut self, channel: ChannelId, watch: Option<UserId>) {
+    fn move_to(&mut self, channel: ChannelId) {
         self.session.pending = None;
-        self.session.to_watch = watch;
         self.client.send(Command::JoinVoice(channel));
     }
 
     fn leave_voice(&mut self) {
-        self.session.to_watch = None;
         self.client.send(Command::LeaveVoice);
     }
 
@@ -644,74 +581,6 @@ impl AppView {
             (slider, moved)
         });
         slider.clone()
-    }
-
-    /// Opens somebody's screen, and goes to their room if we are not there.
-    fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(watcher) = self.client.plugins.watcher() else {
-            return self.notify(format!("Чтобы смотреть экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx);
-        };
-        let Some(room) = self.client.model.voice.get(&user).map(|v| v.channel_id) else { return };
-        if !self.client.model.in_room(room) {
-            return self.join_voice(room, Some(user));
-        }
-        if self.client.model.room.is_some_and(|r| !r.connected) {
-            self.session.to_watch = Some(user);
-            return;
-        }
-        self.center = Center::Content;
-        match self.open_viewer(watcher, user, window, cx) {
-            Ok((viewer, surface)) => {
-                self.clear_viewer(cx);
-                self.session.watching = Some(Watching { user, size: None, paused: false, surface });
-                self.client.watch(user, viewer);
-            }
-            Err(e) => self.notify(format!("Просмотр не запущен: {e}"), cx),
-        }
-    }
-
-    /// Puts the plugin's view into the window. Without one, because the plugin or
-    /// the system has no such thing, we draw the pictures.
-    fn open_viewer(
-        &self,
-        watcher: Watcher,
-        user: UserId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(Viewer, Surface), String> {
-        // A new one, so that nothing is left in it from the previous viewer.
-        let screen = Screen::default();
-        let open = |native| watcher.open(native, self.client.on_shown(user, screen.clone()));
-        let viewer = open(true)?;
-        let Some(view) = viewer.view() else { return Ok((viewer, Surface::Frames(screen, None))) };
-        // SAFETY: we are on the main thread, and the plugin promises a new view
-        // of the system's kind.
-        match unsafe { NativeView::new(view, window, cx) } {
-            Ok(native) => {
-                native.set_background(gpui::black(), cx);
-                Ok((viewer, Surface::Native(native)))
-            }
-            Err(e) => {
-                tracing::info!("the plugin cannot draw in this window: {e:#}");
-                drop(viewer);
-                Ok((open(false)?, Surface::Frames(screen, None)))
-            }
-        }
-    }
-
-    fn watched(&self) -> Option<UserId> {
-        self.session.watching.as_ref().map(|w| w.user)
-    }
-
-    fn clear_viewer(&mut self, cx: &mut Context<Self>) {
-        if let Some(Watching { surface: Surface::Frames(_, Some(image)), .. }) = self.session.watching.take() {
-            cx.drop_image(image, None);
-        }
-    }
-
-    fn stop_watching(&mut self, cx: &mut Context<Self>) {
-        self.clear_viewer(cx);
-        self.client.stop_watching();
     }
 
     // ---- plugins ----

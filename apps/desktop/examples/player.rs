@@ -1,8 +1,8 @@
-//! Plays a test video with a video plugin, the way the client shows a screen:
+//! Plays a test video with a plugin that watches, the way the client shows a screen:
 //! in the plugin's view, or as pictures from memory. For trying out a plugin,
 //! and for measuring how smooth it is; the button switches between the two.
 //!
-//! `cargo run --release -p sleep-desktop --example player -- <video plugin folder> [option]...`
+//! `cargo run --release -p sleep-desktop --example player -- <folder of a plugin that watches> [option]...`
 //!
 //! * `memory`: start with pictures from memory
 //! * `window` or `slot`: keep changing the size of the window, or of the video in it
@@ -14,7 +14,9 @@
 //! * `4k`: 3840x2160 instead of 1920x1080
 //! * a number: quit after so many seconds
 
+use std::ffi::c_void;
 use std::path::Path;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -26,7 +28,11 @@ use gpui::{
     px, rgb, rgba, size,
 };
 use openh264_plugin::{Encoder, Frame};
-use sleep_plugin_host::viewer::{Picture, Shown, Viewer, Watcher};
+use sleep_plugin::events::Listener;
+use sleep_plugin::state::{Person, State, Voice};
+use sleep_plugin::stream::{self, Ask, Received, Sink};
+use sleep_plugin::ui::{Input, Picture, Pictures, Place, Surface, What};
+use sleep_plugin::{Action, Client};
 use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig, suggested_bitrate};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -78,23 +84,67 @@ fn record(width: u32, height: u32) -> Vec<Vec<u8>> {
 
 #[derive(Default)]
 struct Counters {
-    decoded: AtomicU32,
+    sent: AtomicU32,
+    /// Keyframes that the plugin has asked for: it could not keep up, or had to start anew.
+    asked: AtomicU32,
     rendered: AtomicU32,
 }
 
-/// Plays until `stop` is set.
-fn play(packets: &[Vec<u8>], interval: Duration, mut viewer: Viewer, counters: &Counters, stop: &AtomicBool) {
+/// Somebody who shares their screen.
+const SHARER: i64 = 7;
+const ROOM: i64 = 1;
+
+/// Has the plugin watch somebody, as if the user had clicked on its button.
+fn watch(folder: &Path) -> Result<(Surface, Sink)> {
+    let library = sleep_plugin_host::loader::load(folder).map_err(|e| anyhow!(e))?;
+    let (tx, actions) = mpsc::channel();
+    // Both live as long as the player.
+    let listener = Box::leak(Box::new(Listener::new(move |a| drop(tx.send(a)))));
+    let data = std::env::temp_dir().join(format!("sleep-player-{}", std::process::id()));
+    let client = Client::new(listener.events(), library.directory.clone(), data);
+    let voice = Voice { room: ROOM, speaking: false, muted: false, deafened: false, sharing: true };
+    let sharer = Person { id: SHARER, name: "Тест".into(), online: true, voice: Some(voice) };
+    let state = State { people: vec![sharer], room: Some(ROOM), connected: true, stage: true, ..State::default() };
+    client.set_state(Arc::new(state));
+    let plugin = Box::leak(Box::new((library.exports.open)(client).map_err(|e| anyhow!(e))?));
+    plugin.input(&format!("watch:{SHARER}"), Input::Click);
+    let sink = actions.try_iter().find_map(|a| match a {
+        Action::Stream(stream::Action::Receive { sink, .. }) => Some(sink),
+        _ => None,
+    });
+    let mut surface = None;
+    for part in plugin.view().iter().filter(|p| p.place == Place::Stage) {
+        part.view.walk(&mut |v| {
+            if let What::Surface(found) = &v.what {
+                surface = Some(found.clone());
+            }
+        });
+    }
+    surface.zip(sink).context("the plugin cannot show what others share")
+}
+
+/// Plays until the program ends. Begins anew whenever the plugin needs a keyframe.
+fn play(packets: &[Vec<u8>], interval: Duration, sink: &Sink, counters: &Arc<Counters>) {
+    let (known, wanted) = (counters.clone(), Arc::new(AtomicBool::new(false)));
+    let asked = wanted.clone();
+    sink.attach(move |ask| {
+        if ask == Ask::Keyframe {
+            known.asked.fetch_add(1, Ordering::Relaxed);
+            asked.store(true, Ordering::Relaxed);
+        }
+    });
     let start = Instant::now();
-    for (n, packet) in packets.iter().cycle().enumerate() {
-        let due = start + interval * n as u32;
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        if stop.load(Ordering::Relaxed) {
-            return;
+    let mut next = 0;
+    for n in 0..=u32::MAX {
+        std::thread::sleep((start + interval * n).saturating_duration_since(Instant::now()));
+        if wanted.swap(false, Ordering::Relaxed) {
+            next = 0;
         }
-        match viewer.decode(packet, (interval * n as u32).as_micros() as u64 * 9 / 100) {
-            Ok(()) => drop(counters.decoded.fetch_add(1, Ordering::Relaxed)),
-            Err(e) => eprintln!("cannot decode: {e}"),
-        }
+        let time = (interval * n).as_micros() as u64 * 9 / 100;
+        let picture = stream::Picture { time, data: packets[next][..].into(), keyframe: next == 0, contiguous: true };
+        sink.send(Received::Picture(picture));
+        counters.sent.fetch_add(1, Ordering::Relaxed);
+        next = (next + 1) % packets.len();
     }
 }
 
@@ -106,13 +156,11 @@ enum Resize {
 }
 
 struct Player {
-    watcher: Watcher,
-    packets: Arc<Vec<Vec<u8>>>,
-    interval: Duration,
-    stop: Arc<AtomicBool>,
+    surface: Surface,
     /// The newest picture from memory; the UI is woken when there is one.
     waiting: Arc<Mutex<Option<Picture>>>,
     wake: UnboundedSender<()>,
+    listener: Option<Listener<Picture>>,
     native: Option<NativeView>,
     image: Option<Arc<RenderImage>>,
     counters: Arc<Counters>,
@@ -124,46 +172,37 @@ struct Player {
 }
 
 impl Player {
-    fn open(&self, native: bool) -> Result<Viewer> {
+    fn open(&mut self, native: bool) -> Result<Option<NonNull<c_void>>> {
         let (waiting, wake) = (self.waiting.clone(), self.wake.clone());
-        let viewer = self.watcher.open(native, move |shown| match shown {
-            Shown::Picture(picture) => {
-                if waiting.lock().unwrap().replace(picture).is_none() {
-                    let _ = wake.send(());
-                }
+        let listener = Listener::new(move |picture| {
+            if waiting.lock().unwrap().replace(picture).is_none() {
+                let _ = wake.send(());
             }
-            Shown::Drawn { width, height } => println!("the plugin draws {width}x{height}"),
         });
-        viewer.map_err(|e| anyhow!(e))
+        let view = self.surface.open(native, Pictures::new(listener.events()));
+        self.listener = Some(listener);
+        view.map_err(|e| anyhow!(e))
     }
 
-    fn open_native(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<Viewer> {
-        let viewer = self.open(true)?;
-        let view = viewer.view().context("the plugin has no view")?;
+    fn open_native(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let view = self.open(true)?.context("the plugin has no view")?;
         // SAFETY: on the main thread, and the plugin promises a new view of the
         // system's kind.
         let native = unsafe { NativeView::new(view, window, cx) }?;
         native.set_background(if self.show_lag { rgb(0xff00ff) } else { rgb(0x000000) }, cx);
         self.native = Some(native);
-        Ok(viewer)
+        Ok(())
     }
 
     fn start(&mut self, native: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.stop = Arc::default();
         self.native = None;
-        let viewer = if native { self.open_native(window, cx) } else { Err(anyhow!("asked not to")) };
-        let viewer = viewer.or_else(|e| {
+        let opened = if native { self.open_native(window, cx) } else { Err(anyhow!("asked not to")) };
+        let opened = opened.or_else(|e| {
             println!("pictures from memory: {e:#}");
-            self.open(false)
+            self.open(false).map(drop)
         });
-        match viewer {
-            Ok(viewer) => {
-                let (packets, interval) = (self.packets.clone(), self.interval);
-                let (counters, stop) = (self.counters.clone(), self.stop.clone());
-                std::thread::spawn(move || play(&packets, interval, viewer, &counters, &stop));
-            }
-            Err(e) => eprintln!("no viewer: {e}"),
+        if let Err(e) = opened {
+            eprintln!("no viewer: {e}");
         }
         cx.notify();
     }
@@ -270,9 +309,8 @@ impl Render for Player {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let folder = Path::new(args.first().context("usage: player <video plugin folder> [option]...")?);
-    let plugin = sleep_plugin_host::loader::load(folder).map_err(|e| anyhow!(e))?;
-    let watcher = Watcher::of(plugin).context("the plugin cannot show what others share")?;
+    let folder = Path::new(args.first().context("usage: player <folder of a plugin that watches> [option]...")?);
+    let (surface, sink) = watch(folder)?;
     let has = |name: &str| args.iter().any(|a| a == name);
     let seconds: Option<u64> = args.iter().skip(1).find_map(|a| a.parse().ok());
     let resize = match () {
@@ -284,7 +322,10 @@ fn main() -> Result<()> {
     let interval = Duration::from_secs_f64(1.0 / if has("drift") { 60.2 } else { f64::from(FPS) });
     let (width, height) = if has("4k") { (3840, 2160) } else { (1920, 1080) };
     println!("encoding {LOOP} pictures of {width}x{height}");
-    let packets = Arc::new(record(width, height));
+    let packets = record(width, height);
+    let counters = Arc::new(Counters::default());
+    let known = counters.clone();
+    std::thread::spawn(move || play(&packets, interval, &sink, &known));
 
     gpui_platform::application().run(move |cx| {
         let options = WindowOptions {
@@ -296,14 +337,11 @@ fn main() -> Result<()> {
         let opened = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let (wake, mut woken) = unbounded_channel();
-                let counters = Arc::new(Counters::default());
                 let mut this = Player {
-                    watcher,
-                    packets,
-                    interval,
-                    stop: Arc::default(),
+                    surface,
                     waiting: Arc::default(),
                     wake,
+                    listener: None,
                     native: None,
                     image: None,
                     counters: counters.clone(),
@@ -332,8 +370,9 @@ fn main() -> Result<()> {
                         let time = start.elapsed().as_secs_f64();
                         let rate = |c: &AtomicU32| f64::from(c.swap(0, Ordering::Relaxed)) / time;
                         let report = format!(
-                            "декодировано {:.0} к/с, отрисовок UI {:.0} в с",
-                            rate(&counters.decoded),
+                            "отправлено {:.0} к/с, просьб о ключевом кадре {:.0}, отрисовок UI {:.0} в с",
+                            rate(&counters.sent),
+                            rate(&counters.asked),
                             rate(&counters.rendered)
                         );
                         println!("{report}");

@@ -1,4 +1,4 @@
-//! OpenH264, on the CPU.
+//! The encoder of OpenH264, on the CPU.
 
 use std::sync::Arc;
 
@@ -6,9 +6,8 @@ use openh264::OpenH264API;
 use openh264::encoder::{
     BitRate, Encoder as H264Encoder, EncoderConfig as H264Config, FrameRate, FrameType, RateControlMode, UsageType,
 };
-use openh264::formats::{YUVBuffer, YUVSource};
+use openh264::formats::YUVBuffer;
 
-use sleep_plugin::stream::{self, Pictures};
 use sleep_plugin_kit::encoding::{self, EncoderConfig, OnPacket};
 
 /// Rows of `stride` bytes, 8-bit BGRA. Clones share them.
@@ -113,30 +112,4 @@ fn to_i420(f: &Frame, width: usize, height: usize) -> YUVBuffer {
         }
     }
     YUVBuffer::from_vec(out, width, height)
-}
-
-/// Leaves drawing to the client.
-pub struct Viewer {
-    inner: openh264::decoder::Decoder,
-    pictures: Pictures,
-}
-
-impl Viewer {
-    pub fn new(pictures: Pictures) -> Result<Self, String> {
-        Ok(Self { inner: openh264::decoder::Decoder::new().map_err(text)?, pictures })
-    }
-}
-
-impl stream::Viewer for Viewer {
-    fn decode(&mut self, data: &[u8], _time: u64) -> Result<(), String> {
-        let Some(yuv) = self.inner.decode(data).map_err(text)? else { return Ok(()) };
-        let (width, height) = yuv.dimensions();
-        let mut pixels = vec![0; width * height * 4];
-        yuv.write_rgba8(&mut pixels);
-        for p in pixels.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
-        }
-        self.pictures.send(width as u32, height as u32, width as u32 * 4, &pixels);
-        Ok(())
-    }
 }

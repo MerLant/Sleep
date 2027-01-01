@@ -6,8 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
-name = "Экран на Windows"
-about = "Показывает экран со звуком и смотрит чужой на видеокарте"
+name = "Показ экрана на Windows"
+about = "Показывает экран со звуком на видеокарте"
 platforms = ["windows"]
 
 [lib]
@@ -42,7 +42,6 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# The tests go through the client's side of the interface.
+# The other codec, to check that they understand each other.
 [target.'cfg(windows)'.dev-dependencies]
 openh264.workspace = true
-sleep-plugin-host.workspace = true

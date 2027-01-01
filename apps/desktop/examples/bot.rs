@@ -1,10 +1,9 @@
 //! A test participant: joins the first voice channel, hums, plays a higher tone
 //! like a soundpad, and shares a moving test picture with sound. Lets one person try voice and screen sharing.
 //!
-//! `cargo run -p sleep-desktop --example bot -- <host:port> <token> <video plugin folder> [seconds]`
+//! `cargo run -p sleep-desktop --example bot -- <host:port> <token> [seconds]`
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,25 +13,25 @@ use futures_util::{SinkExt, StreamExt};
 use openh264_plugin::{Encoder, Frame};
 use sleep_media_audio::ScreenEncoder;
 use sleep_media_core::{EncodedFrame, Peer, PeerCommand, PeerEvent};
-use sleep_plugin_host::viewer::{Shown, Watcher};
+use sleep_plugin::events::Listener;
+use sleep_plugin::ui::{self, Picture};
 use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig};
+use sleep_plugin_kit::watching::{Pictures, Viewer as _};
 use sleep_protocol::*;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
-/// The examples have to encode pictures of their own, not a screen.
+/// Pictures of its own, not a screen, and no window to watch in.
 #[path = "../../../plugins/video-portable/src/codec.rs"]
 #[allow(dead_code)]
 mod openh264_plugin;
+#[path = "../../../plugins/watch-portable/src/decoder.rs"]
+mod openh264_viewer;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let [_, server, token, plugin, rest @ ..] = args.as_slice() else {
-        bail!("usage: bot <host:port> <token> <video plugin folder> [seconds]")
-    };
-    let plugin = sleep_plugin_host::loader::load(Path::new(plugin)).map_err(|e| anyhow!(e))?;
-    let watcher = Watcher::of(plugin).context("the plugin cannot show what others share")?;
+    let [_, server, token, rest @ ..] = args.as_slice() else { bail!("usage: bot <host:port> <token> [seconds]") };
     let seconds = rest.first().map_or(Ok(3600), |s| s.parse())?;
 
     let mut request = format!("ws://{server}/api/v1/ws").into_client_request()?;
@@ -63,15 +62,15 @@ async fn main() -> Result<()> {
 
     // Watches whoever shares and reports what arrives.
     let (mut pictures, mut size) = (0u64, (0, 0));
-    let on_shown = move |shown| {
-        let Shown::Picture(p) = shown else { return };
+    let listener = Listener::new(move |p: Picture| {
         pictures += 1;
         if pictures % 60 == 1 || size != (p.width, p.height) {
             size = (p.width, p.height);
             println!("screen: picture {pictures}, {}x{}", p.width, p.height);
         }
-    };
-    let mut viewer = watcher.open(false, on_shown).map_err(|e| anyhow!(e))?;
+    });
+    let pictures = Pictures::new(ui::Pictures::new(listener.events()), |_, _| {});
+    let mut viewer = openh264_viewer::Viewer::new(pictures).map_err(|e| anyhow!(e))?;
 
     let (mut me, mut session) = (UserId(0), 0);
     let (mut heard, mut clips, mut tracks) = (0u64, 0u64, HashMap::new());

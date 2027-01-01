@@ -6,6 +6,8 @@ use std::sync::Arc;
 /// What the user sees. Ids are the server's.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
+    /// Address of the server, as the user has typed it.
+    pub server: String,
     /// The user. `None` until they have signed in.
     pub me: Option<i64>,
     pub people: Vec<Person>,
@@ -20,8 +22,10 @@ pub struct State {
     /// The topic that is open, and the messages of it that are loaded.
     pub topic: Option<i64>,
     pub messages: Arc<[Message]>,
-    /// Whose screen is watched.
+    /// Whose [stream](crate::stream::Incoming) the user gets, by whichever plugin.
     pub watching: Option<i64>,
+    /// No page covers the [stage](crate::ui::Place::Stage).
+    pub stage: bool,
     /// Which of the plugin's own pages is open.
     pub page: Option<String>,
     /// Whether the others get the plugin's [stream](crate::stream::Outgoing).
@@ -45,6 +49,7 @@ pub struct Voice {
     pub speaking: bool,
     pub muted: bool,
     pub deafened: bool,
+    /// Others in the room can get a [stream](crate::stream::Stream::receive) of theirs.
     pub sharing: bool,
 }
 

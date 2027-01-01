@@ -1,8 +1,6 @@
 //! What the user has chosen. Where it is kept is up to the program; it is changed only by
 //! methods of [`Client`](crate::Client), which keep it and make use of it at once.
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 use sleep_media_audio::graph::{self, Graph};
 use sleep_media_audio::{Extension, Gains};
@@ -14,8 +12,6 @@ pub enum Heard {
     Voice,
     /// Clips they play. Of ourselves, those we play and hear.
     Sounds,
-    /// The sound of their screen.
-    Screen,
 }
 
 /// How loud a participant is, in percent. User ids mean something only together
@@ -26,7 +22,6 @@ pub struct Volumes {
     pub user: UserId,
     pub voice: u32,
     pub sounds: u32,
-    pub screen: u32,
 }
 
 impl Volumes {
@@ -71,28 +66,20 @@ impl Default for Settings {
     }
 }
 
-/// What the backend needs of the settings: how everything sounds on the current server.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Sound {
-    /// The rest of it is up to the backend.
-    pub engine: sleep_media_audio::Settings,
-    /// Of those whose volume has been changed.
-    pub screens: HashMap<UserId, f32>,
-}
-
 impl Settings {
-    pub(crate) fn audible(&self) -> Sound {
-        let here = || self.volumes.iter().filter(|v| v.server == self.server);
+    /// What the backend needs of the settings: how everything sounds on the current server.
+    /// The rest of it is up to the backend.
+    pub(crate) fn audible(&self) -> sleep_media_audio::Settings {
+        let here = self.volumes.iter().filter(|v| v.server == self.server);
         let gains = |v: &Volumes| Gains { voice: Volumes::gain(v.voice), sounds: Volumes::gain(v.sounds) };
-        let engine = sleep_media_audio::Settings {
+        sleep_media_audio::Settings {
             input: self.input_device.clone(),
             output: self.output_device.clone(),
             graph: self.running(),
             only_speech: self.only_speech,
-            gains: here().map(|v| (v.user.0, gains(v))).collect(),
+            gains: here.map(|v| (v.user.0, gains(v))).collect(),
             ..Default::default()
-        };
-        Sound { engine, screens: here().map(|v| (v.user, Volumes::gain(v.screen))).collect() }
+        }
     }
 
     /// In percent.
@@ -102,7 +89,6 @@ impl Settings {
             .map_or(Volumes::NORMAL, |v| match heard {
                 Heard::Voice => v.voice,
                 Heard::Sounds => v.sounds,
-                Heard::Screen => v.screen,
             })
             .min(Volumes::MAX)
     }
@@ -110,8 +96,8 @@ impl Settings {
     pub(crate) fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
         let known = self.volumes.iter().position(|v| v.user == user && v.server == self.server);
         let at = known.unwrap_or_else(|| {
-            let [voice, sounds, screen] = [Volumes::NORMAL; 3];
-            self.volumes.push(Volumes { server: self.server.clone(), user, voice, sounds, screen });
+            let [voice, sounds] = [Volumes::NORMAL; 2];
+            self.volumes.push(Volumes { server: self.server.clone(), user, voice, sounds });
             self.volumes.len() - 1
         });
         let volume = &mut self.volumes[at];
@@ -119,7 +105,6 @@ impl Settings {
         match heard {
             Heard::Voice => volume.voice = percent,
             Heard::Sounds => volume.sounds = percent,
-            Heard::Screen => volume.screen = percent,
         }
     }
 
@@ -191,18 +176,17 @@ mod tests {
         let (one, two) = (UserId(1), UserId(2));
         s.set_volume(one, Heard::Voice, 50);
         s.set_volume(one, Heard::Sounds, 0);
-        s.set_volume(two, Heard::Screen, 900);
+        s.set_volume(two, Heard::Voice, 900);
         let mut s = parse(&toml::to_string_pretty(&s).unwrap());
-        let volumes =
-            |s: &Settings, user| [Heard::Voice, Heard::Sounds, Heard::Screen].map(|heard| s.volume(user, heard));
-        assert_eq!((volumes(&s, one), volumes(&s, two)), ([50, 0, 100], [100, 100, 200]));
+        let volumes = |s: &Settings, user| [Heard::Voice, Heard::Sounds].map(|heard| s.volume(user, heard));
+        assert_eq!((volumes(&s, one), volumes(&s, two)), ([50, 0], [200, 100]));
         let sound = s.audible();
-        assert_eq!(sound.engine.gains[&1], Gains { voice: 0.25, sounds: 0.0 });
-        assert_eq!((sound.engine.gains[&2], sound.screens[&two]), (Gains::default(), 4.0));
+        assert_eq!(sound.gains[&1], Gains { voice: 0.25, sounds: 0.0 });
+        assert_eq!(sound.gains[&2], Gains { voice: 4.0, sounds: 1.0 });
         // Somebody else has the same number there.
         s.server = "b".into();
-        assert_eq!(volumes(&s, one), [100; 3]);
-        assert!(s.audible().engine.gains.is_empty() && s.audible().screens.is_empty());
+        assert_eq!(volumes(&s, one), [100; 2]);
+        assert!(s.audible().gains.is_empty());
     }
 
     #[test]

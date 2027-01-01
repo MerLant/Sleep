@@ -203,22 +203,22 @@ impl AppView {
 
     // ---- the window ----
 
-    /// The list, what we watch or have opened, and the messages: everything has a place of
+    /// The list, what is open or on the stage, and the messages: everything has a place of
     /// its own, whatever else is open.
     fn main_view(&mut self, width: gpui::Pixels, cx: &mut Cx) -> Div {
         let wide = width > px(1080.0);
         let menu = self.participant_menu(cx).map(|menu| {
-            // Over the list: a native video layer would cover it anywhere else.
+            // Over the list, where it covers nothing that somebody looks at.
             menu.absolute().left(px(6.0)).bottom(px(STRIP_HEIGHT + 6.0))
         });
         let stage = match &self.center {
             Center::Settings => Some(self.settings_view(cx).into_any_element()),
             Center::People => Some(self.members_view(cx).into_any_element()),
             Center::Page(plugin, page) => Some(self.page_view(plugin, page, cx)),
-            Center::Content => self.screen_view(wide, cx),
+            Center::Content => self.stage_view(cx),
         };
         let beside = stage.is_some();
-        let hidden = self.session.chat_hidden && self.session.watching.is_some() && self.center == Center::Content;
+        let hidden = self.session.chat_hidden && self.has_stage();
         let chat = (!hidden).then(|| {
             if let Some(channel) = self.session.selected {
                 self.client.model.unread.remove(&channel);
@@ -248,7 +248,7 @@ impl AppView {
                 d.child(div().px_4().py_1().text_xs().text_color(color::moon()).child("Нет связи, переподключаюсь…"))
             })
             .child(div().flex_1().min_h_0().child(middle))
-            // In the flow, not above it: nothing can cover a screen that a plugin draws.
+            // In the flow, not above it, so that it covers nothing.
             .children(
                 self.notice.clone().map(|text| {
                     div().flex_none().mx_4().my_2().px_4().py_2().rounded_lg().bg(color::raised()).child(text)
@@ -304,7 +304,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .when(self.session.watching.is_some() && self.center == Center::Content, |d| {
+                    .when(self.has_stage(), |d| {
                         d.child(
                             toggle("toggle-chat", "Чат", !self.session.chat_hidden)
                                 .tooltip(if self.session.chat_hidden {
@@ -366,74 +366,6 @@ impl AppView {
                     this.session.invite = None;
                 },
             )))
-    }
-
-    /// A screen, and below it what belongs to it: nothing can lie over the picture.
-    fn screen_view(&mut self, wide: bool, cx: &mut Cx) -> Option<AnyElement> {
-        let watching = self.session.watching.as_ref()?;
-        let (user, size, paused) = (watching.user, watching.size, watching.paused);
-        let picture = match &watching.surface {
-            super::Surface::Native(view) => Some(view.clone().into_any_element()),
-            super::Surface::Frames(_, image) => {
-                image.clone().map(|i| gpui::img(i).object_fit(gpui::ObjectFit::Contain).size_full().into_any_element())
-            }
-        };
-        let title = match size {
-            Some((width, height)) if wide => format!("{} · {width}×{height}", self.client.model.name(user)),
-            _ => self.client.model.name(user).to_owned(),
-        };
-        let volume = self.volume(user, Heard::Screen, cx).into_any_element();
-        let [before, after] = self.around(&Region::Screen, cx);
-        let screen =
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .relative()
-                        .bg(gpui::black())
-                        .children(picture)
-                        .when(size.is_none() && !paused, |d| {
-                            d.child(div().absolute().inset_0().child(empty("", "Ждём картинку…")))
-                        }),
-                )
-                // Below the picture: a native video layer would cover it.
-                .when(paused, |d| {
-                    d.child(
-                        div().flex_none().px_4().py_2().bg(color::panel()).text_sm().text_color(color::moon()).child(
-                            "Картинка на паузе: не хватает скорости интернета. Звук идёт, картинка вернётся сама",
-                        ),
-                    )
-                })
-                .child(
-                    div()
-                        .relative()
-                        .h(px(40.0))
-                        .flex_none()
-                        .px_4()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .children(before)
-                        .child(icon("monitor-up").size_4().flex_none().text_color(color::moon()))
-                        .child(div().flex_1().min_w(px(40.0)).child(full_name("screen-name", title)))
-                        .child(icon("volume-2").size_3p5().flex_none().text_color(color::faint()))
-                        .when(wide, |d| {
-                            d.child(div().flex_none().text_xs().text_color(color::muted()).child("Звук стрима"))
-                        })
-                        .child(div().w(px(if wide { 150.0 } else { 120.0 })).flex_none().child(volume))
-                        .child(
-                            icon_button("stop-watching", "x", "Закрыть экран")
-                                .small()
-                                .label(if wide { "Закрыть экран" } else { "Закрыть" })
-                                .on_click(act(cx, |this, cx| this.stop_watching(cx))),
-                        )
-                        .children(after),
-                );
-        Some(screen.into_any_element())
     }
 
     /// Everybody on the server.
@@ -518,7 +450,7 @@ impl AppView {
 
     // ---- below: the call ----
 
-    /// Keep the call controls below both the chat and the native video surface.
+    /// Keep the call controls below both the chat and the stage.
     fn strip(&self, cx: &mut Cx) -> impl IntoElement {
         let room = self.client.model.room.as_ref().map(|v| {
             let name = self.client.model.channel(v.channel).map(|c| c.name.clone()).unwrap_or_default();
@@ -647,13 +579,13 @@ impl AppView {
                     .when(!mine, |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(color::raised()).text_color(color::text()))
-                            .on_click(act(cx, move |this, _| this.join_voice(id, None)))
+                            .on_click(act(cx, move |this, _| this.join_voice(id)))
                     })
                     .child(icon("volume-2").size_4().flex_none())
                     .child(div().flex_1().min_w_0().child(full_name(("voice-name", id.0 as usize), c.name.clone())))
                     .when(count > 0, |d| d.child(div().text_xs().text_color(color::voice()).child(count.to_string())))
                     .children(self.channel_bin(&c, cx));
-                let moving = self.session.moving().filter(|(to, _)| *to == id).map(|(_, watch)| {
+                let moving = self.session.moving().filter(|to| *to == id).map(|_| {
                     div()
                         .flex_none()
                         .h(px(MOVE))
@@ -671,7 +603,7 @@ impl AppView {
                                         .xsmall()
                                         .danger()
                                         .label("Перейти")
-                                        .on_click(act(cx, move |this, _| this.move_to(id, watch))),
+                                        .on_click(act(cx, move |this, _| this.move_to(id))),
                                 )
                                 .child(
                                     Button::new("move-no")
@@ -695,17 +627,13 @@ impl AppView {
     /// Somebody in a room.
     fn participant(&self, p: VoiceState, mine: bool, height: f32, cx: &mut Cx) -> AnyElement {
         let user = p.user_id;
-        let me = Some(user) == self.client.model.me;
         let name = self.client.model.name(user).to_owned();
         let speaking = self.client.model.speaking.contains(&user);
         let [before, after] = self.around(&Region::Person(user.0), cx);
+        let [left, right] = self.around(&Region::Participant(user.0), cx);
         // Only those we hear have something to set.
         let menu = mine && self.has_menu(p);
-        let tooltip = match (menu, p.sharing) {
-            (true, _) => format!("{name} · Громкость"),
-            (false, true) => format!("{name} · Показывает экран"),
-            (false, false) => name.clone(),
-        };
+        let tooltip = if menu { format!("{name} · Громкость") } else { name.clone() };
         div()
             .relative()
             .id(("person", user.0 as usize))
@@ -720,6 +648,7 @@ impl AppView {
             .text_xs()
             .text_color(if speaking { color::voice() } else { color::text() })
             .children(before)
+            .children(left)
             .child(
                 div()
                     .id(("person-name", user.0 as usize))
@@ -739,8 +668,7 @@ impl AppView {
                 let symbol = if p.deafened { "headphone-off" } else { "mic-off" };
                 d.child(icon(symbol).size_3p5().text_color(color::danger()))
             })
-            .when(p.sharing && me, |d| d.child(icon("monitor-up").size_3p5().text_color(color::moon())))
-            .when(p.sharing && !me, |d| d.child(self.screen_button(user, mine, cx)))
+            .children(right)
             .children(after)
             .when(menu, |d| {
                 let open = act(cx, move |this, _| this.session.tuned = Some(user));
@@ -755,40 +683,6 @@ impl AppView {
             .into_any_element()
     }
 
-    /// Shows that somebody shares their screen, and opens it.
-    fn screen_button(&self, user: UserId, mine: bool, cx: &mut Cx) -> impl IntoElement + use<> {
-        let watching = self.watched() == Some(user);
-        let closes = watching && self.center == Center::Content;
-        let coming = self.session.to_watch == Some(user);
-        let tooltip = match (watching, closes, coming, mine) {
-            (true, true, ..) => "Закрыть экран",
-            (true, false, ..) => "Вернуться к экрану",
-            (_, _, true, _) => "Подключаюсь…",
-            (_, _, _, true) => "Смотреть экран",
-            (_, _, _, false) => "Войти в комнату и смотреть экран",
-        };
-        let tone = if watching { color::voice() } else { color::moon() };
-        let button = icon_button(("watch", user.0 as usize), "monitor-up", tooltip)
-            .xsmall()
-            .outline()
-            .text_color(tone)
-            .when(watching, |b| b.border_color(tone))
-            .selected(watching)
-            .disabled(coming)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if closes {
-                    this.stop_watching(cx);
-                } else if watching {
-                    this.center = Center::Content;
-                } else {
-                    this.watch(user, window, cx);
-                }
-                cx.notify();
-            }));
-        // The row itself opens the menu.
-        div().flex_none().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(button)
-    }
-
     fn has_menu(&self, p: VoiceState) -> bool {
         !self.heard(p).is_empty() || self.has_parts(&Region::PersonMenu(p.user_id.0))
     }
@@ -799,7 +693,6 @@ impl AppView {
         [
             (Heard::Voice, "volume-2", "Голос", !mine),
             (Heard::Sounds, "music", "Саундпад", !mine || self.client.settings().plays_sounds()),
-            (Heard::Screen, "monitor-up", "Стрим", !mine && p.sharing),
         ]
         .into_iter()
         .filter(|(.., shown)| *shown)
@@ -1344,7 +1237,6 @@ impl AppView {
         let label = match heard {
             Heard::Voice => "Голос",
             Heard::Sounds => "Саундпад",
-            Heard::Screen => "Стрим",
         };
         div()
             .h_7()

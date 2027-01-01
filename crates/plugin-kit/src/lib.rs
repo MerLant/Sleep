@@ -5,6 +5,9 @@
 //! and sends it to the room, with [`programs`] for the sound and [`encoding`] for the
 //! picture. A plugin brings the [capture](capture::Start) and the
 //! [encoder](encoding::Encoder).
+//!
+//! So is watching what others share: [`watching`] has the button, the picture in the middle
+//! of the window and its volume. A plugin brings the [viewer](watching::Viewer).
 
 pub mod annexb;
 pub mod capture;
@@ -16,6 +19,7 @@ pub mod programs;
 pub mod showing;
 #[cfg(test)]
 mod testing;
+pub mod watching;
 
 pub use sleep_dsp::{filter, soft_clip};
 
