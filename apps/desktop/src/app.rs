@@ -22,7 +22,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use self::nodes::NodesPage;
 use self::plugin_ui::PluginUi;
+use crate::confirm::Confirm;
 use crate::plugins;
+use crate::store::{Installed, Outcome};
 
 #[derive(PartialEq)]
 enum Stage {
@@ -68,7 +70,7 @@ enum Deleting {
     Message(MessageId),
 }
 
-/// Only one action can be waiting for confirmation.
+/// What can be waiting for a second click.
 #[derive(PartialEq)]
 enum Pending {
     Delete(Deleting),
@@ -105,7 +107,7 @@ struct Session {
     selected: Option<ChannelId>,
     /// `Some` while the field for the name of a new room or topic is open.
     creating: Option<ChannelKind>,
-    pending: Option<Pending>,
+    pending: Confirm<Pending>,
     invite: Option<String>,
     typing: HashMap<UserId, (ChannelId, Instant)>,
     /// Whose menu is open.
@@ -118,15 +120,9 @@ struct Session {
 }
 
 impl Session {
-    fn confirmed(&mut self, action: Pending) -> bool {
-        let confirmed = self.pending.as_ref() == Some(&action);
-        self.pending = (!confirmed).then_some(action);
-        confirmed
-    }
-
     fn moving(&self) -> Option<ChannelId> {
-        match self.pending {
-            Some(Pending::Move(channel)) => Some(channel),
+        match self.pending.waiting() {
+            Some(Pending::Move(channel)) => Some(*channel),
             _ => None,
         }
     }
@@ -154,7 +150,7 @@ pub struct AppView {
     devices: (Vec<String>, Vec<String>),
     plugin_ui: PluginUi,
     /// Folders with a plugin, allowed to run or not.
-    plugins: Vec<plugins::Installed>,
+    plugins: Vec<Installed>,
     /// Plugin files that wait for an answer; the first one is asked about.
     offers: VecDeque<plugins::Offer>,
     /// Name of the plugin that is being unpacked.
@@ -309,7 +305,7 @@ impl AppView {
             Update::Voice(_) => {
                 self.session.tuned = None;
                 if self.session.moving().is_some() {
-                    self.session.pending = None;
+                    self.session.pending.cancel();
                 }
             }
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
@@ -506,7 +502,7 @@ impl AppView {
 
     /// The first click asks. The second one of a double click does not count as an answer.
     fn delete(&mut self, what: Deleting, clicks: usize) {
-        if clicks > 1 || !self.session.confirmed(Pending::Delete(what)) {
+        if clicks > 1 || !self.session.pending.confirmed(Pending::Delete(what)) {
             return;
         }
         self.client.send(match what {
@@ -517,7 +513,7 @@ impl AppView {
 
     /// Dismiss only the first active layer, leaving the call and the stage as they are.
     fn escape(&mut self) -> bool {
-        if self.session.pending.take().is_some()
+        if self.session.pending.cancel()
             || self.session.tuned.take().is_some()
             || self.session.creating.take().is_some()
         {
@@ -533,14 +529,14 @@ impl AppView {
             return;
         }
         if self.client.plugins.streaming() {
-            self.session.pending = Some(Pending::Move(channel));
+            self.session.pending.ask(Pending::Move(channel));
             return;
         }
         self.move_to(channel);
     }
 
     fn move_to(&mut self, channel: ChannelId) {
-        self.session.pending = None;
+        self.session.pending.cancel();
         self.client.send(Command::JoinVoice(channel));
     }
 
@@ -586,14 +582,14 @@ impl AppView {
     // ---- plugins ----
 
     fn allow_plugin(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.session.confirmed(Pending::Plugin(name.clone(), Ask::Allow)) {
+        if self.session.pending.confirmed(Pending::Plugin(name.clone(), Ask::Allow)) {
             self.run_plugin(name, cx);
         }
     }
 
     /// What it has kept stays, in case it is installed again.
     fn remove_plugin(&mut self, name: &str, cx: &mut Context<Self>) {
-        if !self.session.confirmed(Pending::Plugin(name.to_owned(), Ask::Remove)) {
+        if !self.session.pending.confirmed(Pending::Plugin(name.to_owned(), Ask::Remove)) {
             return;
         }
         self.forbid_plugin(name);
@@ -669,8 +665,8 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 this.installing = None;
                 match outcome {
-                    Ok(plugins::Outcome::Ready) => this.run_plugin(manifest.id, cx),
-                    Ok(plugins::Outcome::AfterRestart) => {
+                    Ok(Outcome::Ready) => this.run_plugin(manifest.id, cx),
+                    Ok(Outcome::AfterRestart) => {
                         // Switched on, even if the old version was off.
                         this.client.switch_on_after_restart(&manifest.id);
                         this.updated.retain(|p| *p != manifest.id);
@@ -705,23 +701,7 @@ impl AppView {
     fn open_settings(&mut self) {
         self.client.send(Command::ListDevices);
         self.plugins = plugins::list();
-        self.session.pending = None;
+        self.session.pending.cancel();
         self.center = Center::Settings;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_second_click_on_the_same_action_confirms_it() {
-        let mut session = Session::default();
-        let remove = || Pending::Delete(Deleting::Message(MessageId(1)));
-        assert!(!session.confirmed(remove()));
-        assert!(!session.confirmed(Pending::Plugin("pad".into(), Ask::Remove)));
-        assert!(!session.confirmed(remove()));
-        assert!(session.confirmed(remove()));
-        assert!(session.pending.is_none());
     }
 }

@@ -22,7 +22,7 @@ use crate::{DATAGRAM, bind_udp};
 
 const CONNECTIONS: usize = 1024;
 /// A connection that has not signed in by then is dropped.
-const SIGN_IN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const SIGN_IN: Duration = Duration::from_secs(10);
 /// A client in a call sends something all the time.
 const IDLE: Duration = Duration::from_secs(60);
 

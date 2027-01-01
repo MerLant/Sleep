@@ -3,6 +3,7 @@
 //! on purpose, together with the one in the README.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -57,6 +58,7 @@ const DRAWS: &[&str] = &["sleep-ui", "sleep-node-editor", "sleep-desktop"];
 
 struct Crate {
     name: String,
+    folder: PathBuf,
     is_plugin: bool,
     /// Also those for other systems, but not those for tests.
     uses: BTreeSet<String>,
@@ -72,6 +74,7 @@ fn crates() -> Vec<Crate> {
     packages
         .map(|package| Crate {
             name: text(&package["name"]),
+            folder: Path::new(&text(&package["manifest_path"])).parent().unwrap().to_owned(),
             is_plugin: text(&package["manifest_path"]).replace('\\', "/").starts_with(&plugins),
             uses: package["dependencies"]
                 .as_array()
@@ -90,7 +93,7 @@ fn every_crate_uses_only_what_it_may() {
     let ours: BTreeSet<_> = crates.iter().map(|c| c.name.as_str()).collect();
     let allowed: BTreeMap<_, _> = ALLOWED.iter().copied().collect();
     let mut wrong = vec![];
-    for Crate { name, is_plugin, uses } in &crates {
+    for Crate { name, is_plugin, uses, .. } in &crates {
         let Some(may) = (if *is_plugin { Some(PLUGIN) } else { allowed.get(name.as_str()).copied() }) else {
             wrong.push(format!("{name} is not in the table"));
             continue;
@@ -115,4 +118,32 @@ fn every_crate_uses_only_what_it_may() {
         }
     }
     assert!(wrong.is_empty(), "see the table in {}:\n{}", file!(), wrong.join("\n"));
+}
+
+/// Rust files in a folder and those below.
+fn sources(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().map(|e| e.unwrap().path());
+    entries
+        .flat_map(|p| if p.is_dir() { sources(&p) } else { vec![p] })
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect()
+}
+
+/// Tests are in `tests` of their crate. There they can only do what others can do with it,
+/// and the code cannot behave differently because it is being tested.
+#[test]
+fn tests_are_apart_from_the_code() {
+    let is_test = |line: &str| {
+        let line = line.trim_start();
+        let for_compiler = line.starts_with("#[") || line.starts_with("#![") || line.contains("cfg!(");
+        for_compiler && line.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "test")
+    };
+    assert!(["#[test]", "    #[cfg(test)]", "#[tokio::test]", "if cfg!(test) {"].into_iter().all(is_test));
+    let mut wrong = vec![];
+    for file in crates().iter().flat_map(|c| sources(&c.folder.join("src"))) {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines = text.lines().enumerate().filter(|(_, line)| is_test(line));
+        wrong.extend(lines.map(|(n, line)| format!("{}:{}: {}", file.display(), n + 1, line.trim())));
+    }
+    assert!(wrong.is_empty(), "move them to tests/ of the crate:\n{}", wrong.join("\n"));
 }

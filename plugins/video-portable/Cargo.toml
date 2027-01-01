@@ -10,7 +10,8 @@ name = "Показ экрана на процессоре"
 about = "Показывает экран в любой системе, до 1080p30"
 
 [lib]
-crate-type = ["cdylib"]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 openh264.workspace = true

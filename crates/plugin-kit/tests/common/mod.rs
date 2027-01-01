@@ -1,5 +1,8 @@
 //! Stands in for the client.
 
+// Every test file uses a part of it.
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -7,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
 use sleep_plugin::state::State;
-use sleep_plugin::stream::{self, Content, Feed, Media, Sink};
-use sleep_plugin::ui;
+use sleep_plugin::stream::{self, Content, Feed, Media, Needs, Sink};
+use sleep_plugin::ui::{self, Part, View, What};
 use sleep_plugin::{Action, Client};
 
 pub const WAIT: Duration = Duration::from_secs(5);
@@ -90,14 +93,14 @@ impl Desk {
 
 /// What the others get.
 #[derive(Clone, Default)]
-pub struct Got(Arc<Mutex<Vec<(u8, u64)>>>, Arc<Mutex<usize>>);
+pub struct Got(Arc<Mutex<Vec<(u8, u64)>>>, Arc<Mutex<usize>>, Arc<Mutex<Option<Needs>>>);
 
 impl Got {
     pub fn from(feed: &Feed) -> Self {
         let new = Self::default();
         let own = new.clone();
         feed.attach(move |media| match media {
-            Media::Needs(_) => {}
+            Media::Needs(needs) => *own.2.lock().unwrap() = Some(needs),
             Media::Picture { time, data } => own.0.lock().unwrap().push((data[0], time)),
             Media::Sound(samples) => *own.1.lock().unwrap() += samples.len(),
         });
@@ -109,16 +112,42 @@ impl Got {
         std::mem::take(&mut self.0.lock().unwrap())
     }
 
+    /// What the stream was last said to need.
+    pub fn needs(&self) -> Option<Needs> {
+        *self.2.lock().unwrap()
+    }
+
     /// Samples since the last call.
     pub fn sound(&self) -> usize {
         std::mem::take(&mut self.1.lock().unwrap())
     }
 }
 
-pub fn until(done: impl Fn() -> bool) {
+pub fn until(mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < WAIT, "it takes too long");
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Everything in these parts that has an id.
+pub fn elements(parts: &[Part]) -> Vec<(&str, &View)> {
+    let mut all = vec![];
+    for part in parts {
+        part.view.walk(&mut |v| all.extend(v.id.as_deref().map(|id| (id, v))));
+    }
+    all
+}
+
+pub fn element<'a>(parts: &'a [Part], id: &str) -> Option<&'a View> {
+    elements(parts).into_iter().find(|(i, _)| *i == id).map(|(_, view)| view)
+}
+
+/// Where a slider is, and whether it can be moved.
+pub fn slider(parts: &[Part], id: &str) -> Option<(f32, bool)> {
+    match element(parts, id)?.what {
+        What::Slider { value, enabled, .. } => Some((value, enabled)),
+        _ => None,
     }
 }

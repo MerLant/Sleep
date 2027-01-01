@@ -41,26 +41,3 @@ pub fn add(dir: &Path, file: &Path) -> Result<(), String> {
     }
     std::fs::copy(file, target).map(drop).map_err(|e| e.to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn files_are_checked_copied_and_listed() {
-        let root = std::env::temp_dir().join(format!("sleep-files-{}", std::process::id()));
-        let dir = root.join("files");
-        std::fs::create_dir_all(&root).unwrap();
-        let (good, bad, other) = (root.join("Гонг.WAV"), root.join("bad.mp3"), root.join("notes.txt"));
-        std::fs::write(&good, clip::tests::wav(48_000, 1, 0.1)).unwrap();
-        std::fs::write(&bad, b"content").unwrap();
-        std::fs::write(&other, b"content").unwrap();
-
-        assert!(list(&dir).is_empty());
-        add(&dir, &good).unwrap();
-        add(&dir, &good).unwrap();
-        assert!(add(&dir, &bad).is_err() && add(&dir, &other).is_err());
-        assert_eq!(list(&dir), ["Гонг 2.WAV", "Гонг.WAV"]);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-}

@@ -1,14 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app;
-mod assets;
-mod plugins;
-mod storage;
-
 use anyhow::Result;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 use gpui_component::Root;
 use sleep_client::Client;
+use sleep_desktop::{app, assets, plugins, storage};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {

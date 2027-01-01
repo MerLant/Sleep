@@ -593,7 +593,7 @@ impl AppView {
                         .text_xs()
                         .text_color(color::danger())
                         .child("Ваш показ остановится")
-                        .on_mouse_down_out(act(cx, |this, _| this.session.pending = None))
+                        .on_mouse_down_out(act(cx, |this, _| _ = this.session.pending.cancel()))
                         .child(
                             div()
                                 .flex()
@@ -610,7 +610,7 @@ impl AppView {
                                         .xsmall()
                                         .outline()
                                         .label("Остаться")
-                                        .on_click(act(cx, |this, _| this.session.pending = None)),
+                                        .on_click(act(cx, |this, _| _ = this.session.pending.cancel())),
                                 ),
                         )
                 });
@@ -804,9 +804,9 @@ impl AppView {
             cx.notify();
         });
         let place = div().flex_none();
-        if self.session.pending == Some(Pending::Delete(what)) {
+        if self.session.pending.asks(&Pending::Delete(what)) {
             return place
-                .on_mouse_down_out(act(cx, |this, _| this.session.pending = None))
+                .on_mouse_down_out(act(cx, |this, _| _ = this.session.pending.cancel()))
                 .child(Button::new(id).xsmall().danger().label(question).on_click(click));
         }
         let button = icon_button(id, "trash", tooltip).xsmall().on_click(click);
@@ -1034,7 +1034,7 @@ impl AppView {
         let tabs = tabs.map(|(tab, label)| {
             toggle(label, label, self.tab == tab).on_click(act(cx, move |this, _| {
                 this.tab = tab;
-                this.session.pending = None;
+                this.session.pending.cancel();
             }))
         });
         let body = div()
@@ -1098,7 +1098,7 @@ impl AppView {
             .map(|(i, plugin)| {
                 let name = &plugin.folder;
                 let allowed = self.client.settings().plugins.contains(name);
-                let asking = match &self.session.pending {
+                let asking = match self.session.pending.waiting() {
                     Some(Pending::Plugin(asked, ask)) if asked == name => Some(*ask),
                     _ => None,
                 };

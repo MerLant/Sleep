@@ -11,7 +11,8 @@ about = "Показывает экран со звуком на видеоядр
 platforms = ["macos"]
 
 [lib]
-crate-type = ["cdylib"]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true

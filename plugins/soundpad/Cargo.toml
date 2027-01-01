@@ -10,7 +10,8 @@ name = "Саундпад"
 about = "Включает звуки в голосовой канал"
 
 [lib]
-crate-type = ["cdylib"]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rubato.workspace = true

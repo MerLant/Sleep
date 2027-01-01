@@ -2,7 +2,7 @@
 //! rest of a plugin's life is up to `sleep-client`.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ContentMask, DispatchPhase, Div, Entity, FontWeight, HitboxBehavior, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathBuilder, PathPromptOptions, Pixels, Point,
-    SharedString, Stateful, Subscription, Task, Window, canvas, div, fill, img, point, px, rgba, size,
+    SharedString, Stateful, Subscription, Task, Window, canvas, div, fill, img, px, rgba, size,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input as InputField, InputEvent, InputState};
@@ -30,6 +30,8 @@ use sleep_ui::{color, icon};
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{AppView, Center, Stage};
+use crate::echo::Echo;
+use crate::scale::Scale;
 
 type Cx<'a> = gpui::Context<'a, AppView>;
 
@@ -40,49 +42,6 @@ pub enum Owner {
     Plugin(&'static str),
     /// The settings of the node with this id in the graph.
     Node(Arc<str>),
-}
-
-/// What a plugin says about a value that the user is changing arrives late. It must
-/// not undo what the user has done in the meantime.
-struct Echo<T> {
-    /// What the plugin has said last.
-    said: T,
-    /// What it has been told since.
-    sent: VecDeque<T>,
-}
-
-impl<T: Clone + PartialEq> Echo<T> {
-    fn new(said: T) -> Self {
-        Self { said, sent: VecDeque::new() }
-    }
-
-    /// Whether the user has changed it to this, and the plugin has to know.
-    fn send(&mut self, value: T) -> bool {
-        // It comes from the plugin, or nothing has changed.
-        if *self.sent.back().unwrap_or(&self.said) == value {
-            return false;
-        }
-        // A plugin may never answer.
-        if self.sent.len() == 256 {
-            self.sent.pop_front();
-        }
-        self.sent.push_back(value);
-        true
-    }
-
-    /// Whether the plugin wants another value than the user has set.
-    fn says(&mut self, value: &T) -> bool {
-        if *value == self.said {
-            return false;
-        }
-        self.said = value.clone();
-        if let Some(i) = self.sent.iter().position(|s| s == value) {
-            self.sent.drain(..=i);
-            return false;
-        }
-        self.sent.clear();
-        true
-    }
 }
 
 /// Elements that keep something between two pictures, by the id the plugin gave them.
@@ -695,33 +654,6 @@ fn styled(d: Stateful<Div>, style: &Style, stacked: bool) -> Stateful<Div> {
         })
 }
 
-/// How a canvas lies in the window: its shapes keep their proportions.
-#[derive(Clone, Copy)]
-struct Scale {
-    origin: Point<Pixels>,
-    factor: f32,
-}
-
-impl Scale {
-    fn new(bounds: Bounds<Pixels>, (width, height): (f32, f32)) -> Self {
-        let room = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
-        let factor = (room[0] / width.max(1.0)).min(room[1] / height.max(1.0));
-        let shift = point(px((room[0] - width * factor) / 2.0), px((room[1] - height * factor) / 2.0));
-        Self { origin: bounds.origin + shift, factor }
-    }
-
-    fn there(self, x: f32, y: f32) -> Point<Pixels> {
-        self.origin + point(px(x * self.factor), px(y * self.factor))
-    }
-
-    fn back(self, at: Point<Pixels>) -> (f32, f32) {
-        let from = at - self.origin;
-        // Nothing can be pointed at in a canvas without a size.
-        let factor = self.factor.max(f32::EPSILON);
-        (f32::from(from.x) / factor, f32::from(from.y) / factor)
-    }
-}
-
 fn painting(
     owner: Owner,
     id: Option<String>,
@@ -816,32 +748,5 @@ fn draw_shape(shape: &Shape, scale: Scale, window: &mut Window, cx: &mut gpui::A
                 tracing::warn!("text on a canvas: {e:#}");
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_late_answer_does_not_undo_what_the_user_types() {
-        let mut echo = Echo::new(String::new());
-        assert!(echo.send("a".into()) && echo.send("ab".into()) && echo.send("abc".into()));
-        assert!(!echo.says(&"ab".into()));
-        assert!(!echo.says(&"abc".into()));
-        // The plugin empties the field; that is no news to it.
-        assert!(echo.says(&String::new()));
-        assert!(!echo.send(String::new()));
-        // One that never answers cannot disturb.
-        assert!(echo.send("x".into()));
-        assert!(!echo.says(&String::new()));
-    }
-
-    #[test]
-    fn a_canvas_is_scaled_in_the_middle_of_its_room() {
-        let scale = Scale::new(Bounds::new(point(px(10.0), px(20.0)), size(px(300.0), px(100.0))), (50.0, 50.0));
-        assert_eq!(scale.there(0.0, 0.0), point(px(110.0), px(20.0)));
-        assert_eq!(scale.there(50.0, 50.0), point(px(210.0), px(120.0)));
-        assert_eq!(scale.back(point(px(160.0), px(70.0))), (25.0, 25.0));
     }
 }

@@ -63,27 +63,3 @@ impl StreamEncoder {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pauses_are_not_sent_but_keep_the_time() {
-        let mut encoder = StreamEncoder::new().unwrap();
-        let start = Instant::now();
-        let mut times = |sample, at| {
-            let mut times = vec![];
-            encoder.push(&[sample; 2 * 20 * FRAME], start + Duration::from_millis(at), |time, _| {
-                times.push(time / FRAME as u64);
-            });
-            times
-        };
-        // Nothing has sounded yet.
-        assert!(times(0.0, 0).is_empty());
-        assert_eq!(times(0.1, 20), (20..40).collect::<Vec<_>>());
-        assert_eq!(times(0.0, 40), (40..50).collect::<Vec<_>>());
-        // The system was silent for a second.
-        assert_eq!(times(0.1, 1040)[0], 60 + 51);
-    }
-}

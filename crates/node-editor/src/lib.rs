@@ -4,7 +4,7 @@
 //! nothing itself. Whoever uses it says with every picture which [`Card`]s and [`Wire`]s
 //! there are, and hears of every wish of the user as a [`Change`], to follow or refuse.
 
-mod layout;
+pub mod layout;
 mod view;
 
 use gpui::{AnyElement, SharedString};

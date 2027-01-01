@@ -6,20 +6,12 @@
 #![cfg(windows)]
 
 mod capture;
-mod encoder;
-mod gpu;
-mod preview;
+pub mod encoder;
+pub mod gpu;
+pub mod mix;
+pub mod preview;
+pub mod processes;
 mod sound;
-#[cfg(test)]
-mod tests;
-
-// The plugin that watches, to check that the two understand each other.
-#[cfg(test)]
-#[path = "../../watch-windows/src/decoder.rs"]
-mod decoder;
-#[cfg(test)]
-#[path = "../../watch-windows/src/view.rs"]
-mod view;
 
 use sleep_plugin::stream::Codec;
 use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};

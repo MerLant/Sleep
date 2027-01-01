@@ -139,24 +139,3 @@ impl<T: ?Sized> Drop for Owned<T> {
         self.plugin.tell(|| unsafe { ManuallyDrop::drop(&mut self.inner) });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn libraries_that_were_built_otherwise_are_refused() {
-        let exports = Exports::new(|_| Ok(Box::new(())));
-        // SAFETY: a header that outlives the call.
-        let checked = |build| unsafe { check(&Header { build, exports }) };
-        assert!(checked(BUILD).is_ok());
-        assert!(checked([b'0'; 16]).err().unwrap().contains("пересобрать"));
-        assert_eq!(Plugin::new(Path::new("/plugins/one"), exports).unwrap().folder, "one");
-    }
-
-    #[test]
-    fn a_file_that_does_not_open_can_be_replaced() {
-        assert!(load(Path::new("/nowhere/missing")).is_err());
-        assert!(!is_in_memory("missing") && loaded(&["missing".into()]).is_empty());
-    }
-}

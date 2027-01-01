@@ -10,7 +10,8 @@ name = "Ровная громкость"
 about = "Приводит голоса собеседников к одной громкости"
 
 [lib]
-crate-type = ["cdylib"]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sleep-plugin.workspace = true

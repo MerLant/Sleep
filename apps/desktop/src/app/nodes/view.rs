@@ -15,6 +15,7 @@ use sleep_ui::{color, section};
 use super::{AppView, Cx};
 use crate::app::plugin_ui::Owner;
 use crate::app::view::act;
+use crate::figures::{fullness, number};
 
 /// The nodes that are always there, with their lanes: above what concerns the user, below
 /// that what concerns the others.
@@ -39,17 +40,6 @@ fn port_names(known: &[&'static str], count: u32) -> Vec<SharedString> {
     (0..count as usize).map(|n| known.get(n).copied().unwrap_or("?").into()).collect()
 }
 
-fn number(value: f32) -> String {
-    let digits = if value >= 9.95 {
-        0
-    } else if value >= 0.995 {
-        1
-    } else {
-        2
-    };
-    format!("{value:.digits$}").replace('.', ",")
-}
-
 fn delay_text(delay: Delay) -> String {
     match delay {
         Delay::Measuring => "ждём речь…".into(),
@@ -57,11 +47,6 @@ fn delay_text(delay: Delay) -> String {
         Delay::Ms(ms) => format!("задержка {} мс", ms.round()),
         Delay::Unknown => "задержку не измерить".into(),
     }
-}
-
-/// Quiet sounds count as well: -60 dB is empty, 0 dB is full.
-fn fullness(peak: f32) -> f32 {
-    (1.0 + 20.0 * peak.max(1e-6).log10() / 60.0).clamp(0.0, 1.0)
 }
 
 fn level(peak: f32) -> impl IntoElement {
@@ -285,16 +270,5 @@ impl AppView {
             .children(nothing)
             .children(after);
         Some(card.into_any_element())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numbers_are_short() {
-        assert_eq!([0.034, 0.996, 3.24, 12.3].map(number), ["0,03", "1,0", "3,2", "12"]);
-        assert_eq!([1.0, 0.0316, 0.0].map(|p| (fullness(p) * 10.0).round()), [10.0, 5.0, 0.0]);
     }
 }

@@ -4,6 +4,8 @@
 //! The vendor's library and model lie next to the plugin and are opened when
 //! a node is created. `cargo plugin build gigaedge` fetches and packs them.
 
+pub mod leveller;
+
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -11,8 +13,9 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 
 use libloading::{Library, Symbol};
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param, SAMPLE_RATE, Samples};
-use sleep_plugin_kit::loudness::{Weighting, factor, lufs};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param, SAMPLE_RATE};
+
+use crate::leveller::Leveller;
 
 const LIBRARY: &str = if cfg!(target_os = "macos") {
     "lib/libgiga-edge-enhance.dylib"
@@ -155,7 +158,7 @@ fn collect(
 }
 
 /// Neural noise suppression, `quality48`.
-pub struct Denoiser {
+struct Denoiser {
     model: Handle,
     context: Handle,
     denoise: Denoise,
@@ -241,7 +244,7 @@ impl Drop for Denoiser {
 /// The library has a loudness control too, but it is told of speech only by a detector of
 /// its own. That one costs up to 1 ms per block on Windows, while the client has
 /// searched for speech already. Without it, a quiet voice after a loud one stays quiet.
-pub struct Loudness {
+struct Loudness {
     leveller: Leveller,
     limiter: Limiter,
     output: VecDeque<f32>,
@@ -270,64 +273,6 @@ impl Node for Loudness {
             block.outputs[0].iter_mut().zip(self.output.drain(..CHUNK)).for_each(|(s, o)| *s = o);
         }
         Ok(())
-    }
-}
-
-/// Finds the gain that brings speech to the target.
-#[derive(Default)]
-struct Leveller {
-    target: f32,
-    weighting: Weighting,
-    /// Power of the last blocks of speech. Pauses do not count, so they keep the gain
-    /// and are not raised to the loudness of speech.
-    speech: VecDeque<f64>,
-    /// Power right now, whatever the sound.
-    now: f64,
-    gain_db: f32,
-}
-
-impl Leveller {
-    const SPEECH: f32 = 0.5;
-    /// Below this it is a distant voice or a mistake of the detector.
-    const FLOOR: f32 = -60.0;
-    /// Speech needed before it is trusted: 100 ms.
-    const ENOUGH: usize = 10;
-    /// Speech it is averaged over: 3 s.
-    const MEMORY: usize = 300;
-    const MAX_GAIN: f32 = 30.0;
-    /// Sudden loudness may exceed the target by this much.
-    const HEADROOM: f32 = 6.0;
-    /// Largest changes per block, in dB: quick to protect, slower to raise.
-    const RISE: f32 = 0.3;
-    const FALL: f32 = 4.0;
-
-    /// The gain that this block should have, in dB.
-    fn wanted(&mut self, power: f64, speech: f32) -> f32 {
-        if speech >= Self::SPEECH && lufs(power) > Self::FLOOR {
-            if self.speech.len() == Self::MEMORY {
-                self.speech.pop_front();
-            }
-            self.speech.push_back(power);
-        }
-        self.now += (power - self.now) * if power > self.now { 0.3 } else { 0.03 };
-        let steady = if self.speech.len() < Self::ENOUGH {
-            0.0
-        } else {
-            let mean = self.speech.iter().sum::<f64>() / self.speech.len() as f64;
-            (self.target - lufs(mean)).clamp(-Self::MAX_GAIN, Self::MAX_GAIN)
-        };
-        steady.min(self.target + Self::HEADROOM - lufs(self.now))
-    }
-
-    fn run(&mut self, samples: &mut Samples, speech: f32) {
-        let power = self.weighting.power(samples);
-        let wanted = self.wanted(power, speech);
-        let from = factor(self.gain_db);
-        self.gain_db += (wanted - self.gain_db).clamp(-Self::FALL, Self::RISE);
-        let step = (factor(self.gain_db) - from) / CHUNK as f32;
-        for (n, s) in samples.iter_mut().enumerate() {
-            *s *= from + step * (n + 1) as f32;
-        }
     }
 }
 
@@ -419,155 +364,5 @@ fn c_path(path: &Path) -> Option<CString> {
 impl Drop for Config {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.file);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
-
-    use super::*;
-
-    fn rms(x: &[f32]) -> f32 {
-        (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
-    }
-
-    /// Feeds blocks of a 997 Hz tone of this level; returns the last level, in dB.
-    fn tone(leveller: &mut Leveller, level: f32, speech: f32, blocks: usize) -> f32 {
-        let mut peak = 0.0;
-        for b in 0..blocks {
-            let turn = |n: usize| ((b * CHUNK + n) as f32 * 997.0 / 48_000.0).fract() * std::f32::consts::TAU;
-            let mut samples = std::array::from_fn(|n| turn(n).sin() * factor(level));
-            leveller.run(&mut samples, speech);
-            peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        }
-        20.0 * peak.log10()
-    }
-
-    #[test]
-    fn a_quiet_voice_is_raised_also_after_a_loud_one() {
-        let mut leveller = Leveller { target: -15.0, ..Leveller::default() };
-        // A tone has 3 dB more at its peaks than in LUFS.
-        for level in [-32.0, -6.0, -32.0] {
-            let out = tone(&mut leveller, level, 1.0, 500);
-            assert!((out + 12.0).abs() < 0.3, "{level} dB -> {out} dB");
-        }
-    }
-
-    #[test]
-    fn pauses_keep_the_gain_and_sudden_loudness_is_caught() {
-        let mut leveller = Leveller { target: -15.0, ..Leveller::default() };
-        let silence = tone(&mut leveller, -55.0, 0.0, 500);
-        assert!((silence + 55.0).abs() < 0.3, "raised to {silence} dB before anybody spoke");
-        tone(&mut leveller, -32.0, 1.0, 500);
-        let noise = tone(&mut leveller, -55.0, 0.0, 2000);
-        assert!((noise + 35.0).abs() < 0.3, "noise went to {noise} dB");
-        let clip = tone(&mut leveller, -3.0, 0.0, 10);
-        assert!((clip + 6.0).abs() < 1.0, "a clip went to {clip} dB");
-    }
-
-    fn loudness() -> Loudness {
-        let mut node = Loudness::new(&installed()).unwrap();
-        node.configure(&[-15.0]);
-        node
-    }
-
-    fn installed() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/plugins/gigaedge")
-    }
-
-    /// Runs `seconds` of `signal` through `node`; returns the output, the
-    /// mean and the longest time per chunk.
-    fn run(node: &mut dyn Node, seconds: usize, signal: impl Fn(usize) -> f32) -> (Vec<f32>, Duration, Duration) {
-        let (mut out, mut total, mut worst) = (vec![], Duration::ZERO, Duration::ZERO);
-        let chunks = seconds * 100;
-        for c in 0..chunks {
-            let input = [std::array::from_fn(|i| signal(c * CHUNK + i))];
-            let mut output = [[0.0; CHUNK]];
-            let mut block = Block { inputs: &input, outputs: &mut output, speech: 1.0 };
-            let start = Instant::now();
-            node.process(&mut block).unwrap();
-            let took = start.elapsed();
-            total += took;
-            worst = worst.max(took);
-            out.extend(output[0]);
-        }
-        (out, total / chunks as u32, worst)
-    }
-
-    /// Needs `cargo plugin build gigaedge`:
-    /// `cargo test -p sleep-plugin-gigaedge --release -- --ignored --nocapture`
-    #[test]
-    #[ignore = "needs the GigaEdge library"]
-    fn denoiser_removes_noise_in_real_time() {
-        // Rumble, like a fan or a street: random steps through a low-pass.
-        let (mut seed, mut level) = (1u32, 0.0f32);
-        let rumble: Vec<f32> = (0..10 * SAMPLE_RATE)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                level = level * 0.97 + ((seed >> 16) as f32 / 65536.0 - 0.5) * 0.02;
-                level
-            })
-            .collect();
-        let mut node = Denoiser::new(&installed()).unwrap();
-        let (out, mean, worst) = run(&mut node, 10, |i| rumble[i]);
-        let (before, after) = (rms(&rumble), rms(&out[out.len() / 2..]));
-        println!("denoiser: {mean:?} per 10 ms, worst {worst:?}, noise {before:.4} -> {after:.6}");
-        // The model holds back until it has heard speech, so noise alone drops
-        // by some 8 dB; after speech it is far more.
-        assert!(after < before / 2.0);
-        assert!(mean < Duration::from_millis(3));
-    }
-
-    /// The one of Windows would be loaded without a word, and fail later.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "needs the GigaEdge library"]
-    fn the_libraries_come_from_our_folder() {
-        use libloading::os::windows::Library as Windows;
-        use windows::Win32::Foundation::HMODULE;
-        use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-
-        let own = installed().join("lib").canonicalize().unwrap();
-        library(&installed()).unwrap();
-        for name in ["onnxruntime.dll", "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"] {
-            let mut path = [0; 1024];
-            let module = Windows::open_already_loaded(name).unwrap().into_raw();
-            // SAFETY: the module stays loaded.
-            let len = unsafe { GetModuleFileNameW(Some(HMODULE(module as _)), &mut path) } as usize;
-            let path = PathBuf::from(String::from_utf16(&path[..len]).unwrap()).canonicalize().unwrap();
-            assert_eq!(path.parent(), Some(&*own), "{name}");
-        }
-    }
-
-    #[test]
-    #[ignore = "needs the GigaEdge library"]
-    fn loudness_raises_a_quiet_voice() {
-        let quiet = |i: usize| {
-            let t = i as f32 / 48_000.0;
-            (t * 200.0 * std::f32::consts::TAU).sin() * 0.02 * (t * 20.0).sin().abs()
-        };
-        let mut node = loudness();
-        let (out, mean, worst) = run(&mut node, 10, quiet);
-        let input: Vec<f32> = (0..out.len()).map(quiet).collect();
-        let (before, after) = (rms(&input), rms(&out[out.len() / 2..]));
-        println!("loudness: {mean:?} per 10 ms, worst {worst:?}, {before:.4} -> {after:.4}");
-        assert!(after > before * 2.0);
-        assert!(out.iter().all(|s| s.abs() <= 1.0));
-    }
-
-    #[test]
-    #[ignore = "needs the GigaEdge library"]
-    fn a_new_target_is_quick_and_takes_effect() {
-        let tone = |i: usize| (i as f32 * 200.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.1;
-        let mut node = loudness();
-        let loud = rms(&run(&mut node, 6, tone).0[4 * 48_000..]);
-        let start = Instant::now();
-        node.configure(&[-27.0]);
-        let took = start.elapsed();
-        let quiet = rms(&run(&mut node, 6, tone).0[4 * 48_000..]);
-        println!("target -15: {loud:.4}, -27: {quiet:.4}, change took {took:?}");
-        assert!(quiet < loud / 2.0);
-        assert!(took < Duration::from_millis(5));
     }
 }

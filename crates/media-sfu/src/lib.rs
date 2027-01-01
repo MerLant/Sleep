@@ -3,7 +3,7 @@
 //! One task owns one UDP socket and every media session, so there are no
 //! locks. Media is forwarded as encoded frames and is never decoded.
 
-mod downlink;
+pub mod downlink;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
@@ -662,7 +662,7 @@ impl Engine {
             tracks_out: vec![],
             pending: None,
             wanted: vec![],
-            downlink: Downlink::new(),
+            downlink: Downlink::default(),
             closing: None,
         };
         for (id, other) in self.peers.iter().filter(|(_, p)| p.room == room) {

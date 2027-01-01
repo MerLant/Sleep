@@ -7,12 +7,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{AudioEngine, Check, Meters, Settings};
-use sleep_media_core::{PeerEvent, local_ip_towards};
+use sleep_media_core::PeerEvent;
 use sleep_plugin::stream::{Feed, Sink};
 use sleep_plugin::ui;
 use sleep_plugin_host::host;
@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tracing::{info, warn};
 use url::Url;
 
+use crate::network::{check_transport, media_address, next_pause, parse_server};
 use crate::storage::Storage;
 use crate::voice::{Voice, alone};
 
@@ -212,32 +213,6 @@ struct Api {
     server: String,
     base: Url,
     token: String,
-}
-
-/// Accepts "host", "host:port" or a full URL. A bare host means HTTPS.
-fn parse_server(input: &str) -> Result<Url> {
-    let input = input.trim().trim_end_matches('/');
-    let full = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
-    let url = Url::parse(&full).context("Неверный адрес сервера")?;
-    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        bail!("Неверный адрес сервера");
-    }
-    Ok(url)
-}
-
-/// Plain HTTP exposes the password, so it is allowed for this machine only,
-/// unless the user typed `http://` for a private network address.
-fn check_transport(url: &Url) -> Result<()> {
-    let private = match url.host() {
-        Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".local"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
-        None => false,
-    };
-    if url.scheme() == "http" && !private {
-        bail!("Для сервера в интернете нужен https://");
-    }
-    Ok(())
 }
 
 impl Api {
@@ -527,7 +502,6 @@ impl Actor {
         };
         let mut api = Api { http: self.http.clone(), server: c.server, base, token: String::new() };
         let internal = self.internal.clone();
-        let storage = self.storage.clone();
         tokio::spawn(async move {
             let result = match c.register {
                 Some(invite) => {
@@ -543,7 +517,6 @@ impl Actor {
             };
             let _ = internal.send(match result {
                 Ok(auth) => {
-                    storage.save_token(&api.server, &auth.token);
                     api.token = auth.token;
                     Internal::SignedIn(api)
                 }
@@ -579,7 +552,11 @@ impl Actor {
 
     fn internal(&mut self, event: Internal) {
         match event {
-            Internal::SignedIn(api) => self.signed_in(api),
+            Internal::SignedIn(api) => {
+                // Only now: the user may have signed out while the server was answering.
+                self.storage.save_token(&api.server, &api.token);
+                self.signed_in(api);
+            }
             Internal::Reply(update) => self.update(update),
             Internal::Expired => {
                 if self.login.is_some() {
@@ -809,25 +786,6 @@ impl Actor {
     }
 }
 
-/// The pause before rejoining. A call that worked for a while is resumed
-/// quickly; failing attempts, each of which opens the audio devices, get
-/// rarer.
-fn next_pause(previous: Duration, lasted: Option<Duration>) -> Duration {
-    const FIRST: Duration = Duration::from_secs(1);
-    if lasted.is_some_and(|l| l > Duration::from_secs(10)) {
-        return FIRST;
-    }
-    (previous * 2).clamp(FIRST, Duration::from_secs(30))
-}
-
-/// Which of the server's addresses to use for media. A server listens on IPv4
-/// unless configured otherwise, while `localhost` often means `::1` first.
-fn media_address(mut found: Vec<SocketAddr>) -> Option<SocketAddr> {
-    found.sort_by_key(SocketAddr::is_ipv6);
-    let reachable = found.iter().copied().find(|a| local_ip_towards(*a).is_ok());
-    reachable.or(found.first().copied())
-}
-
 /// Keeps the WebSocket open, reconnecting with growing pauses.
 async fn socket_loop(api: Api, internal: UnboundedSender<Internal>) {
     let mut pause = Duration::from_secs(1);
@@ -884,59 +842,5 @@ async fn socket(api: &Api, internal: &UnboundedSender<Internal>) -> Result<()> {
                 Some(Err(e)) => return Err(e.into()),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::Fixed;
-
-    #[test]
-    fn signing_out_discards_queued_and_late_replies() {
-        let (updates, _rx) = unbounded_channel();
-        let mut actor =
-            Actor::new(Settings::default(), Arc::new(Fixed { token: String::new(), files: "".into() }), updates);
-        let old = actor.internal.clone();
-        assert!(old.send(Internal::Expired).is_ok());
-        actor.sign_out_quietly();
-        assert!(old.send(Internal::Expired).is_err());
-        assert!(actor.inbox.try_recv().is_err());
-        assert!(actor.internal.send(Internal::Expired).is_ok());
-    }
-
-    #[test]
-    fn server_addresses() {
-        assert_eq!(parse_server("chat.example.org").unwrap().as_str(), "https://chat.example.org/");
-        assert_eq!(parse_server(" http://10.0.0.2:8080/ ").unwrap().port(), Some(8080));
-        assert!(parse_server("ftp://x").is_err());
-        assert!(parse_server("").is_err());
-        let ok = |s: &str| check_transport(&parse_server(s).unwrap()).is_ok();
-        assert!(ok("http://localhost:8080") && ok("http://192.168.1.5") && ok("chat.example.org"));
-        assert!(!ok("http://chat.example.org") && !ok("http://8.8.8.8"));
-    }
-
-    #[test]
-    fn media_prefers_ipv4() {
-        let v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let v6: SocketAddr = "[::1]:8080".parse().unwrap();
-        assert_eq!(media_address(vec![v6, v4]), Some(v4));
-        assert_eq!(media_address(vec![v6]), Some(v6));
-        assert_eq!(media_address(vec![]), None);
-    }
-
-    #[test]
-    fn failing_attempts_get_rarer() {
-        let mut pause = Duration::ZERO;
-        let seconds: Vec<u64> = (0..7)
-            .map(|_| {
-                pause = next_pause(pause, None);
-                pause.as_secs()
-            })
-            .collect();
-        assert_eq!(seconds, [1, 2, 4, 8, 16, 30, 30]);
-        // Up for a moment only is still failing; a real call starts over.
-        assert_eq!(next_pause(pause, Some(Duration::from_secs(2))).as_secs(), 30);
-        assert_eq!(next_pause(pause, Some(Duration::from_secs(60))).as_secs(), 1);
     }
 }

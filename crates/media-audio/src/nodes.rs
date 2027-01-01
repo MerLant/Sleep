@@ -68,25 +68,3 @@ impl Node for Clarity {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testing::run;
-
-    #[test]
-    fn clarity_removes_rumble_and_lifts_consonants() {
-        for (hz, expected) in [(30.0, -17.0), (300.0, -4.0), (3500.0, 5.0)] {
-            let mut clarity = Clarity::new();
-            clarity.configure(&[100.0]);
-            let mut peak = 0.0f32;
-            for b in 0..50 {
-                let turn = |n: usize| ((b * CHUNK + n) as f32 * hz / 48_000.0).fract() * std::f32::consts::TAU;
-                let input = std::array::from_fn(|n| turn(n).sin() * 0.1);
-                peak = run(&mut clarity, &input).iter().fold(0.0, |m, s| m.max(s.abs()));
-            }
-            let out = 20.0 * (peak / 0.1).log10();
-            assert!((out - expected).abs() < 1.0, "{hz} Hz: {out} dB");
-        }
-    }
-}

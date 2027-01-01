@@ -24,89 +24,13 @@ use pw::types::ObjectType;
 use sleep_plugin::sound::SAMPLE_RATE;
 use sleep_plugin_kit::programs::{App, Listen, Sink};
 
+use crate::links::{Graph, Port, Program};
+
 fn text(e: impl std::fmt::Display) -> String {
     format!("PipeWire: {e}")
 }
 
 // ---- what there is ----
-
-/// A process that is connected to PipeWire.
-#[derive(Debug, Default, Clone)]
-struct Program {
-    id: Option<u32>,
-    name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct Port {
-    node: u32,
-    channel: String,
-    output: bool,
-}
-
-/// Whether it is this client, or another one that runs beside it: that one plays
-/// the voices of a channel, too.
-fn is_us(pid: u32) -> bool {
-    let executable = |pid: &str| Some(std::fs::read_link(format!("/proc/{pid}/exe")).ok()?.file_name()?.to_owned());
-    pid == std::process::id() || executable(&pid.to_string()).is_some_and(|name| Some(name) == executable("self"))
-}
-
-/// What we know about streams and their ports, by the number of the object.
-#[derive(Default)]
-struct Graph {
-    /// Only those that have introduced themselves.
-    programs: HashMap<u32, Program>,
-    /// Streams to the speakers, with the program each belongs to.
-    players: HashMap<u32, u32>,
-    ports: HashMap<u32, Port>,
-}
-
-impl Graph {
-    /// Name of the program that plays this stream. `None` for our own, and while it
-    /// is not known whose it is.
-    fn name(&self, player: u32) -> Option<&str> {
-        let program = self.programs.get(self.players.get(&player)?)?;
-        if program.id.is_some_and(is_us) {
-            return None;
-        }
-        let name = program.name.as_deref().unwrap_or("Без названия");
-        // Programs that use ALSA are introduced by a part of PipeWire.
-        Some(name.strip_prefix("PipeWire ALSA [").and_then(|n| n.strip_suffix(']')).unwrap_or(name))
-    }
-
-    fn apps(&self) -> Vec<App> {
-        let names = self.players.keys().filter_map(|p| self.name(*p));
-        let mut list: Vec<_> = names.map(|n| App { id: n.into(), name: n.into() }).collect();
-        list.sort_by_cached_key(|a| (a.name.to_lowercase(), a.name.clone()));
-        list.dedup();
-        list
-    }
-
-    /// Pairs of ports that `ours` needs to hear all this.
-    fn wanted(&self, listen: &Listen, ours: u32) -> Vec<(u32, u32)> {
-        let is_wanted = |name: &str| match listen {
-            Listen::Everything => true,
-            Listen::App(wanted) => wanted == name,
-        };
-        let inputs: Vec<_> = self.ports.iter().filter(|(_, p)| p.node == ours && !p.output).collect();
-        let outputs = self.ports.iter().filter(|(_, p)| p.output && self.name(p.node).is_some_and(is_wanted));
-        outputs
-            .flat_map(|(from, output)| {
-                let fits = |input: &str| side(&output.channel).is_none_or(|side| side == input);
-                inputs.iter().filter(move |(_, i)| fits(&i.channel)).map(|(to, _)| (*from, **to))
-            })
-            .collect()
-    }
-}
-
-/// `FL` or `FR`; `None` for both, such as a mono or a centre channel.
-fn side(channel: &str) -> Option<&'static str> {
-    match channel {
-        "FL" | "SL" | "RL" | "FLC" | "TFL" | "TRL" => Some("FL"),
-        "FR" | "SR" | "RR" | "FRC" | "TFR" | "TRR" => Some("FR"),
-        _ => None,
-    }
-}
 
 /// Follows what happens in PipeWire. Fields are dropped in this order.
 struct Watcher {
@@ -357,42 +281,4 @@ fn run(listen: Listen, sink: &Sink, stopped: pw::channel::Receiver<Stop>, ready:
     ready();
     main_loop.run();
     failure.take().map_or(Ok(()), Err)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn port(node: u32, channel: &str, output: bool) -> Port {
-        Port { node, channel: channel.into(), output }
-    }
-
-    #[test]
-    fn programs_are_linked_side_by_side_and_never_ourselves() {
-        let mut graph = Graph::default();
-        let program = |id, name: &str| Program { id, name: Some(name.into()) };
-        graph.programs.insert(1, program(Some(std::process::id()), "Sleep"));
-        graph.programs.insert(2, program(Some(0), "PipeWire ALSA [mpv]"));
-        graph.programs.insert(3, program(None, "Firefox"));
-        // The program of the last stream has not introduced itself yet.
-        graph.players.extend([(10, 1), (20, 2), (30, 3), (40, 4)]);
-        for (node, channels) in [(10, ["FL", "FR"]), (20, ["FL", "FR"]), (30, ["MONO", ""]), (40, ["FL", "FR"])] {
-            for (n, channel) in (0..).zip(channels).filter(|(_, c)| !c.is_empty()) {
-                graph.ports.insert(node + 1 + n, port(node, channel, true));
-            }
-        }
-        graph.ports.extend([(51, port(50, "FL", false)), (52, port(50, "FR", false))]);
-        // An input of somebody else.
-        graph.ports.insert(61, port(60, "FL", false));
-
-        assert_eq!(graph.apps().iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Firefox", "mpv"]);
-        let wanted = |listen| {
-            let mut wanted = graph.wanted(&listen, 50);
-            wanted.sort_unstable();
-            wanted
-        };
-        assert_eq!(wanted(Listen::App("mpv".into())), [(21, 51), (22, 52)]);
-        assert_eq!(wanted(Listen::Everything), [(21, 51), (22, 52), (31, 51), (31, 52)]);
-        assert!(wanted(Listen::App("Sleep".into())).is_empty());
-    }
 }

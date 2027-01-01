@@ -9,6 +9,7 @@ use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStrea
 use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::{info, warn};
 
+use crate::channels::{Downmix, spread};
 use crate::{AudioError, SAMPLE_RATE};
 
 fn names(devices: Result<impl Iterator<Item = Device>, cpal::Error>) -> Vec<String> {
@@ -76,34 +77,6 @@ fn on_error(failed: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static
             failed.store(true, Ordering::Relaxed);
         }
         warn!("audio stream: {e}");
-    }
-}
-
-/// Mono from the first two channels. Further ones are loopback or auxiliary
-/// inputs on audio interfaces. A microphone plugged into one input leaves the
-/// other silent, and averaging with silence would halve its level.
-#[derive(Default)]
-struct Downmix {
-    left: f32,
-    right: f32,
-}
-
-impl Downmix {
-    /// Level smoothing: about 100 ms at 48 kHz.
-    const RATE: f32 = 1.0 / 4800.0;
-    /// 20 dB in power.
-    const DOMINANT: f32 = 100.0;
-
-    fn mix(&mut self, left: f32, right: f32) -> f32 {
-        self.left += (left * left - self.left) * Self::RATE;
-        self.right += (right * right - self.right) * Self::RATE;
-        if self.left > self.right * Self::DOMINANT {
-            left
-        } else if self.right > self.left * Self::DOMINANT {
-            right
-        } else {
-            (left + right) / 2.0
-        }
     }
 }
 
@@ -189,40 +162,4 @@ fn render<T: SizedSample + FromSample<f32>>(
         None,
     )?;
     Ok(stream)
-}
-
-/// A single speaker, and any beyond the first two, get both sides.
-fn spread<T: SizedSample + FromSample<f32>>([left, right]: [f32; 2], frame: &mut [T]) {
-    frame.fill(T::from_sample_(f32::midpoint(left, right)));
-    if let [l, r, ..] = frame {
-        (*l, *r) = (T::from_sample_(left), T::from_sample_(right));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stereo_fits_any_number_of_speakers() {
-        let spread = |n| {
-            let mut frame = vec![9.0f32; n];
-            super::spread([0.5, 0.25], &mut frame);
-            frame
-        };
-        assert_eq!((spread(1), spread(2)), (vec![0.375], vec![0.5, 0.25]));
-        assert_eq!(spread(4), [0.5, 0.25, 0.375, 0.375]);
-    }
-
-    #[test]
-    fn a_single_live_channel_keeps_its_level() {
-        let mut one = Downmix::default();
-        let mut both = Downmix::default();
-        for _ in 0..1000 {
-            one.mix(0.0001, 0.5);
-            both.mix(0.4, 0.5);
-        }
-        assert_eq!(one.mix(0.0001, 0.5), 0.5);
-        assert_eq!(both.mix(0.4, 0.5), 0.45);
-    }
 }

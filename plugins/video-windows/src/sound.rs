@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use sleep_plugin::sound::SAMPLE_RATE;
 use sleep_plugin_kit::programs::{App, Listen, Sink};
-use sleep_plugin_kit::soft_clip;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -34,6 +33,8 @@ use windows::core::{IUnknown, Interface, Ref, implement};
 
 use crate::capture::{processes_with_windows, shell_process, string};
 use crate::gpu::text;
+use crate::mix::{Queue, mix};
+use crate::processes::{Process, programs, roots, started};
 
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often captured sound is collected.
@@ -42,14 +43,6 @@ const POLL: Duration = Duration::from_millis(10);
 const BUFFER: i64 = 2_000_000;
 
 // ---- what there is ----
-
-#[derive(Debug, Clone, PartialEq)]
-struct Process {
-    id: u32,
-    parent: u32,
-    /// `chrome` for `chrome.exe`.
-    name: String,
-}
 
 fn processes() -> windows::core::Result<Vec<Process>> {
     let mut list = vec![];
@@ -67,55 +60,6 @@ fn processes() -> windows::core::Result<Vec<Process>> {
         let _ = CloseHandle(snapshot);
     }
     Ok(list)
-}
-
-/// A process and those that have started it, as far as they still run.
-fn line(processes: &[Process], id: u32) -> Vec<&Process> {
-    let mut line: Vec<&Process> = vec![];
-    let mut next = id;
-    while let Some(process) = processes.iter().find(|p| p.id == next) {
-        // Numbers are used again, so this may be a circle.
-        if line.contains(&process) {
-            break;
-        }
-        line.push(process);
-        next = process.parent;
-    }
-    line
-}
-
-/// Programs among these processes that can be captured without us. A process is
-/// heard with all that it has started, which for the shell is nearly everything.
-fn programs(processes: &[Process], candidates: &[u32], us: u32, shell: u32) -> Vec<String> {
-    let ours: Vec<&str> = line(processes, us).iter().map(|p| p.name.as_str()).collect();
-    let shell = processes.iter().find(|p| p.id == shell).map(|p| p.name.as_str());
-    let mut names: Vec<String> = processes
-        .iter()
-        .filter(|p| candidates.contains(&p.id))
-        .map(|p| p.name.as_str())
-        // The frame around apps from the store; these have processes of their own.
-        .filter(|n| !ours.contains(n) && shell != Some(n) && *n != "ApplicationFrameHost")
-        .map(str::to_owned)
-        .collect();
-    names.sort_by_cached_key(|n| (n.to_lowercase(), n.clone()));
-    names.dedup();
-    names
-}
-
-/// The topmost processes of these programs. None is below another one, or it would
-/// be heard twice.
-fn roots(processes: &[Process], names: &[String]) -> Vec<u32> {
-    let wanted = |p: &Process| names.contains(&p.name);
-    let above = |p: &Process| line(processes, p.id).into_iter().skip(1).any(wanted);
-    processes.iter().filter(|p| wanted(p) && !above(p)).map(|p| p.id).collect()
-}
-
-/// Those of these programs that others of them have started, every time they run.
-fn started(processes: &[Process], names: &[String]) -> Vec<String> {
-    let roots = roots(processes, names);
-    let apart = |name: &String| processes.iter().any(|p| p.name == *name && roots.contains(&p.id));
-    let runs = |name: &String| processes.iter().any(|p| p.name == *name);
-    names.iter().filter(|n| runs(n) && !apart(n)).cloned().collect()
 }
 
 pub fn within(names: &[String]) -> Vec<String> {
@@ -281,30 +225,6 @@ impl Drop for Source {
     }
 }
 
-/// What one source has brought and is not mixed yet.
-#[derive(Default)]
-struct Queue {
-    samples: Vec<f32>,
-    /// Polls that have brought nothing.
-    idle: u32,
-}
-
-/// All that can be mixed now. A source that is a little late is waited for; one
-/// that is silent is not.
-fn mix(queues: &mut [Queue]) -> Vec<f32> {
-    const PATIENCE: u32 = 4;
-    let ready = queues.iter().filter(|q| !q.samples.is_empty() || q.idle < PATIENCE).map(|q| q.samples.len()).min();
-    let mut mixed = vec![0.0; ready.unwrap_or(0)];
-    for queue in &mut *queues {
-        let n = queue.samples.len().min(mixed.len());
-        mixed.iter_mut().zip(queue.samples.drain(..n)).for_each(|(m, s)| *m += s);
-    }
-    if queues.len() > 1 {
-        mixed.iter_mut().for_each(|s| *s = soft_clip(*s));
-    }
-    mixed
-}
-
 fn open(listen: &Listen) -> Result<Vec<Source>, String> {
     let Listen::App(name) = listen else {
         return Ok(vec![Source::open(std::process::id(), PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)?]);
@@ -362,60 +282,4 @@ pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Any + Send>, String> 
     let capture = Capture { stop: Some(stop), thread: Some(thread.map_err(|e| e.to_string())?) };
     opened.recv().map_err(|_| "паника в плагине".to_owned())??;
     Ok(Box::new(capture))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn process(id: u32, parent: u32, name: &str) -> Process {
-        Process { id, parent, name: name.into() }
-    }
-
-    /// `steam` has started `game`, and the shell all others.
-    fn some() -> Vec<Process> {
-        vec![
-            process(1, 0, "explorer"),
-            process(2, 1, "chrome"),
-            process(3, 2, "chrome"),
-            process(4, 1, "steam"),
-            process(5, 4, "game"),
-            process(6, 1, "terminal"),
-            process(7, 6, "sleep"),
-            // Its parent is gone, and the number belongs to a child now.
-            process(8, 9, "odd"),
-            process(9, 8, "odd"),
-        ]
-    }
-
-    #[test]
-    fn programs_that_contain_us_are_left_out() {
-        assert_eq!(programs(&some(), &[1, 2, 3, 5, 6, 7], 7, 1), ["chrome", "game"]);
-        // Started by something else than the shell.
-        assert_eq!(programs(&some(), &[1, 2], 4, 1), ["chrome"]);
-    }
-
-    #[test]
-    fn nothing_is_heard_twice() {
-        let roots = |names: &[&str]| roots(&some(), &names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
-        assert_eq!(roots(&["chrome"]), [2]);
-        assert_eq!(roots(&["game", "steam"]), [4]);
-        assert_eq!(roots(&["chrome", "game"]), [2, 5]);
-        assert!(roots(&["gone"]).is_empty());
-        let started = |names: &[&str]| started(&some(), &names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
-        assert_eq!(started(&["game", "steam", "chrome", "gone"]), ["game"]);
-        assert!(started(&["game", "chrome"]).is_empty());
-    }
-
-    #[test]
-    fn a_silent_program_does_not_hold_up_another() {
-        let mut queues = [Queue { samples: vec![0.25; 4], idle: 0 }, Queue { samples: vec![0.5; 6], idle: 0 }];
-        assert_eq!(mix(&mut queues), [0.75; 4]);
-        // The first one is late.
-        queues[0].idle = 1;
-        assert!(mix(&mut queues).is_empty());
-        queues[0].idle = 4;
-        assert_eq!(mix(&mut queues), [0.5; 2]);
-        assert!(mix(&mut queues).is_empty());
-    }
 }

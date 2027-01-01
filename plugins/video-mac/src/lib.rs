@@ -4,19 +4,9 @@
 #![cfg(target_os = "macos")]
 
 mod capture;
-mod codec;
+pub mod codec;
 mod sound;
-#[cfg(test)]
-mod tests;
-mod toolbox;
-
-// The plugin that watches, to check that the two understand each other.
-#[cfg(test)]
-#[path = "../../watch-mac/src/decoder.rs"]
-mod decoder;
-#[cfg(test)]
-#[path = "../../watch-mac/src/view.rs"]
-mod view;
+pub mod toolbox;
 
 use sleep_plugin::sound::{Control, Param};
 use sleep_plugin::stream::Codec;

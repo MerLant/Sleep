@@ -9,8 +9,9 @@ use std::time::Duration;
 use sleep_client::backend::{Credentials, HistoryRequest};
 use sleep_client::settings::{Heard, Settings};
 use sleep_client::{Client, Command, Fixed, Incoming, Model, Storage, Update};
-use sleep_protocol::{ChannelKind, MAX_MESSAGE_CHARS, ServerEvent, UserId};
+use sleep_protocol::{AuthResponse, ChannelKind, MAX_MESSAGE_CHARS, Role, ServerEvent, User, UserId};
 use sleep_server::{Config, Media, Server};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Clone, Default)]
@@ -120,6 +121,29 @@ async fn signs_in_and_talks_without_a_window() {
     first.client.send(Command::SignOut);
     first.until(|_, u| matches!(u, Update::SignedOut(None))).await;
     assert!(first.client.model.me.is_none() && first.client.model.muted && kept.token("").is_none());
+}
+
+/// The user changes their mind while the server is slow.
+#[tokio::test]
+async fn an_answer_that_comes_after_signing_out_is_ignored() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let kept = Kept::default();
+    let mut bot = Bot::start("", kept.clone());
+    bot.until(|_, u| matches!(u, Update::SignedOut(None))).await;
+    let (username, password) = ("ann".into(), "password-1".into());
+    bot.client.sign_in(Credentials { server, username, password, register: None });
+    let (mut stream, _) = listener.accept().await.unwrap();
+    bot.client.send(Command::SignOut);
+    bot.until(|_, u| matches!(u, Update::SignedOut(None))).await;
+
+    let user = User { id: UserId(1), username: "ann".into(), display_name: "Ann".into(), role: Role::Member };
+    let body = serde_json::to_string(&AuthResponse { token: "token".into(), user }).unwrap();
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}", body.len());
+    stream.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).await.unwrap();
+    let late = tokio::time::timeout(Duration::from_millis(500), bot.client.next(&mut bot.updates)).await;
+    assert!(late.is_err() && bot.client.model.me.is_none());
+    assert_eq!(kept.token(""), None, "the next start would sign in by itself");
 }
 
 #[test]

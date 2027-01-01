@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 use std::ptr::NonNull;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -10,10 +12,16 @@ use sleep_plugin::ui::{self, Picture};
 use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
 use sleep_plugin_kit::watching::{Pictures, Viewer};
 
-use super::{codec, decoder};
+use sleep_plugin_video_mac::{codec, toolbox};
 
-/// The other codec, to check that they understand each other. Two libraries
+/// The plugin that watches, to check that the two understand each other. Two libraries
 /// that export the same symbol cannot be linked together, hence its source.
+#[path = "../../watch-mac/src/decoder.rs"]
+mod decoder;
+#[path = "../../watch-mac/src/view.rs"]
+mod view;
+
+/// The same with the codec that other systems use.
 #[path = "../../video-portable/src/codec.rs"]
 mod openh264_plugin;
 #[path = "../../watch-portable/src/decoder.rs"]
@@ -195,7 +203,7 @@ fn captured_frames_are_encoded() {
     let captured = buffer(640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     let source = upload(&picture(640, 360, 0));
     // SAFETY: live buffers of the same size.
-    assert_eq!(unsafe { super::toolbox::converter().unwrap().transfer_image(&source.0, &captured) }, 0);
+    assert_eq!(unsafe { toolbox::converter().unwrap().transfer_image(&source.0, &captured) }, 0);
     let captured = codec::Frame(captured);
     for (width, height, as_it_is) in [(640, 360, true), (320, 180, false)] {
         let config = EncoderConfig { width, height, fps: 30, bitrate: 4_000_000 };

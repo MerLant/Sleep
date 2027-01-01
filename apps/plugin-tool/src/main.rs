@@ -226,8 +226,11 @@ impl Source {
 
     /// Returns the path of the library.
     fn compile(&self) -> Result<PathBuf> {
+        // Plugins that are tested from outside are an `rlib` as well. Nobody needs that here,
+        // and it would do without link-time optimisation.
         let output = cargo()
-            .args(["build", "--release", "--message-format=json-render-diagnostics", "--manifest-path"])
+            .args(["rustc", "--lib", "--crate-type=cdylib", "--release"])
+            .args(["--message-format=json-render-diagnostics", "--manifest-path"])
             .arg(&self.cargo_toml)
             .stderr(Stdio::inherit())
             .output()?;
@@ -240,7 +243,7 @@ impl Source {
                 library = message.filenames.into_iter().find(extension).or(library);
             }
         }
-        library.context("нет библиотеки: в Cargo.toml нужно crate-type = [\"cdylib\"]")
+        library.context("cargo не сообщил, где библиотека")
     }
 }
 

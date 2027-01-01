@@ -7,7 +7,7 @@ mod decoder;
 #[path = "../../video-windows/src/gpu.rs"]
 #[allow(dead_code)]
 mod gpu;
-mod view;
+pub mod view;
 
 use sleep_plugin::stream::Codec;
 use sleep_plugin_kit::watching::{Decoders, Watcher};

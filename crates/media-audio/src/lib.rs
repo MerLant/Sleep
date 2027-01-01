@@ -12,7 +12,8 @@
 //! Device callbacks only move samples through lock-free rings. All processing
 //! happens on one worker thread, which owns every codec and buffer.
 
-mod delay;
+pub mod channels;
+pub mod delay;
 mod device;
 mod dsp;
 mod engine;
@@ -24,12 +25,10 @@ mod nodes;
 mod pipeline;
 mod readings;
 mod stream;
-#[cfg(test)]
-mod testing;
 
 pub use delay::Delay;
 pub use device::{input_devices, output_devices};
-pub use engine::{AudioEngine, AudioEvent, Check, Gains, Nodes, Settings, StreamPlayer};
+pub use engine::{AudioEngine, AudioEvent, Check, Gains, Manual, Nodes, Settings, StreamPlayer};
 pub use extension::{CLARITY, Extension, RNNOISE, Values, add_nodes, extensions};
 pub use graph::Track;
 pub use meter::{Meters, NodeMeter, Timing};

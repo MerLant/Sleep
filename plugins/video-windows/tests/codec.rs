@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -8,11 +10,20 @@ use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bit
 use sleep_plugin_kit::watching::{Pictures, Viewer};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-use super::gpu::{Gpu, Usage};
-use super::{decoder, encoder, preview};
+use sleep_plugin_video_windows::gpu::{Gpu, Usage, from_system, to_system};
+use sleep_plugin_video_windows::{encoder, preview};
 
-/// The other codec, to check that they understand each other. Two libraries
+/// The plugin that watches, to check that the two understand each other. Two libraries
 /// that export the same symbol cannot be linked together, hence its source.
+#[path = "../../watch-windows/src/decoder.rs"]
+mod decoder;
+#[path = "../src/gpu.rs"]
+#[allow(dead_code)]
+mod gpu;
+#[path = "../../watch-windows/src/view.rs"]
+mod view;
+
+/// The same with the codec that other systems use.
 #[path = "../../video-portable/src/codec.rs"]
 mod openh264_plugin;
 #[path = "../../watch-portable/src/decoder.rs"]
@@ -295,6 +306,13 @@ fn the_bitrate_can_change_on_the_way() {
 fn a_delta_frame_without_a_keyframe_is_an_error() {
     let mut viewer = Hardware.viewer().0;
     assert!(viewer.decode(&[0, 0, 0, 1, 0x41, 1, 2, 3], 0).is_err());
+}
+
+#[test]
+fn times_survive_the_other_clock() {
+    for time in (0..200_000).chain([90_000 * 3600 * 24 + 1]) {
+        assert_eq!(from_system(to_system(time)), time);
+    }
 }
 
 /// `cargo test -p sleep-plugin-video-windows --release -- --ignored --nocapture`

@@ -14,11 +14,10 @@ pub mod capture;
 pub mod clock;
 pub mod encoding;
 pub mod loudness;
+pub mod pace;
 pub mod panel;
 pub mod programs;
 pub mod showing;
-#[cfg(test)]
-mod testing;
 pub mod watching;
 
 pub use sleep_dsp::{filter, soft_clip};

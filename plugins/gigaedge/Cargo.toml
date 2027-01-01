@@ -72,7 +72,8 @@ skip = [
 ]
 
 [lib]
-crate-type = ["cdylib"]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 libloading.workspace = true

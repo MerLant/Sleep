@@ -11,7 +11,8 @@ about = "Открывает чужой экран на видеокарте"
 platforms = ["windows"]
 
 [lib]
-crate-type = ["cdylib"]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(windows)'.dependencies]
 sleep-plugin.workspace = true

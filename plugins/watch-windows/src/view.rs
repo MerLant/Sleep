@@ -303,26 +303,9 @@ fn swap_chain(gpu: &Gpu, window: HWND, size: (u32, u32)) -> Result<IDXGISwapChai
 }
 
 /// Where a picture goes in a window: as large as possible, in the middle.
-fn place(picture: (u32, u32), window: (u32, u32)) -> RECT {
+pub fn place(picture: (u32, u32), window: (u32, u32)) -> RECT {
     let [pw, ph, ww, wh] = [picture.0, picture.1, window.0, window.1].map(|v| u64::from(v.max(1)));
     let (width, height) = if pw * wh > ph * ww { (ww, (ph * ww / pw).max(1)) } else { ((pw * wh / ph).max(1), wh) };
     let (left, top) = ((ww - width) / 2, (wh - height) / 2);
     RECT { left: left as i32, top: top as i32, right: (left + width) as i32, bottom: (top + height) as i32 }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pictures_keep_their_proportions() {
-        let at = |picture, window| {
-            let RECT { left, top, right, bottom } = place(picture, window);
-            (left, top, right, bottom)
-        };
-        assert_eq!(at((1920, 1080), (960, 540)), (0, 0, 960, 540));
-        assert_eq!(at((1920, 1080), (960, 740)), (0, 100, 960, 640));
-        assert_eq!(at((1000, 1000), (1920, 1080)), (420, 0, 1500, 1080));
-        assert_eq!(at((1920, 1080), (1, 1)), (0, 0, 1, 1));
-    }
 }

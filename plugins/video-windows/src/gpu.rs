@@ -224,6 +224,11 @@ pub fn to_system(time: u64) -> i64 {
     (time * 1000 / 9) as i64
 }
 
+/// The way back, to the same number.
+pub fn from_system(time: i64) -> u64 {
+    (time.max(0) as u64 * 9).div_ceil(1000)
+}
+
 pub fn texture_of(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32)> {
     // SAFETY: the pointer is for an interface of the type that is asked for.
     unsafe {

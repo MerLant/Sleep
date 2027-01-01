@@ -71,3 +71,38 @@ fn a_library_is_loaded_and_its_panics_stay_inside() {
     node.configure(&[]);
     node.process(&mut block).unwrap();
 }
+
+/// Compiles something that may not be a plugin at all.
+fn compile(name: &str, source: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sleep-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let code = dir.join("code.rs");
+    std::fs::write(&code, source).unwrap();
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc.args(["--edition", "2024", "--crate-type", "cdylib", "--crate-name", "other", "-o"]);
+    rustc.arg(dir.join(PLUGIN_FILE)).arg(&code).current_dir(env!("CARGO_MANIFEST_DIR"));
+    assert!(rustc.status().unwrap().success());
+    dir
+}
+
+#[test]
+fn what_is_no_plugin_of_this_version_is_refused() {
+    let old = "#[unsafe(no_mangle)] pub static SLEEP_PLUGIN: [u64; 8] = [0; 8];";
+    for (name, source, expected) in [("old", old, "пересобрать"), ("foreign", "", "это не плагин")]
+    {
+        let dir = compile(name, source);
+        let refused = |result: Result<&loader::Plugin, String>| result.err().unwrap();
+        assert!(refused(loader::load(&dir)).contains(expected));
+        // It is in memory all the same, and is refused again.
+        let folder = dir.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(loader::is_in_memory(&folder) && loader::loaded(&[folder]).is_empty());
+        assert!(refused(loader::load(&dir)).contains(expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_file_that_does_not_open_can_be_replaced() {
+    assert!(loader::load(Path::new("/nowhere/missing")).is_err());
+    assert!(!loader::is_in_memory("missing") && loader::loaded(&["missing".into()]).is_empty());
+}

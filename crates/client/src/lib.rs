@@ -23,10 +23,11 @@ pub mod backend;
 mod client;
 mod codecs;
 pub mod model;
+pub mod network;
 mod plugins;
 pub mod settings;
 mod storage;
-mod voice;
+pub mod voice;
 
 pub use backend::{Command, Incoming, Update};
 pub use client::Client;

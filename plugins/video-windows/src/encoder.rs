@@ -17,16 +17,12 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, Result};
 
-use crate::gpu::{Colours, Converter, Gpu, some, text, texture_of, to_system};
+use crate::gpu::{Colours, Converter, Gpu, from_system, some, text, texture_of, to_system};
 
 /// A picture is encoded within milliseconds; after this long something is wrong.
 const STUCK: Duration = Duration::from_secs(1);
 /// Textures for the encoder: it holds some while it works.
 const SURFACES: u32 = 8;
-
-fn from_system(time: i64) -> u64 {
-    (time.max(0) as u64 * 9).div_ceil(1000)
-}
 
 /// Two numbers in one attribute.
 pub fn pair(high: u32, low: u32) -> u64 {
@@ -325,18 +321,6 @@ impl Output {
             let mut sets = vec![0; format.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)? as usize];
             format.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut sets, None)?;
             Ok(sets)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn times_survive_the_other_clock() {
-        for time in (0..200_000).chain([90_000 * 3600 * 24 + 1]) {
-            assert_eq!(from_system(to_system(time)), time);
         }
     }
 }

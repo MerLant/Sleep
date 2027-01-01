@@ -88,28 +88,3 @@ impl EchoCanceller {
     pub fn played(&mut self, _chunk: &[f32]) {}
     pub fn captured(&mut self, _chunk: &mut [f32]) {}
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resampler_keeps_length_and_pitch() {
-        for (from, to) in [(44_100, 48_000), (16_000, 48_000), (48_000, 44_100), (48_000, 48_000)] {
-            let tone: Vec<f32> =
-                (0..from).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / from as f32).sin() * 0.5).collect();
-            let mut r = Resampler::new(from, to).unwrap();
-            let mut out = vec![];
-            // Irregular blocks, as devices deliver them.
-            for block in tone.chunks(333) {
-                r.process(block, &mut out).unwrap();
-            }
-            let missing = to as usize - out.len();
-            assert!(missing < to as usize / 25, "{from}->{to}: {missing} samples missing");
-            let body = &out[out.len() / 4..];
-            let crossings = body.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f32;
-            let hz = crossings * to as f32 / body.len() as f32;
-            assert!((hz - 440.0).abs() < 4.0, "{from}->{to}: {hz} Hz");
-        }
-    }
-}
