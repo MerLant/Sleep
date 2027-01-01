@@ -1,13 +1,57 @@
 //! What goes to the connection, and what plugins get of it, without a network or devices.
 
+use std::cell::Cell;
+use std::time::Duration;
+
 use sleep_client::voice::Voice;
-use sleep_media_audio::{AudioEngine, Manual, Settings};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS, Wire};
+use sleep_media_audio::{AudioEngine, Manual, Settings, add_nodes};
 use sleep_media_core::{EncodedFrame, PeerCommand};
 use sleep_plugin::Client;
 use sleep_plugin::events::Listener;
+use sleep_plugin::sound::{Block, CHUNK, Kind, Node};
 use sleep_plugin::stream::{Action, Content, Feed, Needs, Outgoing, Picture, Received};
 use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
 use tokio::sync::mpsc::unbounded_channel;
+
+thread_local! {
+    /// By the speakers in this tick: left and right.
+    static PLAYED: Cell<[[f32; CHUNK]; 2]> = const { Cell::new([[0.0; CHUNK]; 2]) };
+}
+
+struct Speakers;
+
+impl Node for Speakers {
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        let sides = PLAYED.get();
+        let side = |n: usize, i: usize| sides[n][i] + block.volume * (block.inputs[0][i] + block.inputs[n + 1][i]);
+        PLAYED.set(std::array::from_fn(|n| std::array::from_fn(|i| side(n, i))));
+        Ok(())
+    }
+}
+
+const NODES: &[Kind] = &[Kind {
+    id: SPEAKERS,
+    name: "",
+    about: "",
+    inputs: &["моно", "Л", "П"],
+    outputs: &[],
+    params: &[],
+    create: |_, _| Ok(Box::new(Speakers)),
+}];
+
+fn engine() -> (AudioEngine, Manual) {
+    add_nodes("test", NODES, |kind, source| (kind.create)("".as_ref(), source)).unwrap();
+    AudioEngine::manual(Settings::default(), |_| {})
+}
+
+/// The loudest sample of the next 10 ms.
+fn play(devices: &mut Manual) -> f32 {
+    PLAYED.set([[0.0; CHUNK]; 2]);
+    devices.wait(Duration::from_secs(1));
+    devices.tick();
+    PLAYED.get().iter().flatten().fold(0.0, |loudest, s| loudest.max(s.abs()))
+}
 
 /// Both ends of a stream.
 fn start() -> (Outgoing, Feed) {
@@ -43,6 +87,7 @@ fn describe(command: PeerCommand) -> String {
 fn streams_go_out_until_they_are_stopped() {
     let (peer, mut sent) = unbounded_channel();
     let mut voice = Voice::new(ChannelId(1), ME, peer);
+    assert!(voice.set_exits(&Graph::default()));
     let mut sent = || std::iter::from_fn(|| sent.try_recv().ok()).map(describe).collect::<Vec<_>>();
     let (first, feed) = start();
     first.needs(Needs { most: 1_000_000, least: 400_000 });
@@ -157,19 +202,20 @@ fn a_plugin_gets_the_streams_it_has_asked_for() {
     assert_eq!(from_other.try_iter().collect::<Vec<_>>(), [picture(4, true)]);
 }
 
+fn set(voice: &Voice, settings: Settings) {
+    voice.audio.as_ref().unwrap().apply(settings);
+}
+
 #[test]
 fn what_is_for_everybody_is_heard_without_a_plugin() {
     let join = |me| {
         let (peer, sent) = unbounded_channel();
         let mut voice = Voice::new(ChannelId(1), me, peer);
-        let (engine, devices) = AudioEngine::manual(Settings::default(), (48_000, 48_000), |_| {}).unwrap();
-        voice.audio = Some(engine);
+        let (engine, devices) = engine();
+        voice.audio = Some(engine.into());
         (voice, devices, sent)
     };
-    let loudest = |devices: &mut Manual| {
-        let played = (0..20).flat_map(|_| devices.play().unwrap()).flatten();
-        played.fold(0.0, |loudest: f32, s| loudest.max(s.abs()))
-    };
+    let loudest = |devices: &mut Manual| (0..20).map(|_| play(devices)).fold(0.0, f32::max);
     let other = UserId(6);
     let (mut mine, mut my_speakers, mut sent) = join(ME);
     let (mut theirs, mut their_speakers, _) = join(other);
@@ -191,15 +237,86 @@ fn what_is_for_everybody_is_heard_without_a_plugin() {
     assert!(loudest(&mut my_speakers) > 0.2, "the user hears it, too");
     assert!(loudest(&mut their_speakers) > 0.2);
     // The voice is something else.
-    theirs.configure_audio(Settings { gains: [((ME.0, String::new()), 0.0)].into(), ..Settings::default() });
+    set(&theirs, Settings { gains: [((ME.0, String::new()), 0.0)].into(), ..Settings::default() });
     pass(&theirs);
     assert!(loudest(&mut their_speakers) > 0.2);
-    theirs.configure_audio(Settings { gains: [((ME.0, "pad".into()), 0.0)].into(), ..Settings::default() });
+    set(&theirs, Settings { gains: [((ME.0, "pad".into()), 0.0)].into(), ..Settings::default() });
     loudest(&mut their_speakers);
     pass(&theirs);
     assert_eq!(loudest(&mut their_speakers), 0.0);
-    theirs.configure_audio(Settings::default());
+    set(&theirs, Settings::default());
     theirs.offered(String::new(), vec![]);
     pass(&theirs);
     assert_eq!(loudest(&mut their_speakers), 0.0);
+}
+
+#[test]
+fn every_exit_is_a_track_with_its_name() {
+    let (peer, _sent) = unbounded_channel();
+    let mut voice = Voice::new(ChannelId(1), ME, peer);
+    let mut graph = Graph::default();
+    let second = graph.add(ROOM);
+    assert!(voice.set_exits(&graph));
+    let all = voice.published();
+    assert!(TrackSpec::all_valid(&all) && all.iter().all(|t| !t.on_request));
+    let names: Vec<_> = all.iter().map(|t| (t.name.as_str(), t.note.as_str())).collect();
+    assert_eq!(names, [(ROOM, ""), ("out-2", "Выход 2")]);
+    // The server hears only of what has changed for it.
+    graph.disconnect(&Wire::between(MICROPHONE, ROOM));
+    assert!(!voice.set_exits(&graph));
+    graph.remove(&second);
+    assert!(voice.set_exits(&graph));
+    assert_eq!(voice.published().len(), 1);
+}
+
+#[test]
+fn what_leaves_an_exit_travels_on_its_track() {
+    let (peer, mut sent) = unbounded_channel();
+    let mut voice = Voice::new(ChannelId(1), ME, peer);
+    // The server has no room for it yet.
+    voice.send("out-2", 1, [1].into());
+    voice.offered(String::new(), vec![info("a", ME, ROOM), info("b", ME, "out-2"), info("c", UserId(6), "out-3")]);
+    voice.send(ROOM, 2, [1].into());
+    voice.send("out-2", 2, [1].into());
+    voice.send("out-3", 2, [1].into());
+    let sent: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).map(describe).collect();
+    assert_eq!(sent, ["offer", "a Opus at 2", "b Opus at 2"]);
+}
+
+#[test]
+fn exits_of_others_have_volumes_of_their_own() {
+    let (peer, _sent) = unbounded_channel();
+    let mut voice = Voice::new(ChannelId(1), ME, peer);
+    let (engine, mut devices) = engine();
+    voice.audio = Some(engine.into());
+    let other = UserId(6);
+    let named = |mid: &str, name: &str, note: &str| TrackInfo { note: note.into(), ..info(mid, other, name) };
+    let both = vec![named("a", "out", ""), named("b", "out-2", "Музыка")];
+    voice.offered(String::new(), both.clone());
+    let gains = |voice: f32, music: f32| {
+        let gains = [((other.0, String::new()), voice), ((other.0, "Музыка".to_owned()), music)].into();
+        Settings { gains, ..Settings::default() }
+    };
+    let mut time = 0;
+    let mut loudest = |voice: &Voice, mid: &str| {
+        let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut loudest = 0.0f32;
+        for _ in 0..25 {
+            let tone: Vec<f32> = (0..960).map(|n| if n / 50 % 2 == 0 { 0.3 } else { -0.3 }).collect();
+            let data = encoder.encode_vec_float(&tone, 1275).unwrap().into();
+            voice.sound(mid.into(), EncodedFrame { time, data });
+            time += 960;
+            loudest = (0..2).map(|_| play(&mut devices)).fold(loudest, f32::max);
+        }
+        // What is left of it.
+        (0..50).for_each(|_| _ = play(&mut devices));
+        loudest
+    };
+    set(&voice, gains(0.0, 1.0));
+    assert!(loudest(&voice, "a") == 0.0 && loudest(&voice, "b") > 0.1);
+    set(&voice, gains(1.0, 0.0));
+    assert!(loudest(&voice, "a") > 0.1 && loudest(&voice, "b") == 0.0);
+    // One of them is gone.
+    voice.offered(String::new(), both[1..].to_vec());
+    assert_eq!(loudest(&voice, "a"), 0.0);
 }

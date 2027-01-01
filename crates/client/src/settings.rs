@@ -34,12 +34,8 @@ impl Volumes {
 pub struct Settings {
     pub server: String,
     pub username: String,
-    pub input_device: Option<String>,
-    pub output_device: Option<String>,
     /// Folders of the plugins the user allows to run.
     pub plugins: Vec<String>,
-    /// The voice is sent while the user speaks. Otherwise always.
-    pub only_speech: bool,
     /// What happens to all sound.
     pub sound: Graph,
     /// Of those whose volume has been changed.
@@ -51,10 +47,7 @@ impl Default for Settings {
         Self {
             server: "http://localhost:8080".into(),
             username: String::new(),
-            input_device: None,
-            output_device: None,
             plugins: vec![],
-            only_speech: true,
             sound: Graph::default(),
             volumes: vec![],
         }
@@ -67,10 +60,7 @@ impl Settings {
     pub fn audible(&self) -> sleep_media_audio::Settings {
         let here = self.volumes.iter().filter(|v| v.server == self.server);
         sleep_media_audio::Settings {
-            input: self.input_device.clone(),
-            output: self.output_device.clone(),
             graph: self.running(),
-            only_speech: self.only_speech,
             gains: here.map(|v| ((v.user.0, v.note.clone()), Volumes::gain(v.percent))).collect(),
             ..Default::default()
         }

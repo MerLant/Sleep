@@ -24,7 +24,6 @@ fn rows(s: &Settings) -> [Vec<&str>; 2] {
 fn new_users_get_the_usual_nodes() {
     let s = parse("");
     assert_eq!(rows(&s), [["rn_noise"], ["clarity"]]);
-    assert!(s.only_speech);
 }
 
 #[test]
@@ -69,7 +68,7 @@ fn wires_and_values_survive_saving() {
     s.sound.remove("rn_noise");
     s.sound.nodes[0].values.insert("volume".into(), 70.0);
     s.sound.disconnect(&Wire::between(graph::PEOPLE, graph::SPEAKERS));
-    s.only_speech = false;
+    s.sound.add(graph::ROOM);
     assert_eq!(parse(&toml::to_string_pretty(&s).unwrap()), s);
 }
 

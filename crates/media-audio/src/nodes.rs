@@ -6,6 +6,15 @@ use sleep_plugin::sound::{Block, Node};
 
 use crate::CHUNK;
 
+/// Where sound comes into the graph or leaves it. The pipeline brings and takes it.
+pub struct Edge;
+
+impl Node for Edge {
+    fn process(&mut self, _: &mut Block<'_>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Light noise suppression and a speech detector in one network.
 pub struct RnNoise {
     state: Box<DenoiseState<'static>>,

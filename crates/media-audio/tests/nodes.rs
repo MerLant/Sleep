@@ -25,7 +25,7 @@ fn branches_meet_in_a_node_with_two_inputs() {
     let mut graph = chain(MIC, [slot(MIXER), beeper(5.0)]);
     graph.connect(wire("beeper:0 > mixer:1")).unwrap();
     graph.connect(wire("in:0 > mixer:1")).unwrap();
-    let mut studio = Studio::ready(always(graph));
+    let mut studio = Studio::new(always(graph));
     studio.message(BEEPER, "0-20");
     let out = studio.through(&voice());
     // The beeper goes to the room by itself, too.
@@ -37,7 +37,7 @@ fn a_listener_hears_its_place_and_changes_nothing() {
     const MARK: u32 = 1;
     let mut graph = chain(MIC, [slot(MIXER), listener(MARK)]);
     graph.connect(wire("in:0 > mixer:1")).unwrap();
-    let mut studio = Studio::ready(always(graph));
+    let mut studio = Studio::new(always(graph));
     let louder = || voice().into_iter().map(|s| 3.0 * s);
     let check = |studio: &mut Studio, expected: f32| {
         assert!(near(&studio.through(&voice()), louder()));
@@ -54,9 +54,9 @@ fn a_listener_hears_its_place_and_changes_nothing() {
 fn what_is_off_or_unknown_lets_through() {
     for id in ["gone", RNNOISE, MIXER] {
         let off = Slot { on: false, ..slot(id) };
-        assert_eq!(Studio::ready(always(chain(MIC, [off]))).through(&voice()), voice(), "{id}");
+        assert_eq!(Studio::new(always(chain(MIC, [off]))).through(&voice()), voice(), "{id}");
     }
-    let mut studio = Studio::ready(always(chain(MIC, [slot("gone")])));
+    let mut studio = Studio::new(always(chain(MIC, [slot("gone")])));
     assert_eq!(studio.through(&voice()), voice());
     studio.change(|s| s.graph = chain(MIC, [slot("gone"), slot(RNNOISE)]));
     assert_ne!(studio.through(&voice()), voice());
@@ -87,7 +87,7 @@ fn audible(level: f32, others: impl IntoIterator<Item = Slot>) -> Graph {
 fn the_user_hears_every_sample_once() {
     for wired in [false, true] {
         let graph = if wired { audible(50.0, []) } else { chain(MIC, [beeper(50.0)]) };
-        let mut studio = Studio::ready(Settings { graph, ..Settings::default() });
+        let mut studio = Studio::new(Settings { graph, ..Settings::default() });
         studio.message(BEEPER, "0-20");
         let mut heard = 0.0;
         for _ in 0..40 {
@@ -100,7 +100,7 @@ fn the_user_hears_every_sample_once() {
 
 #[test]
 fn changes_do_not_interrupt_a_clip() {
-    let mut studio = Studio::ready(Settings { graph: audible(40.0, []), ..Settings::default() });
+    let mut studio = Studio::new(Settings { graph: audible(40.0, []), ..Settings::default() });
     studio.message(BEEPER, "0-20");
     let mut heard = vec![];
     for n in 0..40 {
@@ -121,7 +121,7 @@ fn look(studio: &mut Studio, id: &str) -> (usize, Health) {
     for event in studio.events() {
         match event {
             AudioEvent::NodeError(_) => errors += 1,
-            AudioEvent::Meters(m) => health = m.nodes.iter().find(|n| &*n.id == id).map(|n| n.health),
+            AudioEvent::Meters(m) if m.track == MIC => health = m.nodes.iter().find(|n| &*n.id == id).map(|n| n.health),
             _ => {}
         }
     }

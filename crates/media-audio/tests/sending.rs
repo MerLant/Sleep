@@ -3,24 +3,18 @@
 mod common;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, PEOPLE, SPEAKERS, Wire};
-use sleep_media_audio::{Check, Settings};
+use sleep_media_audio::graph::{Graph, MICROPHONE, PEOPLE, ROOM, SPEAKERS, Wire};
+use sleep_media_audio::{Check, ONLY_SPEECH, Settings};
 use sleep_plugin::sound::CHUNK;
 
 #[test]
-fn a_voice_is_sent_from_a_microphone_at_any_rate() {
-    for rate in [48_000, 44_100, 16_000] {
-        let mut studio = Studio::at((rate, 48_000), always(Graph::plain()));
-        // Irregular blocks, as devices deliver them.
-        for block in tone_at(rate, 440.0, 0.3, 2 * rate as usize).chunks(333) {
-            studio.devices.record(block);
-        }
-        let voice = studio.packets();
-        assert!((97..=100).contains(&voice.len()), "{rate}: {} packets", voice.len());
-        assert!(voice.iter().enumerate().all(|(n, (time, _))| *time == (n * FRAME) as u64));
-        let heard = &decoded(&voice)[20 * FRAME..];
-        assert!((pitch(48_000, heard) - 440.0).abs() < 4.0 && (rms(heard) - 0.212).abs() < 0.02, "{rate}");
-    }
+fn a_voice_is_sent_in_packets() {
+    let mut studio = Studio::new(always(Graph::plain()));
+    studio.devices.record(&tone(440.0, 0.3, 100 * FRAME));
+    let voice = studio.packets();
+    assert!(voice.iter().map(|(time, _)| *time).eq((0..100).map(|n| n * FRAME as u64)));
+    let heard = &decoded(&voice)[20 * FRAME..];
+    assert!((pitch(48_000, heard) - 440.0).abs() < 4.0 && (rms(heard) - 0.212).abs() < 0.02);
 }
 
 #[test]
@@ -43,7 +37,7 @@ fn a_voice_without_a_wire_is_not_sent() {
 
 #[test]
 fn muting_ends_sounds() {
-    let mut studio = Studio::ready(always(chain(MIC, [beeper(30.0)])));
+    let mut studio = Studio::new(always(chain(MIC, [beeper(30.0)])));
     studio.message(BEEPER, "440-100");
     studio.devices.record(&[0.0; 10 * CHUNK]);
     assert_eq!(studio.packets().len(), 5);
@@ -60,7 +54,7 @@ fn muting_ends_sounds() {
 
 #[test]
 fn a_source_is_heard_where_it_is_wired_to() {
-    let mut studio = Studio::ready(always(chain(MIC, [beeper(50.0)])));
+    let mut studio = Studio::new(always(chain(MIC, [beeper(50.0)])));
     let level = |studio: &mut Studio| {
         studio.message(BEEPER, "440-9999");
         studio.packets();
@@ -81,7 +75,7 @@ fn a_check_is_heard_by_the_user_and_nobody_else() {
         settings.muted = true;
         let clarity = settings.graph.add("clarity");
         settings.graph.put_into(&clarity, &Wire::between(PEOPLE, SPEAKERS));
-        let mut studio = Studio::ready(settings);
+        let mut studio = Studio::new(settings);
         studio.change(|s| (s.check, s.muted) = (Some(Check { as_other, hear }), false));
         let mut heard = vec![];
         for chunk in input.chunks(CHUNK) {
@@ -98,7 +92,84 @@ fn a_check_is_heard_by_the_user_and_nobody_else() {
         heard
     };
     let [mine, theirs] = [false, true].map(|as_other| record(as_other, true));
-    assert_eq!(mine[5 * CHUNK..], input[..95 * CHUNK]);
+    assert_eq!(mine, input);
     assert!(peak(&theirs) > 0.1 && theirs != mine);
     assert!(peak(&record(false, false)) == 0.0);
+}
+
+/// How loud the packets of every exit are: of a second, without the first half.
+fn levels(studio: &mut Studio, exits: [&str; 2], voice: &[f32]) -> [f32; 2] {
+    studio.packets();
+    studio.devices.record(voice);
+    let all = studio.packets_by_exit();
+    exits.map(|exit| {
+        let own: Vec<_> = all.iter().filter(|(e, _)| **e == *exit).map(|(_, p)| p).collect();
+        if own.len() < 50 { 0.0 } else { rms(&decoded(own)[25 * FRAME..]) }
+    })
+}
+
+#[test]
+fn every_exit_sends_what_is_wired_to_it() {
+    let mut graph = Graph::plain();
+    let (second, pad) = (graph.add(ROOM), graph.add(BEEPER));
+    assert_eq!(pad, BEEPER);
+    graph.connect(Wire::between(BEEPER, &second)).unwrap();
+    let mut studio = Studio::new(always(graph));
+    let exits = [ROOM, &second];
+    let voice = tone(300.0, 0.3, 100 * CHUNK);
+    studio.message(BEEPER, "440-9999");
+    let [own, beeps] = levels(&mut studio, exits, &voice);
+    assert!((own - 0.212).abs() < 0.03 && (beeps - 0.354).abs() < 0.05, "{own} and {beeps}");
+    // Both together, if the user wants that.
+    studio.change(|s| s.graph.connect(Wire::between(MICROPHONE, &second)).unwrap());
+    let [own, both] = levels(&mut studio, exits, &voice);
+    assert!((own - 0.212).abs() < 0.03 && (both - 0.413).abs() < 0.05, "{own} and {both}");
+    studio.change(|s| s.graph.remove(&second));
+    let [own, gone] = levels(&mut studio, exits, &voice);
+    assert!((own - 0.212).abs() < 0.03 && gone == 0.0, "{own} and {gone}");
+}
+
+#[test]
+fn only_speech_is_up_to_every_exit() {
+    let mut settings = always(Graph::plain());
+    let second = settings.graph.add(ROOM);
+    settings.graph.connect(Wire::between(MICROPHONE, &second)).unwrap();
+    let mut studio = Studio::new(settings);
+    // A tone is no speech.
+    let voice = tone(3000.0, 0.01, 100 * CHUNK);
+    let [always, speech] = levels(&mut studio, [ROOM, &second], &voice);
+    assert!(always > 0.0 && speech == 0.0, "{always} and {speech}");
+    studio.change(|s| _ = s.graph.slot_mut(&second).unwrap().values.insert(ONLY_SPEECH.id.into(), 0.0));
+    assert!(levels(&mut studio, [ROOM, &second], &voice)[1] > 0.0);
+}
+
+#[test]
+fn an_exit_that_joins_within_a_packet_keeps_the_pace() {
+    let mut studio = Studio::new(always(Graph::plain()));
+    studio.devices.record(&[0.1; CHUNK]);
+    studio.change(|s| {
+        let second = s.graph.add(ROOM);
+        s.graph.slot_mut(&second).unwrap().values.insert(ONLY_SPEECH.id.into(), 0.0);
+        s.graph.connect(Wire::between(MICROPHONE, &second)).unwrap();
+    });
+    studio.devices.record(&[0.1; 3 * CHUNK]);
+    let times: Vec<_> =
+        studio.packets_by_exit().into_iter().map(|(exit, (time, _))| (exit.to_string(), time)).collect();
+    let (first, second) = (|t| (ROOM.to_owned(), t), |t| ("out-2".to_owned(), t));
+    assert_eq!(times, [first(0), second(0), first(FRAME as u64), second(FRAME as u64)]);
+}
+
+#[test]
+fn nobody_is_sent_back() {
+    let mut graph = Graph::plain();
+    graph.connect(Wire::between(PEOPLE, ROOM)).unwrap();
+    let mut studio = Studio::new(always(graph));
+    for (time, data) in spoken(300.0, 0.3, 50) {
+        studio.player(1).play(time, data);
+        studio.devices.record(&[0.0; FRAME]);
+        (0..2).for_each(|_| drop(studio.play()));
+    }
+    // The codec makes a little noise of silence.
+    let sent = peak(&decoded(&studio.packets()));
+    assert!(sent < 0.001, "{sent}");
 }

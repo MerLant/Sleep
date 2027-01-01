@@ -30,14 +30,11 @@ pub struct NodeMeter {
 /// All nodes that run for the user, or those that run for the others, added up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meters {
-    /// [`Track::Microphone`], or [`Track::People`] for all that comes from others.
     pub track: Track,
     pub nodes: Vec<NodeMeter>,
     /// The search for speech, which is no node.
     pub detector: Timing,
     pub total: Timing,
-    /// How loud it is at the sources and at the ends.
-    pub levels: HashMap<&'static str, f32>,
 }
 
 #[derive(Default)]
@@ -81,13 +78,15 @@ struct Gauge {
 
 /// Collects over 100 ms.
 pub struct Meter {
-    track: Track,
+    pub track: Track,
     ticks: u32,
     gauges: HashMap<Arc<str>, Gauge>,
     order: Vec<(Arc<str>, bool)>,
     detector: Clock,
     total: Clock,
-    levels: HashMap<&'static str, f32>,
+    delays: Delays,
+    /// Whose voice tells the delays. One is enough, as the nodes are the same for all.
+    example: Option<u64>,
 }
 
 impl Meter {
@@ -101,46 +100,49 @@ impl Meter {
             order: vec![],
             detector: Clock::default(),
             total: Clock::default(),
-            levels: HashMap::new(),
+            delays: Delays::start(),
+            example: None,
         }
     }
 
-    /// How loud it was at a source or an end.
-    pub fn level(&mut self, at: &'static str, peak: f32) {
-        let level = self.levels.entry(at).or_default();
-        *level = level.max(peak);
+    /// This node has changed.
+    pub fn forget(&mut self, id: &str) {
+        self.delays.forget((self.track, id.into()));
     }
 
-    /// Call every 10 ms, with all pipelines of the track.
-    pub fn tick<'a>(
-        &mut self,
-        pipelines: impl Iterator<Item = &'a mut Pipeline>,
-        delays: &mut Delays,
-    ) -> Option<Meters> {
+    /// Call every 10 ms, with all pipelines of the track by the ids of their voices.
+    pub fn tick<'a>(&mut self, pipelines: impl Iterator<Item = (u64, &'a mut Pipeline)>) -> Option<Meters> {
         let mut detected = None::<Duration>;
-        for (n, pipeline) in pipelines.enumerate() {
+        let mut talking = vec![];
+        for (n, (voice, pipeline)) in pipelines.enumerate() {
             if n == 0 {
                 self.order.clear();
             }
             let (ran, took) = (pipeline.take_ran(), pipeline.detected());
-            let mut empty = true;
             for (id, extension, health, probe) in pipeline.probes() {
-                empty = false;
+                let changes = !extension.inputs.is_empty() && !extension.outputs.is_empty();
                 let gauge = self.gauges.entry(id.clone()).or_default();
                 gauge.health = Some(health);
                 if ran {
                     *gauge.now.get_or_insert_default() += probe.took;
                     gauge.input = gauge.input.max(probe.input);
                     gauge.output = gauge.output.max(probe.output);
+                    if changes && health == Health::Running && self.example == Some(voice) {
+                        self.delays.heard((self.track, id.clone()), probe.heard, pipeline.speech);
+                    }
                 }
                 if self.order.iter().all(|(known, _)| known != id) {
-                    self.order.push((id.clone(), !extension.inputs.is_empty() && !extension.outputs.is_empty()));
+                    self.order.push((id.clone(), changes));
                 }
             }
-            // What goes straight through takes no time, and would only spoil the mean.
-            if ran && !(empty && took.is_zero()) {
+            if ran {
                 *detected.get_or_insert_default() += took;
+                talking.push(voice);
             }
+        }
+        if !self.example.is_some_and(|e| talking.contains(&e)) {
+            self.example = talking.first().copied();
+            self.delays.interrupted(self.track);
         }
         let order = &self.order;
         self.gauges.retain(|id, _| order.iter().any(|(o, _)| o == id));
@@ -157,10 +159,10 @@ impl Meter {
             self.total.add(total);
         }
         self.ticks += 1;
-        (self.ticks >= Self::TICKS).then(|| self.report(delays))
+        (self.ticks >= Self::TICKS).then(|| self.report())
     }
 
-    fn report(&mut self, delays: &mut Delays) -> Meters {
+    fn report(&mut self) -> Meters {
         self.ticks = 0;
         let mut nodes = vec![];
         for (id, delayed) in &self.order {
@@ -171,15 +173,9 @@ impl Meter {
                 timing: gauge.clock.report(),
                 input: std::mem::take(&mut gauge.input),
                 output: std::mem::take(&mut gauge.output),
-                delay: delayed.then(|| delays.get(&(self.track, id.clone()))),
+                delay: delayed.then(|| self.delays.get(&(self.track, id.clone()))),
             });
         }
-        Meters {
-            track: self.track,
-            nodes,
-            detector: self.detector.report(),
-            total: self.total.report(),
-            levels: std::mem::take(&mut self.levels),
-        }
+        Meters { track: self.track, nodes, detector: self.detector.report(), total: self.total.report() }
     }
 }

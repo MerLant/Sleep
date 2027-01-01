@@ -6,8 +6,8 @@ use gpui::{AnyElement, Hsla, SharedString, div, px, relative};
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::switch::Switch;
-use sleep_media_audio::graph::{Graph, MICROPHONE, PEOPLE, Port, ROOM, SPEAKERS, Slot, Wire};
-use sleep_media_audio::{Check, Delay, Health, Lag, MONO, Track, extensions};
+use sleep_media_audio::graph::{EDGES, Graph, MICROPHONE, Port, ROOM, SPEAKERS, Slot, Wire};
+use sleep_media_audio::{Check, Delay, Health, Lag, Track, extensions};
 use sleep_node_editor::{Card, Kind, Node, NodeEditor};
 use sleep_plugin::ui::{self, Region};
 use sleep_ui::{color, section};
@@ -16,11 +16,6 @@ use super::{AppView, Cx};
 use crate::app::plugin_ui::Owner;
 use crate::app::view::act;
 use crate::figures::{fullness, number};
-
-/// The nodes that are always there, with their lanes: above what concerns the user, below
-/// that what concerns the others.
-const SOURCES: [(&str, &str, usize); 2] = [(MICROPHONE, "Микрофон", 0), (PEOPLE, "Собеседники", 1)];
-const ENDS: [(&str, &str, usize); 2] = [(ROOM, "Голос", 0), (SPEAKERS, "Динамики", 1)];
 
 /// Of a node whose plugin is missing, those that are in use.
 fn shown_ports(graph: &Graph, slot: &Slot) -> (u32, u32) {
@@ -67,7 +62,7 @@ impl AppView {
                      Голоса не смешиваются: каждого обрабатывает своя копия нод";
         let changed = cx.listener(|this, change, _, cx| this.change_nodes(change, cx));
         let editor = NodeEditor::new("nodes", &self.nodes.sheet, changed)
-            .cards(self.cards(cx))
+            .cards(self.cards())
             .wires(self.client.settings().sound.wires.iter().cloned())
             .kinds(self.kinds());
         div()
@@ -125,56 +120,31 @@ impl AppView {
         kinds.map(|e| Kind { id: e.id.into(), name: e.name.into(), about: e.about.into() })
     }
 
-    fn cards(&self, cx: &mut Cx) -> Vec<Card> {
-        let sources = SOURCES.map(|fixed| (fixed, 0, 1));
-        let ends = ENDS.map(|fixed| (fixed, 1, 0));
-        let fixed = sources.into_iter().chain(ends).map(|((id, title, lane), inputs, outputs)| Card {
-            node: Node { id: id.into(), inputs: port_names(MONO, inputs), outputs: port_names(MONO, outputs) },
-            pinned: Some(lane),
-            title: title.into(),
-            faded: false,
-            selected: false,
-            body: self.end_body(id, cx),
-        });
-        let mut cards: Vec<Card> = fixed.collect();
-        cards.extend(self.client.settings().sound.nodes.iter().filter(|s| s.on).map(|slot| self.card(slot)));
-        cards
+    fn cards(&self) -> Vec<Card> {
+        self.client.settings().sound.nodes.iter().filter(|s| s.on).map(|slot| self.card(slot)).collect()
     }
 
     fn card(&self, slot: &Slot) -> Card {
         let extension = self.client.settings().usable(slot.kind());
-        let (inputs, outputs) = shown_ports(&self.client.settings().sound, slot);
+        let graph = &self.client.settings().sound;
+        let (inputs, outputs) = shown_ports(graph, slot);
+        // Of the second and later ones of a kind.
+        let number = slot.id.strip_prefix(slot.kind()).unwrap_or_default().replace('-', " ");
+        // Above what concerns the user, below that what concerns the others.
+        let edge = EDGES.contains(&slot.kind());
+        let lane = if [MICROPHONE, ROOM].contains(&slot.kind()) { 0 } else { graph.exits().count() };
         Card {
             node: Node {
                 id: slot.id.clone().into(),
                 inputs: port_names(extension.map_or(&[], |e| e.inputs), inputs),
                 outputs: port_names(extension.map_or(&[], |e| e.outputs), outputs),
             },
-            pinned: None,
-            title: extension.map_or_else(|| slot.kind().to_owned().into(), |e| e.name.into()),
+            pinned: edge.then_some(lane),
+            title: format!("{}{number}", extension.map_or(slot.kind(), |e| e.name)).into(),
             faded: extension.is_none(),
             selected: self.nodes.selected.as_ref() == Some(&slot.id),
             body: self.node_body(&slot.id),
         }
-    }
-
-    fn end_body(&self, id: &str, cx: &mut Cx) -> Vec<AnyElement> {
-        let level = div().flex().py_1().child(level(self.nodes.readings.level(id))).into_any_element();
-        let below = match id {
-            ROOM => Switch::new("only-speech")
-                .small()
-                .checked(self.client.settings().only_speech)
-                .label("Только речь")
-                .tooltip("Передаёт голос, пока вы говорите. Без этого микрофон открыт всегда")
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    this.client.set_only_speech(*on);
-                    cx.notify();
-                }))
-                .into_any_element(),
-            PEOPLE => hint("Каждый отдельно", color::muted()).into_any_element(),
-            _ => return vec![level],
-        };
-        vec![level, below]
     }
 
     fn node_body(&self, id: &str) -> Vec<AnyElement> {

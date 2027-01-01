@@ -1043,10 +1043,7 @@ impl AppView {
             .gap_6()
             .children(before);
         let body = match self.tab {
-            Tab::Sound => body
-                .child(self.device_group("Микрофон", true, cx))
-                .child(self.device_group("Динамики", false, cx))
-                .child(self.nodes_group(cx)),
+            Tab::Sound => body.child(self.nodes_group(cx)),
             Tab::Plugins => body.child(self.plugins_group(cx)),
             Tab::Account => body.child(self.account_group(cx)),
         };
@@ -1178,29 +1175,6 @@ impl AppView {
             )
     }
 
-    fn device_group(&self, title: &'static str, input: bool, cx: &mut Cx) -> impl IntoElement {
-        let (names, current) = if input {
-            (&self.devices.0, &self.client.settings().input_device)
-        } else {
-            (&self.devices.1, &self.client.settings().output_device)
-        };
-        let options = std::iter::once(None).chain(names.iter().cloned().map(Some));
-        let rows: Vec<_> = options
-            .enumerate()
-            .map(|(i, name)| {
-                let label = name.clone().unwrap_or_else(|| "Как в системе".into());
-                choice((title, i), label, *current == name).on_click(act(cx, move |this, _| {
-                    if input {
-                        this.client.set_input_device(name.clone());
-                    } else {
-                        this.client.set_output_device(name.clone());
-                    }
-                }))
-            })
-            .collect();
-        div().flex().flex_col().gap_2().child(section(title)).child(div().flex().flex_wrap().gap_2().children(rows))
-    }
-
     // ---- volumes ----
 
     /// How loud something of a participant is, only for us. A click on the number resets it.
@@ -1261,11 +1235,6 @@ fn channel_group(channel: ChannelId) -> SharedString {
 fn full_name(id: impl Into<gpui::ElementId>, name: String) -> impl IntoElement {
     let whole = name.clone();
     div().id(id).truncate().tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx)).child(name)
-}
-
-fn choice(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
-    let button = Button::new(id).small().label(label);
-    if selected { button.primary() } else { button.outline() }
 }
 
 /// A button of something that is open or not: it shows which, and changes it.

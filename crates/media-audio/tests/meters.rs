@@ -2,15 +2,13 @@
 
 mod common;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS, Track};
+use sleep_media_audio::graph::{Graph, PEOPLE, ROOM, SPEAKERS, Track};
 use sleep_media_audio::{
     AudioEvent, CLARITY, Delay, Health, Lag, Meters, NodeMeter, RNNOISE, Readings, Settings, Timing,
 };
-use sleep_plugin::sound::CHUNK;
 
 fn meters(studio: &Studio) -> Vec<Meters> {
     let of = |e| if let AudioEvent::Meters(m) = e { Some(m) } else { None };
@@ -19,7 +17,7 @@ fn meters(studio: &Studio) -> Vec<Meters> {
 
 /// 20 ms for the microphone and the speakers, and a packet from each of these people.
 fn pass(studio: &mut Studio, from: &[i64], (time, data): &Packet) {
-    from.iter().for_each(|id| studio.engine.play(*id, *time, data.clone()));
+    from.iter().for_each(|id| studio.player(*id).play(*time, data.clone()));
     studio.devices.record(&[0.0; FRAME]);
     (0..2).for_each(|_| drop(studio.play()));
 }
@@ -35,12 +33,12 @@ fn they_come_ten_times_a_second_while_somebody_looks() {
         let of = |track| move |m: &&Meters| m.track == track;
         let all = meters(&studio);
         // Also of a voice that was there before.
-        assert!(all.iter().filter(of(Track::People)).all(|m| &*m.nodes[0].id == CLARITY));
-        [Track::Microphone, Track::People].map(|track| all.iter().filter(of(track)).count())
+        assert!(all.iter().filter(of(Track::People)).all(|m| m.nodes.iter().any(|n| &*n.id == CLARITY)));
+        Track::ALL.map(|track| all.iter().filter(of(track)).count())
     };
-    assert_eq!(look(false, &packets[..20]), [0, 0]);
-    assert_eq!(look(true, &packets[20..40]), [4, 4]);
-    assert_eq!(look(false, &packets[40..]), [0, 0]);
+    assert_eq!(look(false, &packets[..20]), [0; 3]);
+    assert_eq!(look(true, &packets[20..40]), [4; 3]);
+    assert_eq!(look(false, &packets[40..]), [0; 3]);
 }
 
 #[test]
@@ -52,10 +50,10 @@ fn voices_are_added_up_and_silence_keeps_the_times() {
     }
     let last = |studio: &Studio| meters(studio).into_iter().rfind(|m| m.track == Track::People).unwrap();
     let both = last(&studio);
-    assert_eq!(both.nodes.iter().map(|n| &*n.id).collect::<Vec<_>>(), [RNNOISE, CLARITY]);
-    let noise = &both.nodes[0];
+    assert_eq!(both.nodes.iter().map(|n| &*n.id).collect::<Vec<_>>(), [PEOPLE, RNNOISE, CLARITY, SPEAKERS]);
+    let noise = &both.nodes[1];
     assert!(noise.timing.mean > 0.0 && noise.timing.peak >= noise.timing.mean);
-    assert!((noise.input - 0.3).abs() < 0.05 && both.levels[SPEAKERS] > 0.0, "{both:?}");
+    assert!((noise.input - 0.3).abs() < 0.05 && both.nodes[3].input > 0.0, "{both:?}");
     assert_eq!((noise.health, noise.delay), (Health::Running, Some(Delay::Measuring)));
     let sum = both.detector.mean + both.nodes.iter().map(|n| n.timing.mean).sum::<f32>();
     assert!((both.total.mean - sum).abs() < 1e-3);
@@ -65,29 +63,18 @@ fn voices_are_added_up_and_silence_keeps_the_times() {
         last(studio)
     };
     let (before, after) = (silence(&mut studio), silence(&mut studio));
-    assert!(before.nodes[0].timing.mean > 0.0 && before.nodes[0].timing == after.nodes[0].timing);
-    assert_eq!(after.nodes[0].input, 0.0);
+    assert!(before.nodes[1].timing.mean > 0.0 && before.nodes[1].timing == after.nodes[1].timing);
+    assert_eq!(after.nodes[1].input, 0.0);
 }
 
 #[test]
 fn what_has_no_output_has_no_delay() {
     let graph = chain(MIC, [slot(CLARITY), listener(4)]);
-    let mut studio = Studio::ready(Settings { graph, metered: true, ..Settings::default() });
+    let mut studio = Studio::new(Settings { graph, metered: true, ..Settings::default() });
     let meters = studio.meters();
     let of = |id: &str| meters.nodes.iter().find(|n| &*n.id == id).unwrap();
     assert_eq!((of(CLARITY).delay, of(LISTENER).delay), (Some(Delay::Measuring), None));
     assert_eq!(of(LISTENER).output, 0.0);
-}
-
-#[test]
-fn speech_is_looked_for_only_if_somebody_asks() {
-    for (graph, only_speech, expected) in
-        [(Graph::plain(), false, false), (Graph::plain(), true, true), (chain(MIC, [slot(CLARITY)]), false, true)]
-    {
-        let mut studio = Studio::new(Settings { graph, only_speech, metered: true, ..Settings::default() });
-        studio.devices.record(&tone(300.0, 0.2, 10 * CHUNK));
-        assert_eq!(studio.meters().detector.mean > 0.0, expected);
-    }
 }
 
 // ---- put together ----
@@ -108,8 +95,7 @@ fn node(id: &str, health: Health, ms: f32, delay: Delay) -> NodeMeter {
 }
 
 fn of(track: Track, ms: f32, nodes: Vec<NodeMeter>) -> Meters {
-    let levels = HashMap::from([(MICROPHONE, ms / 10.0)]);
-    Meters { track, nodes, detector: Timing::default(), total: Timing { mean: ms, peak: ms }, levels }
+    Meters { track, nodes, detector: Timing::default(), total: Timing { mean: ms, peak: ms } }
 }
 
 #[test]
@@ -138,11 +124,24 @@ fn a_node_that_runs_for_all_is_added_up() {
     all.insert(one(Track::People, Health::Running, 2.0, Delay::Ms(10.0)));
     let both = all.node("a").unwrap();
     assert_eq!((both.timing.mean, both.input, both.delay), (3.0, 0.2, Some(Delay::Ms(10.0))));
-    assert_eq!(all.level(MICROPHONE), 0.2);
     let way = all.way(&g, MIC, ROOM).unwrap();
     assert_eq!((way.total.mean, way.lag), (1.0, Lag::Known { shortest: 10.0, longest: 10.0 }));
     // One that has failed is passed by.
     all.insert(one(Track::People, Health::Failed, 2.0, Delay::Ms(10.0)));
     assert_eq!(all.node("a").unwrap().health, Health::Failed);
     assert_eq!(all.way(&g, MIC, ROOM).unwrap().lag, Lag::Known { shortest: 0.0, longest: 0.0 });
+}
+
+#[test]
+fn nodes_get_ready_before_there_is_something_to_hear() {
+    let mut studio = Studio::new(Settings { metered: true, ..always(Graph::plain()) });
+    let _silent = studio.engine.player(Track::Streams, 1, None).unwrap();
+    let mut healths = vec![];
+    for _ in 0..200 {
+        studio.play_mono();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let all = meters(&studio).into_iter().filter(|m| m.track == Track::Streams);
+        healths.extend(all.flat_map(|m| m.nodes).filter(|n| &*n.id == SPEAKERS).map(|n| n.health));
+    }
+    assert_eq!(healths.last(), Some(&Health::Running));
 }

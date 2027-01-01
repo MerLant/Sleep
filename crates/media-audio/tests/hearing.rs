@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use sleep_media_audio::graph::{Graph, Track};
-use sleep_media_audio::{AudioEvent, CLARITY, Check, Settings, StreamEncoder, StreamPlayer};
+use sleep_media_audio::{AudioEvent, CLARITY, Check, Player, Settings, StreamEncoder};
 use sleep_plugin::sound::{CHUNK, Source};
 
 fn plain() -> Settings {
@@ -31,7 +31,7 @@ fn speaking(studio: &Studio) -> Vec<(i64, bool)> {
 fn hear(studio: &mut Studio, portions: &[Vec<Packet>]) -> Vec<f32> {
     let mut heard = vec![];
     for portion in portions {
-        portion.iter().for_each(|(time, data)| studio.engine.play(1, *time, data.clone()));
+        portion.iter().for_each(|(time, data)| studio.player(1).play(*time, data.clone()));
         portion.iter().for_each(|_| heard.extend(play_frame(studio)));
     }
     heard
@@ -43,7 +43,7 @@ fn speech_survives_loss() {
     let mut energy = vec![];
     for (i, (time, data)) in spoken(300.0, 0.3, 100).into_iter().enumerate() {
         if i % 10 != 5 {
-            studio.engine.play(1, time, data);
+            studio.player(1).play(time, data);
         }
         energy.push(rms(&play_frame(&mut studio)));
     }
@@ -73,7 +73,7 @@ fn an_uneven_network_is_learnt() {
     for now in 1..=packets.len() {
         heard.extend(play_frame(&mut studio));
         if [3, 0].contains(&(now % 10)) {
-            packets[sent..now].iter().for_each(|(time, data)| studio.engine.play(1, *time, data.clone()));
+            packets[sent..now].iter().for_each(|(time, data)| studio.player(1).play(*time, data.clone()));
             sent = now;
         }
     }
@@ -103,7 +103,7 @@ fn a_pause_is_silent_and_what_follows_is_whole() {
 fn a_single_packet_is_heard() {
     let mut studio = Studio::new(plain());
     let (time, data) = spoken(300.0, 0.3, 5).pop().unwrap();
-    studio.engine.play(1, time, data);
+    studio.player(1).play(time, data);
     let heard: Vec<f32> = (0..20).flat_map(|_| play_frame(&mut studio)).collect();
     assert!(peak(&heard) > 0.05 && peak(&heard[10 * FRAME..]) == 0.0);
     assert_eq!(speaking(&studio), [(1, true), (1, false)]);
@@ -120,43 +120,17 @@ fn a_restarted_sender_is_followed() {
 }
 
 #[test]
-fn speakers_may_run_at_any_rate() {
-    for rate in [44_100, 48_000] {
-        let mut studio = Studio::at((48_000, rate), plain());
-        let mut heard = vec![];
-        for (time, data) in spoken(440.0, 0.3, 100) {
-            studio.engine.play(1, time, data);
-            heard.extend(play_frame(&mut studio));
-        }
-        let missing = 2 * rate as usize - heard.len();
-        assert!(missing < rate as usize / 25, "{rate}: {missing} samples missing");
-        let body = &heard[heard.len() / 4..];
-        assert!((pitch(rate, body) - 440.0).abs() < 4.0 && (rms(body) - 0.212).abs() < 0.02, "{rate}");
-    }
-}
-
-#[test]
 fn everybody_has_their_own_volume() {
     let packets = spoken(1000.0, 0.1, 50);
     for (gain, expected) in [(1.0, 0.1), (2.0, 0.2), (0.0, 0.0)] {
-        let mut studio = Studio::new(Settings { gains: [((1, String::new()), gain)].into(), ..plain() });
+        let mut studio = Studio::new(Settings { gains: [((1, "a".into()), gain)].into(), ..plain() });
+        let player = studio.add(Track::People, 1, Some("a"));
+        studio.players.insert(1, player);
         let heard = hear(&mut studio, &packets.iter().map(|p| vec![p.clone()]).collect::<Vec<_>>());
         let level = rms(&heard[heard.len() / 2..]) * std::f32::consts::SQRT_2;
         assert!((level - expected).abs() < 0.02, "{gain}: {level}");
         assert_eq!(speaking(&studio), [(1, true)]);
     }
-}
-
-#[test]
-fn a_new_volume_is_reached_without_a_jump() {
-    let mut studio = Studio::new(plain());
-    let mut heard = vec![];
-    for (n, packet) in spoken(300.0, 0.3, 60).into_iter().enumerate() {
-        studio.change(|s| s.gains = [((1, String::new()), if n % 6 < 3 { 1.0 } else { 0.0 })].into());
-        heard.extend(hear(&mut studio, &[vec![packet]]));
-    }
-    // The tone itself has steps of up to 0.012.
-    assert!(heard[20 * FRAME..].windows(2).all(|w| (w[1] - w[0]).abs() < 0.02));
 }
 
 #[test]
@@ -170,10 +144,10 @@ fn who_is_deaf_or_has_removed_somebody_hears_nothing() {
     assert!(level(|_| {}) > 0.2);
     assert_eq!(level(|s| s.change(|s| s.deafened = true)), 0.0);
     assert!(level(|s| s.change(|s| s.deafened = false)) > 0.2);
-    studio.engine.remove(1);
+    studio.remove(1);
     assert_eq!(peak(&play_frame(&mut studio)), 0.0);
     // Who checks themself is heard by themself all the same.
-    studio.change(|s| (s.deafened, s.only_speech) = (true, false));
+    studio.change(|s| *s = Settings { deafened: true, ..always(Graph::plain()) });
     studio.change(|s| s.check = Some(Check { as_other: false, hear: true }));
     studio.devices.record(&[0.1; 10 * CHUNK]);
     assert!(peak(&play_frame(&mut studio)) > 0.05);
@@ -184,13 +158,13 @@ fn everybody_goes_through_copies_of_the_nodes_they_reach() {
     const MARK: u32 = 2;
     let mut graph = chain(MIC, [slot(CLARITY), listener(MARK)]);
     graph.connect(wire("people:0 > listener:0")).unwrap();
-    let mut studio = Studio::ready(Settings { graph, ..Settings::default() });
+    let mut studio = Studio::new(Settings { graph, ..Settings::default() });
     let levels = [(71, 0.1), (72, 0.2)];
     let packets = levels.map(|(_, level)| spoken(1000.0, level, 50));
     for n in 0..50 {
         for ((id, _), packets) in levels.iter().zip(&packets) {
             let (time, data) = packets[n].clone();
-            studio.engine.play(*id, time, data);
+            studio.player(*id).play(time, data);
         }
         studio.devices.record(&[0.0; FRAME]);
         play_frame(&mut studio);
@@ -214,7 +188,7 @@ fn nodes_rest_while_nobody_speaks() {
     let packets = spoken(300.0, 0.3, 20);
     for n in 0..100 {
         if let Some((time, data)) = packets.get(n) {
-            studio.engine.play(1, *time, data.clone());
+            studio.player(1).play(*time, data.clone());
         }
         play_frame(&mut studio);
         // Until the nodes of this voice are there.
@@ -228,13 +202,37 @@ fn nodes_rest_while_nobody_speaks() {
     assert!((60..100).contains(&blocks), "{blocks} blocks");
 }
 
+#[test]
+fn whoever_has_two_exits_is_one_person() {
+    let mut studio = Studio::new(plain());
+    let players = [1, 1].map(|id| studio.add(Track::People, id, None));
+    let [low, high] = [300.0, 2000.0].map(|hz| spoken(hz, 0.2, 50));
+    let mut pass = |players: &[Player], from: usize| {
+        let mut heard = vec![];
+        for n in from..from + 25 {
+            for (player, packets) in players.iter().zip([&low, &high]) {
+                player.play(packets[n].0, packets[n].1.clone());
+            }
+            heard.extend(play_frame(&mut studio));
+        }
+        (rms(&heard[10 * FRAME..]), speaking(&studio))
+    };
+    let (both, told) = pass(&players, 0);
+    assert!((both - 0.2).abs() < 0.03 && told == [(1, true)], "{both}, {told:?}");
+    // The other one goes on.
+    let [first, second] = players;
+    drop(second);
+    let (one, told) = pass(&[first], 25);
+    assert!((one - 0.141).abs() < 0.03 && told.is_empty(), "{one}, {told:?}");
+}
+
 // ---- streams ----
 
 /// Left and right carry different tones: they must neither mix nor swap.
 #[test]
 fn the_sound_of_a_stream_stays_stereo() {
     let mut studio = Studio::new(plain());
-    let player = studio.engine.stream();
+    let player = studio.stream();
     let mut encoder = StreamEncoder::new().unwrap();
     let start = Instant::now();
     let [left, right] = [300.0, 2000.0].map(|hz| tone(hz, 0.3, 100 * 512));
@@ -258,7 +256,7 @@ fn the_sound_of_a_stream_stays_stereo() {
 #[test]
 fn streams_sound_together_each_with_its_own_volume() {
     let mut studio = Studio::new(plain());
-    let [first, second] = [studio.engine.stream(), studio.engine.stream()];
+    let [first, second] = [studio.stream(), studio.stream()];
     // One is on the left, the other one on the right.
     let packets = [0, 1].map(|side| {
         let on = |sample| [0, 1].map(|s| if s == side { sample } else { 0.0 });
@@ -268,7 +266,7 @@ fn streams_sound_together_each_with_its_own_volume() {
         packets
     });
     // How loud both sides are, without the first moments.
-    let mut heard = |players: [Option<&StreamPlayer>; 2], range: std::ops::Range<usize>| {
+    let mut heard = |players: [Option<&Player>; 2], range: std::ops::Range<usize>| {
         let mut played = vec![];
         for n in range {
             for (player, packets) in players.iter().zip(&packets) {

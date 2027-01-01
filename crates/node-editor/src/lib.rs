@@ -25,8 +25,8 @@ pub struct Node {
 /// A node and what is written on it.
 pub struct Card {
     pub node: Node,
-    /// It cannot be moved or removed and stays in this lane: in the first column if it has
-    /// no inputs, otherwise in the last one. Where the others are follows from the wires.
+    /// It cannot be moved and stays in this lane: in the first column if it has no inputs,
+    /// otherwise in the last one. Where the others are follows from the wires.
     pub pinned: Option<usize>,
     pub title: SharedString,
     /// The node does nothing at the moment.

@@ -515,7 +515,12 @@ pub fn control(id: impl Into<String>, value: f32, control: Control) -> View {
 
 /// A control with its name, for the parameter of a node or the like.
 pub fn param(param: &Param, value: f32) -> View {
-    row([text(param.name).cut().grow(), control(param.id, value, param.control)]).text_size(12.0)
+    let control = control(param.id, value, param.control);
+    match param.control {
+        Control::Choice { .. } => column([text(param.name), control]),
+        _ => row([text(param.name).cut().grow(), control]),
+    }
+    .text_size(12.0)
 }
 
 pub fn slider(id: impl Into<String>, value: f32, (min, max): (f32, f32), step: f32) -> View {

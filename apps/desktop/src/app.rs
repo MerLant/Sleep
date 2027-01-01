@@ -147,7 +147,6 @@ pub struct AppView {
     /// Of the window, so that it hears Escape.
     focus: gpui::FocusHandle,
     nodes: NodesPage,
-    devices: (Vec<String>, Vec<String>),
     plugin_ui: PluginUi,
     /// Folders with a plugin, allowed to run or not.
     plugins: Vec<Installed>,
@@ -256,7 +255,6 @@ impl AppView {
             list,
             focus: cx.focus_handle(),
             nodes: NodesPage::default(),
-            devices: (vec![], vec![]),
             plugin_ui: PluginUi::default(),
             plugins: vec![],
             offers: VecDeque::new(),
@@ -308,7 +306,6 @@ impl AppView {
                     self.session.pending.cancel();
                 }
             }
-            Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
             Update::PluginsShown => self.plugins_changed(),
             Update::PluginUi(plugin, action) => self.ui_action(plugin, action, cx),
             Update::Invite(code) => self.session.invite = Some(code),
@@ -700,7 +697,6 @@ impl AppView {
     }
 
     fn open_settings(&mut self) {
-        self.client.send(Command::ListDevices);
         self.plugins = plugins::list();
         self.session.pending.cancel();
         self.center = Center::Settings;

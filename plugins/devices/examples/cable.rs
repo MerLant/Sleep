@@ -2,16 +2,18 @@
 //! through the engine, out of one end and in at the other, and reports what became
 //! of it. Without a cable, a loud speaker and a microphone do as well.
 //!
-//! `cargo run --release -p sleep-media-audio --example cable -- [output] [input] [seconds]`
+//! `cargo run --release -p sleep-plugin-devices --example cable -- [output] [input] [seconds]`
 
 use std::f32::consts::TAU;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use opus::{Application, Channels, Decoder, Encoder};
-use sleep_media_audio::graph::Graph;
-use sleep_media_audio::{AudioEngine, AudioEvent, SAMPLE_RATE, Settings, input_devices, output_devices};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS};
+use sleep_media_audio::{AudioEngine, AudioEvent, ONLY_SPEECH, SAMPLE_RATE, Settings, Track, add_nodes};
 use sleep_media_core::PreciseTimers;
+use sleep_plugin::sound::chosen;
+use sleep_plugin_devices::{NODES, device};
 
 /// 20 ms.
 const PACKET: usize = 960;
@@ -20,34 +22,37 @@ const LEVEL: f32 = 0.3;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [output, input, rest @ ..] = args.as_slice() else {
-        println!("outputs: {:#?}\ninputs: {:#?}", output_devices(), input_devices());
+        let [inputs, outputs] = device::names();
+        println!("outputs: {outputs:#?}\ninputs: {inputs:#?}");
         return Ok(());
     };
     let seconds: usize = rest.first().map_or(Ok(20), |s| s.parse())?;
 
     let _timers = PreciseTimers::new();
-    let settings = Settings {
-        input: Some(input.clone()),
-        output: Some(output.clone()),
-        graph: Graph::plain(),
-        only_speech: false,
-        ..Settings::default()
-    };
+    add_nodes("devices", NODES, |kind, source| (kind.create)("".as_ref(), source))?;
+    let mut graph = Graph::plain();
+    let values =
+        [(ROOM, ONLY_SPEECH.id, 0.0), (MICROPHONE, "device", chosen(input)), (SPEAKERS, "device", chosen(output))];
+    for (node, param, value) in values {
+        graph.slot_mut(node).ok_or("no such node")?.values.insert(param.into(), value);
+    }
+    let settings = Settings { graph, ..Settings::default() };
     let (tx, events) = mpsc::channel();
     let engine = AudioEngine::start(settings, move |e| drop(tx.send((Instant::now(), e))))?;
     std::thread::sleep(Duration::from_secs(2));
 
+    let player = engine.player(Track::People, 1, None)?;
     let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Audio)?;
     let start = Instant::now();
     for n in 0..seconds * 50 {
         let tone = |i| ((n * PACKET + i) as f32 * 440.0 % SAMPLE_RATE as f32 / SAMPLE_RATE as f32 * TAU).sin() * LEVEL;
         let pcm: Vec<f32> = (0..PACKET).map(tone).collect();
         let data: Arc<[u8]> = encoder.encode_vec_float(&pcm, 1275)?.into();
-        engine.play(1, (n * PACKET) as u64, data);
+        player.play((n * PACKET) as u64, data);
         let next = start + Duration::from_millis(20) * (n as u32 + 1);
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
-    drop(engine);
+    drop((player, engine));
 
     let mut decoder = Decoder::new(SAMPLE_RATE, Channels::Mono)?;
     let (mut heard, mut arrived) = (vec![], vec![]);
@@ -59,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 heard.extend(pcm);
                 arrived.push(at);
             }
-            AudioEvent::DeviceError(e) => println!("device: {e}"),
+            AudioEvent::NodeError(e) => println!("{e}"),
             _ => {}
         }
     }

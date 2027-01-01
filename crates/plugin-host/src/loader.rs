@@ -42,6 +42,13 @@ pub fn load(directory: &Path) -> Result<&'static Plugin, String> {
     plugin
 }
 
+/// For a plugin that is a part of the program and has no library. Call it before anything is
+/// [loaded](load).
+pub fn add(folder: &str, exports: Exports) {
+    let plugin = Plugin::new(Path::new(folder), exports);
+    LOADED.write().unwrap_or_else(PoisonError::into_inner).push(Loaded { folder: folder.into(), plugin });
+}
+
 /// Those of these plugins that are loaded, in the given order.
 pub fn loaded(folders: &[String]) -> Vec<&'static Plugin> {
     let loaded = LOADED.read().unwrap_or_else(PoisonError::into_inner);

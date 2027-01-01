@@ -46,11 +46,6 @@ impl Readings {
         self.0.values().flat_map(|m| &m.nodes).filter(|n| &*n.id == id).cloned().reduce(together)
     }
 
-    /// How loud it is at a source or an end.
-    pub fn level(&self, id: &str) -> f32 {
-        self.0.values().filter_map(|m| m.levels.get(id)).copied().fold(0.0, f32::max)
-    }
-
     /// `None` until something of the track has gone through the nodes.
     pub fn way(&self, graph: &Graph, track: Track, end: &str) -> Option<Way> {
         let meters = self.0.get(&track).filter(|m| m.total.peak > 0.0)?;

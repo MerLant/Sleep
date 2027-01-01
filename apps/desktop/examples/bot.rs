@@ -46,7 +46,7 @@ async fn main() -> Result<()> {
     let address = tokio::net::lookup_host(server).await?.next().context("unknown host")?;
     let (peer, offer, own_voice) = Peer::connect(address)?;
     let spec = |name: &str, codec, on_request| TrackSpec { name: name.into(), codec, on_request, note: "bot".into() };
-    let always = spec("0", Codec::Opus, false);
+    let always = spec("out", Codec::Opus, false);
     let in_offer: BTreeMap<_, _> = [(own_voice.to_string(), always.clone())].into();
     let streams = [(PICTURE, Codec::H264), (SOUND, Codec::Opus)].map(|(name, codec)| spec(name, codec, true));
     let (tx, commands) = unbounded_channel();
@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
             event = events.recv() => match event.context("peer is gone")? {
                 PeerEvent::Answer(answer) => send(&mut socket, ClientCommand::VoiceAnswer { session, answer }).await?,
                 PeerEvent::KeyframeRequested(_) => { println!("keyframe requested"); keyframe.store(true, Ordering::Relaxed); }
-                PeerEvent::Media { mid, video: false, frame, .. } if tracks.get(&mid).is_some_and(|t| t.name != "0") => {
+                PeerEvent::Media { mid, video: false, frame, .. } if tracks.get(&mid).is_some_and(|t| t.name != "out") => {
                     let mut pcm = [0.0f32; 2 * 5760];
                     let frames = opus.decode_float(&frame.data, &mut pcm, false)?;
                     sound.extend_from_slice(&pcm[..2 * frames]);

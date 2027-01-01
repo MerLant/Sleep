@@ -61,6 +61,9 @@ pub struct Block<'a> {
     pub outputs: &'a mut [Samples],
     /// Probability that somebody speaks, 0 to 1.
     pub speech: f32,
+    /// How loud the user wants the [`Source`] to be, as a factor; 0 if they do not want to
+    /// hear it at all. Only for nodes that play it: nobody else has to care.
+    pub volume: f32,
 }
 
 impl Block<'_> {
@@ -101,6 +104,8 @@ pub enum Source {
     Person(i64),
 }
 
+/// Two that are alike may seem to differ, but never the other way round.
+#[allow(unpredictable_function_pointer_comparisons)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Control {
     /// The value is 0 or 1.
@@ -111,6 +116,20 @@ pub enum Control {
         step: f32,
         unit: &'static str,
     },
+    /// One of several things with names, which may come and go, such as devices. The value is
+    /// what [`chosen`] makes of the name, or 0 for `none` of them.
+    Choice {
+        none: &'static str,
+        /// Called whenever it is drawn, so it must be quick.
+        names: fn() -> Vec<String>,
+    },
+}
+
+/// The value of a [choice](Control::Choice). The same for the same name, always.
+pub fn chosen(name: &str) -> f32 {
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    // As many bits as an f32 keeps, and never 0.
+    (hash >> 9 | 1 << 22) as f32
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +148,7 @@ impl Param {
         match self.control {
             Control::Switch => f32::from(value != 0.0),
             Control::Range { min, max, .. } => value.max(min).min(max),
+            Control::Choice { .. } => value,
         }
     }
 }

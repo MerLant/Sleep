@@ -4,7 +4,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use sleep_client::settings::Settings;
-use sleep_client::voice::own_tracks;
 use sleep_client::{Client, Fixed, Incoming, Seen, Update};
 use sleep_plugin::export::Exports;
 use sleep_plugin::sound::{self, Block, Control, Kind, Node, Param};
@@ -17,6 +16,11 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 fn sound(name: &str, note: &str) -> TrackSpec {
     TrackSpec { name: name.into(), codec: Codec::Opus, on_request: true, note: note.into() }
+}
+
+/// What everybody has, and these streams.
+fn own_tracks(streams: impl Iterator<Item = TrackSpec>) -> Vec<TrackSpec> {
+    std::iter::once(TrackSpec { on_request: false, ..sound("out", "") }).chain(streams).collect()
 }
 
 struct Nothing;

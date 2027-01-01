@@ -37,6 +37,9 @@ fn an_id_is_taken_once() {
     assert!(add("wrong", &[Kind { id: "../up", ..KIND }]).unwrap_err().contains("неверный id"));
     const STEP: Control = Control::Range { min: 0.0, max: 1.0, step: 0.0, unit: "" };
     const PARAM: Param = Param { id: "step", name: "", initial: 0.0, control: STEP };
+    const NAMES: fn() -> Vec<String> = || vec![];
+    const CHOICE: Param = Param { control: Control::Choice { none: "", names: NAMES }, ..PARAM };
+    assert_eq!(add("first", &[Kind { id: "chooses", params: &[CHOICE], ..KIND }]), Ok(()));
     const WRONG: &[&[Kind]] = &[
         &[Kind { id: "out", ..KIND }],
         &[Kind { id: "never", inputs: &[], outputs: &[], ..KIND }],

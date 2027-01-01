@@ -49,7 +49,7 @@ fn failures_are_contained() {
         let mut node = create(plugin("/bad"), BAD, Source::Microphone).unwrap();
         node.configure(&[how]);
         let mut output = [[0.0; CHUNK]];
-        let mut block = Block { inputs: &[[0.5; CHUNK]], outputs: &mut output, speech: 0.0 };
+        let mut block = Block { inputs: &[[0.5; CHUNK]], outputs: &mut output, speech: 0.0, volume: 1.0 };
         assert!(node.process(&mut block).unwrap_err().contains(expected));
     }
 }

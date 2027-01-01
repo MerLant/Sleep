@@ -233,8 +233,8 @@ fn shelf(kinds: Vec<Kind>, on_change: &OnChange) -> Option<AnyElement> {
 
 fn card(node: &Node, face: Face, cell: Cell, on_change: &OnChange) -> AnyElement {
     let id = &node.id;
-    let inner = face.pinned.is_none();
-    let remove = inner.then(|| {
+    let movable = face.pinned.is_none();
+    let remove = {
         let (id, on_change) = (id.clone(), on_change.clone());
         // The card itself is clicked and dragged, too.
         div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
@@ -242,7 +242,7 @@ fn card(node: &Node, face: Face, cell: Cell, on_change: &OnChange) -> AnyElement
                 .xsmall()
                 .on_click(move |_, window, cx| on_change(&Change::Remove(id.clone()), window, cx)),
         )
-    });
+    };
     let title = div()
         .flex_1()
         .min_w_0()
@@ -266,14 +266,16 @@ fn card(node: &Node, face: Face, cell: Cell, on_change: &OnChange) -> AnyElement
         .border_color(if face.selected { color::moon() } else { color::line() })
         .drag_over::<DraggedWire>(|style, _, _, _| style.border_color(color::moon()))
         .on_drop(connect_to(Port::new(id, 0), None, on_change))
-        .child(div().flex().items_center().gap_2().child(title).children(remove))
+        .child(div().flex().items_center().gap_2().child(title).child(remove))
         .children(face.body)
-        .when(inner, |d| {
-            let dragged = DraggedCard { what: Dragged::Node(id.clone()), name: face.title };
+        .cursor_pointer()
+        .on_click({
             let (id, on_change) = (id.clone(), on_change.clone());
-            d.cursor_pointer()
-                .on_click(move |_, window, cx| on_change(&Change::Select(id.clone()), window, cx))
-                .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.name.clone())))
+            move |_, window, cx| on_change(&Change::Select(id.clone()), window, cx)
+        })
+        .when(movable, |d| {
+            let dragged = DraggedCard { what: Dragged::Node(id.clone()), name: face.title };
+            d.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.name.clone())))
         });
     let dots = [(&node.inputs, false), (&node.outputs, true)].into_iter().flat_map(|(names, output)| {
         (0..).zip(names).flat_map(move |(number, name)| {

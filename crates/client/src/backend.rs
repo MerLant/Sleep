@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::{AudioEngine, Check, Meters, Settings};
+use sleep_media_audio::{AudioEngine, AudioEvent, Check, Meters, Settings};
 use sleep_media_core::PeerEvent;
 use sleep_plugin::stream::{Feed, Sink};
 use sleep_plugin::ui;
@@ -25,7 +25,7 @@ use url::Url;
 
 use crate::network::{check_transport, media_address, next_pause, parse_server};
 use crate::storage::Storage;
-use crate::voice::{Voice, alone};
+use crate::voice::Voice;
 
 pub struct Credentials {
     pub server: String,
@@ -61,7 +61,6 @@ pub enum Command {
         metered: bool,
         check: Option<Check>,
     },
-    ListDevices,
 }
 
 /// All that the backend does, for the client only.
@@ -111,10 +110,6 @@ pub enum Update {
     PluginsShown,
     /// What the plugin with this folder wants of the window.
     PluginUi(&'static str, ui::Action),
-    Devices {
-        inputs: Vec<String>,
-        outputs: Vec<String>,
-    },
     Invite(String),
     Notice(String),
     /// Of the nodes, while the user looks at them.
@@ -284,6 +279,7 @@ enum Internal {
         generation: u64,
         event: PeerEvent,
     },
+    Audio(AudioEvent),
     /// The pause after a lost connection is over.
     Rejoin(u64),
 }
@@ -302,8 +298,8 @@ struct Actor {
     deafened: bool,
     metered: bool,
     check: Option<Check>,
-    /// Runs for the check while there is no `voice`.
-    alone: Option<AudioEngine>,
+    /// Runs in a room, and for the check.
+    audio: Option<Arc<AudioEngine>>,
     updates: UnboundedSender<Incoming>,
     internal: UnboundedSender<Internal>,
     inbox: UnboundedReceiver<Internal>,
@@ -329,7 +325,7 @@ impl Actor {
             deafened: false,
             metered: false,
             check: None,
-            alone: None,
+            audio: None,
             updates,
             internal,
             inbox,
@@ -415,8 +411,8 @@ impl Actor {
                 self.apply_audio();
             }
             Order::Message { node, message } => {
-                if let Some(nodes) = self.voice.as_ref().and_then(Voice::nodes) {
-                    nodes.message(node, message);
+                if let Some(audio) = &self.audio {
+                    audio.message(node, message);
                 }
             }
         }
@@ -466,19 +462,9 @@ impl Actor {
                 self.announce();
             }
             Command::Look { metered, check } => {
-                let quiet = self.check.is_some() != check.is_some();
                 (self.metered, self.check) = (metered, check);
                 self.apply_audio();
-                if quiet {
-                    self.announce();
-                }
-            }
-            Command::ListDevices => {
-                let updates = self.updates.clone();
-                tokio::task::spawn_blocking(move || {
-                    let (inputs, outputs) = (sleep_media_audio::input_devices(), sleep_media_audio::output_devices());
-                    let _ = updates.send(Update::Devices { inputs, outputs }.into());
-                });
+                self.announce();
             }
         }
     }
@@ -576,6 +562,7 @@ impl Actor {
                 }
             }
             Internal::Event(event) => self.server_event(event),
+            Internal::Audio(event) => self.audio_event(event),
             Internal::Resolved { generation, result } if generation == self.generation => self.start_voice(result),
             Internal::Peer { generation, event } if generation == self.generation => self.peer_event(event),
             Internal::Rejoin(generation) if generation == self.generation => self.join(),
@@ -589,6 +576,7 @@ impl Actor {
             ServerEvent::VoiceJoined { session, channel_id, answer, turn } => {
                 if let Some(v) = self.voice.as_mut().filter(|v| v.channel == channel_id && v.session.is_none()) {
                     v.answered(session, answer, turn);
+                    self.publish();
                     self.announce();
                 }
             }
@@ -652,23 +640,25 @@ impl Actor {
         let Some(me) = self.login.as_ref().and_then(|l| l.me) else { return };
         let generation = self.generation;
         let internal = self.internal.clone();
-        // Two engines would fight for the devices.
-        self.alone = None;
+        let graph = &self.sound.graph;
         let started = server.and_then(|server| {
-            Voice::start(server, channel, self.audio_settings(), self.updates.clone(), me, move |event| {
+            Voice::start(server, channel, graph, me, move |event| {
                 drop(internal.send(Internal::Peer { generation, event }))
             })
         });
         match started {
             Ok((voice, offer, tracks)) => {
                 self.voice = Some(voice);
+                self.apply_audio();
+                if let Some(voice) = &mut self.voice {
+                    voice.audio.clone_from(&self.audio);
+                }
                 self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer, tracks });
             }
             Err(e) => {
                 self.wanted = None;
                 self.update(Update::Voice(None));
                 self.notice(format!("Не удалось войти в канал: {e:#}"));
-                self.apply_audio();
             }
         }
     }
@@ -735,19 +725,44 @@ impl Actor {
     }
 
     fn apply_audio(&mut self) {
+        if self.voice.is_none() && self.check.is_none() {
+            self.audio = None;
+            return;
+        }
         let settings = self.audio_settings();
-        if let Some(v) = &mut self.voice {
-            v.configure_audio(settings);
-        } else if self.check.is_none() || self.wanted.is_some() {
-            // On the way to a room the devices are left alone.
-            self.alone = None;
-        } else if let Some(alone) = &self.alone {
-            alone.apply(settings);
-        } else {
-            match alone(settings, self.updates.clone()) {
-                Ok(engine) => self.alone = Some(engine),
-                Err(e) => self.notice(format!("Звук: {e:#}")),
+        if self.voice.as_mut().is_some_and(|v| v.set_exits(&settings.graph)) {
+            self.publish();
+        }
+        if let Some(audio) = &self.audio {
+            return audio.apply(settings);
+        }
+        let internal = self.internal.clone();
+        match AudioEngine::start(settings, move |e| drop(internal.send(Internal::Audio(e)))) {
+            Ok(engine) => self.audio = Some(engine.into()),
+            Err(e) => self.notice(format!("Звук: {e}")),
+        }
+    }
+
+    fn audio_event(&self, event: AudioEvent) {
+        match event {
+            AudioEvent::Packet { exit, time, data } => {
+                if let Some(voice) = &self.voice {
+                    voice.send(&exit, time, data);
+                }
             }
+            AudioEvent::Speaking { source, speaking } => {
+                if let Some(user) = source.map(UserId).or_else(|| self.login.as_ref()?.me) {
+                    self.update(Update::Speaking { user, speaking });
+                }
+            }
+            AudioEvent::NodeError(e) => self.notice(format!("Отключилось: {e}")),
+            AudioEvent::Meters(meters) => self.update(Update::Meters(meters)),
+        }
+    }
+
+    fn publish(&self) {
+        if let Some(voice) = &self.voice {
+            self.to_server(ClientCommand::VoicePublish { tracks: voice.published() });
         }
     }
 
@@ -777,8 +792,7 @@ impl Actor {
                 Ok(())
             }
         };
-        let tracks = voice.published();
-        self.to_server(ClientCommand::VoicePublish { tracks });
+        self.publish();
         if let Err(e) = started {
             self.notice(format!("Показ не запущен: {e:#}"));
         }

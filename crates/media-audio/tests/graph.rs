@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, Wire};
+use sleep_media_audio::graph::{Graph, MAX_EXITS, MICROPHONE, PEOPLE, ROOM, SPEAKERS, STREAMS, Wire};
 
 /// Without those that go straight through.
 fn wires(graph: &Graph) -> Vec<String> {
@@ -58,7 +58,7 @@ fn a_kind_may_be_added_twice_and_remembers_its_parameters() {
     g.slot_mut("clarity-2").unwrap().values.insert("strength".into(), 70.0);
     g.remove("clarity");
     g.remove("clarity-2");
-    assert!(wires(&g).is_empty() && g.nodes.len() == 1);
+    assert!(wires(&g).is_empty() && g.nodes.len() == Graph::plain().nodes.len() + 1);
     let id = g.add("clarity");
     assert!(g.slot(&id).is_some_and(|s| s.on && s.values["strength"] == 70.0));
     // One that was off in the middle of a row leaves it.
@@ -90,13 +90,33 @@ fn impossible_wires_are_refused() {
 }
 
 #[test]
-fn a_listener_may_hear_everybody_but_nobody_is_sent_back() {
-    install();
-    let mut g = chain(MIC, [slot("clarity"), slot(LISTENER)]);
-    assert_eq!(g.connect(wire("people:0 > listener:0")), Ok(()));
-    let before = g.clone();
-    for back in ["people:0 > out:0", "people:0 > clarity:0"] {
-        assert!(g.connect(wire(back)).unwrap_err().contains("обратно"), "{back}");
-    }
-    assert_eq!(g, before);
+fn the_microphone_and_the_speakers_come_and_go_like_other_nodes() {
+    let mut g = Graph::plain();
+    g.remove(MICROPHONE);
+    assert!(!g.reaches(MICROPHONE, ROOM) && g.reaches(PEOPLE, SPEAKERS));
+    let id = g.add(MICROPHONE);
+    assert_eq!(g.connect(wire("in:0 > out:0")), Ok(()));
+    assert!(id == MICROPHONE && g.reaches(MICROPHONE, ROOM));
+}
+
+#[test]
+fn there_are_not_too_many_exits() {
+    let mut g = Graph::plain();
+    assert_eq!([g.add(ROOM), g.add(ROOM)], ["out-2", "out-3"]);
+    (0..2 * MAX_EXITS).for_each(|_| drop(g.add(ROOM)));
+    assert_eq!(g.exits().count(), MAX_EXITS);
+}
+
+#[test]
+fn settings_from_before_there_were_such_nodes_still_work() {
+    let wires = ["in:0 > rn_noise:0", "rn_noise:0 > out:0", "people:0 > speakers:0"].map(wire).into();
+    let mut g = Graph { wires, nodes: vec![slot("rn_noise")] };
+    g.complete();
+    assert!(g.reaches(MICROPHONE, ROOM) && g.reaches(PEOPLE, SPEAKERS));
+    // Streams had no wires of their own, and were heard all the same.
+    assert!(g.reaches(STREAMS, SPEAKERS) && g.wires.len() == 5 && g.nodes.len() == 6);
+    // Whoever does not want that is not asked again.
+    g.remove(STREAMS);
+    g.complete();
+    assert!(!g.reaches(STREAMS, SPEAKERS));
 }

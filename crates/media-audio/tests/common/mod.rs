@@ -1,16 +1,19 @@
-//! The whole engine without devices, and nodes like those of a plugin.
+//! The whole engine without its thread, and nodes like those of plugins, also instead of the
+//! microphone and the speakers.
 
 // Every test file uses a part of it.
 #![allow(dead_code)]
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use opus::{Channels, Decoder};
-use sleep_media_audio::graph::{Graph, Port, ROOM, SPEAKERS, Slot, Track, Wire};
-use sleep_media_audio::{AudioEngine, AudioEvent, Check, Health, Manual, Meters, Settings, add_nodes};
+use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, SPEAKERS, Slot, Track, Wire};
+use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Meters, ONLY_SPEECH, Player, Settings, add_nodes};
 use sleep_plugin::sound::{Block, CHUNK, Control, Event, Kind, MONO, Node, Param, Source};
 
 /// 20 ms: one packet.
@@ -122,6 +125,36 @@ impl Node for Listener {
     }
 }
 
+thread_local! {
+    /// What the microphone hears in this tick, and what the speakers play. Every test has a
+    /// thread of its own.
+    static SAID: Cell<[f32; CHUNK]> = const { Cell::new(SILENCE) };
+    static PLAYED: RefCell<[[f32; CHUNK]; 2]> = const { RefCell::new([SILENCE; 2]) };
+}
+
+struct Microphone;
+
+impl Node for Microphone {
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        block.outputs[0] = SAID.get();
+        Ok(())
+    }
+}
+
+struct Speakers;
+
+impl Node for Speakers {
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        let [mono, left, right] = block.inputs else { panic!("three inputs") };
+        PLAYED.with_borrow_mut(|sides| {
+            for (side, own) in sides.iter_mut().zip([left, right]) {
+                side.iter_mut().zip(own.iter().zip(mono)).for_each(|(s, (o, m))| *s += (o + m) * block.volume);
+            }
+        });
+        Ok(())
+    }
+}
+
 struct Broken;
 
 impl Node for Broken {
@@ -143,6 +176,10 @@ const PLAIN: Kind =
     };
 
 static NODES: &[Kind] = &[
+    Kind { id: MICROPHONE, inputs: &[], create: |_, _| Ok(Box::new(Microphone)), ..PLAIN },
+    Kind {
+        id: SPEAKERS, inputs: &["моно", "Л", "П"], outputs: &[], create: |_, _| Ok(Box::new(Speakers)), ..PLAIN
+    },
     Kind {
         id: BEEPER,
         inputs: &[],
@@ -218,56 +255,71 @@ pub fn chain(track: Track, nodes: impl IntoIterator<Item = Slot>) -> Graph {
 
 // ---- the engine ----
 
+/// Every 10 ms that are recorded are played as well, and the other way round.
+pub struct Devices {
+    manual: Manual,
+    played: VecDeque<[[f32; CHUNK]; 2]>,
+}
+
+impl Devices {
+    fn tick(&mut self, said: &[f32; CHUNK]) {
+        SAID.set(*said);
+        PLAYED.set([SILENCE; 2]);
+        self.manual.tick();
+        self.played.push_back(PLAYED.replace([SILENCE; 2]));
+    }
+
+    /// Whole blocks from the microphone.
+    pub fn record(&mut self, samples: &[f32]) {
+        let (blocks, []) = samples.as_chunks::<CHUNK>() else { panic!("not whole blocks") };
+        blocks.iter().for_each(|block| self.tick(block));
+    }
+
+    /// The next 10 ms for the speakers: what has not been taken yet, or something new.
+    pub fn play(&mut self) -> Vec<[f32; 2]> {
+        if self.played.is_empty() {
+            self.tick(&SILENCE);
+        }
+        let [left, right] = self.played.pop_front().unwrap();
+        left.into_iter().zip(right).map(|(l, r)| [l, r]).collect()
+    }
+
+    /// Plugins make their nodes on threads of their own.
+    fn wait(&mut self) {
+        self.manual.wait(Duration::from_millis(50));
+    }
+}
+
 pub struct Studio {
     pub engine: AudioEngine,
-    pub devices: Manual,
+    pub devices: Devices,
     settings: Settings,
     events: Receiver<AudioEvent>,
+    pub players: HashMap<i64, Player>,
 }
 
 /// Everything is sent, speech or not.
-pub fn always(graph: Graph) -> Settings {
-    Settings { graph, only_speech: false, ..Settings::default() }
+pub fn always(mut graph: Graph) -> Settings {
+    for exit in graph.nodes.iter_mut().filter(|s| s.kind() == ROOM) {
+        exit.values.insert(ONLY_SPEECH.id.into(), 0.0);
+    }
+    Settings { graph, ..Settings::default() }
 }
 
 impl Studio {
     pub fn new(settings: Settings) -> Self {
-        Self::at((48_000, 48_000), settings)
-    }
-
-    /// With devices at these rates.
-    pub fn at(rates: (u32, u32), settings: Settings) -> Self {
+        install();
         let (tx, events) = mpsc::channel();
-        let (engine, devices) = AudioEngine::manual(settings.clone(), rates, move |e| drop(tx.send(e))).unwrap();
-        Self { engine, devices, settings, events }
-    }
-
-    /// One whose nodes have been made.
-    pub fn ready(settings: Settings) -> Self {
-        let mut new = Self::new(settings);
-        new.wait_for_nodes();
-        new
+        let (engine, manual) = AudioEngine::manual(settings.clone(), move |e| drop(tx.send(e)));
+        let mut devices = Devices { manual, played: VecDeque::new() };
+        devices.wait();
+        Self { engine, devices, settings, events, players: HashMap::new() }
     }
 
     pub fn change(&mut self, change: impl FnOnce(&mut Settings)) {
         change(&mut self.settings);
         self.engine.apply(self.settings.clone());
-    }
-
-    /// Plugins make theirs on a thread of its own. Needs an even number of blocks, so that the
-    /// next one begins a packet.
-    pub fn wait_for_nodes(&mut self) {
-        let metered = self.settings.metered;
-        self.change(|s| s.metered = true);
-        for _ in 0..1000 {
-            let meters = self.meters();
-            if meters.nodes.iter().all(|n| n.health != Health::Loading) {
-                self.change(|s| s.metered = metered);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        panic!("the nodes are never ready");
+        self.devices.wait();
     }
 
     /// Of the next 100 ms on the user's side, in silence.
@@ -284,18 +336,47 @@ impl Studio {
         self.events.try_iter().collect()
     }
 
+    /// Of all exits.
     pub fn packets(&self) -> Vec<Packet> {
-        let of = |e| if let AudioEvent::Packet { time, data } = e { Some((time, data)) } else { None };
+        self.packets_by_exit().into_iter().map(|(_, packet)| packet).collect()
+    }
+
+    pub fn packets_by_exit(&self) -> Vec<(Arc<str>, Packet)> {
+        let of = |e| if let AudioEvent::Packet { exit, time, data } = e { Some((exit, (time, data))) } else { None };
         self.events().into_iter().filter_map(of).collect()
     }
 
+    pub fn add(&mut self, track: Track, person: i64, note: Option<&str>) -> Player {
+        let player = self.engine.player(track, person, note.map(Into::into)).unwrap();
+        self.devices.wait();
+        player
+    }
+
+    /// Of the only exit of this person.
+    pub fn player(&mut self, person: i64) -> &Player {
+        if !self.players.contains_key(&person) {
+            let new = self.add(Track::People, person, None);
+            self.players.insert(person, new);
+        }
+        &self.players[&person]
+    }
+
+    /// For a sound that is no voice.
+    pub fn stream(&mut self) -> Player {
+        self.add(Track::Streams, 1, None)
+    }
+
+    pub fn remove(&mut self, person: i64) {
+        self.players.remove(&person);
+    }
+
     pub fn message(&self, node: &str, message: &'static str) {
-        self.engine.nodes().message(node.into(), Box::new(message));
+        self.engine.message(node.into(), Box::new(message));
     }
 
     /// The next 10 ms for the speakers.
     pub fn play(&mut self) -> Vec<[f32; 2]> {
-        self.devices.play().unwrap()
+        self.devices.play()
     }
 
     /// The same for one that plays the same on both sides.
@@ -308,16 +389,15 @@ impl Studio {
     /// What the nodes of the user make of this, as the user hears it when they check
     /// themself: the same samples, without a codec.
     pub fn through(&mut self, input: &[f32]) -> Vec<f32> {
-        const LATE: usize = 5;
         self.change(|s| s.check = Some(Check { as_other: false, hear: true }));
+        self.devices.played.clear();
         let mut out = vec![];
-        for chunk in input.chunks(CHUNK).chain([&SILENCE[..]; LATE]) {
+        for chunk in input.chunks(CHUNK) {
             self.devices.record(chunk);
             out.extend(self.play_mono());
         }
         self.change(|s| s.check = None);
-        assert!(out[..LATE * CHUNK].iter().all(|s| *s == 0.0));
-        out.split_off(LATE * CHUNK)
+        out
     }
 }
 

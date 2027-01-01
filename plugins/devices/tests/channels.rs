@@ -1,4 +1,4 @@
-use sleep_media_audio::channels::{Downmix, spread};
+use sleep_plugin_devices::channels::{Downmix, spread};
 
 #[test]
 fn stereo_fits_any_number_of_speakers() {

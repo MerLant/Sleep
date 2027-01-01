@@ -4,20 +4,19 @@
 use std::sync::Arc;
 
 use sleep_media_audio::Extension;
-use sleep_media_audio::graph::Graph;
+use sleep_media_audio::graph::{Graph, MAX_EXITS};
 use sleep_plugin::stream::Content;
 use sleep_plugin::ui::View;
 use sleep_plugin::{Action, sound, state, stream};
 use sleep_plugin_host::host::{Event, Host};
 use sleep_plugin_host::loader::{Plugin, loaded};
 use sleep_plugin_host::nodes;
-use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, TrackSpec, User, UserId, VoiceState};
+use sleep_protocol::{ChannelId, ChannelKind, MAX_TRACKS, ServerEvent, TrackSpec, User, UserId, VoiceState};
 
 use crate::backend::{Order, Update};
 use crate::client::Client;
 use crate::codecs;
 use crate::model::Model;
-use crate::voice::{VOICE, own_tracks};
 
 /// What the user looks at, which only the program knows. A program without a window has
 /// nothing to say here.
@@ -52,14 +51,15 @@ struct Receiving {
     stream: u64,
 }
 
-/// What this person streams. The number of a stream is the name of its track.
+/// What this person streams. The number of a stream is the name of its track; those of exits
+/// are no numbers.
 fn streams(state: &VoiceState) -> Vec<state::Stream> {
     let stream = |t: &TrackSpec| {
         let sound = if t.on_request { Content::Sound } else { Content::Aloud };
         let content = codecs::for_plugin(t.codec).map_or(sound, Content::Picture);
         Some(state::Stream { number: t.name.parse().ok()?, content, note: t.note.clone() })
     };
-    let mut streams: Vec<_> = state.tracks.iter().filter(|t| t.name != VOICE).filter_map(stream).collect();
+    let mut streams: Vec<_> = state.tracks.iter().filter_map(stream).collect();
     streams.sort_by_key(|s| s.number);
     streams
 }
@@ -205,8 +205,9 @@ impl Client {
                     Content::Sound | Content::Aloud => sleep_protocol::Codec::Opus,
                 };
                 let spec = TrackSpec { name: number.to_string(), codec, on_request: content != Content::Aloud, note };
-                let others = self.plugins.streaming.iter().map(|s| s.spec.clone());
-                let fits = TrackSpec::all_valid(&own_tracks(others.chain([spec.clone()])));
+                // The user may add exits at any time.
+                let room_left = self.plugins.streaming.len() < MAX_TRACKS - MAX_EXITS;
+                let fits = room_left && TrackSpec::all_valid(std::slice::from_ref(&spec));
                 // The room it was meant for. Otherwise it ends here, as `feed` is dropped.
                 if fits && self.model.room.is_some_and(|r| r.connected && r.channel.0 == room) {
                     self.plugins.streamed = number;

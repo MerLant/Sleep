@@ -9,6 +9,8 @@ use std::time::Duration;
 use sleep_client::backend::{Credentials, HistoryRequest};
 use sleep_client::settings::Settings;
 use sleep_client::{Client, Command, Fixed, Incoming, Model, Storage, Update};
+use sleep_media_audio::ONLY_SPEECH;
+use sleep_media_audio::graph::ROOM;
 use sleep_protocol::{AuthResponse, ChannelKind, MAX_MESSAGE_CHARS, Role, ServerEvent, User, UserId};
 use sleep_server::{Config, Media, Server};
 use tokio::io::AsyncWriteExt;
@@ -154,9 +156,9 @@ fn settings_are_stored_by_whatever_changes_them() {
     let user = UserId(1);
     let volume = |s: &Settings| s.volume(user, "");
 
-    client.set_only_speech(false);
-    assert!(stored().is_some_and(|s| !s.only_speech));
-    client.set_only_speech(false);
+    client.set_value(ROOM, ONLY_SPEECH.id, 0.0);
+    assert!(stored().is_some_and(|s| s.sound.slot(ROOM).unwrap().values[ONLY_SPEECH.id] == 0.0));
+    client.set_value(ROOM, ONLY_SPEECH.id, 0.0);
     assert!(stored().is_none());
 
     // A slider tells of every move of the mouse, also of those that change nothing.

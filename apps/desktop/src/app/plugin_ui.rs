@@ -21,6 +21,7 @@ use gpui_component::{Disableable, Selectable, Sizable};
 use sleep_client::Seen;
 use sleep_media_audio::Control;
 use sleep_plugin::events::Listener;
+use sleep_plugin::sound::chosen;
 use sleep_plugin::ui::{
     self, Align, Color, Image, Input, Look, Picture, Pictures, Pointer, Region, Shape, Side, Style, Surface, View, What,
 };
@@ -460,6 +461,23 @@ impl AppView {
                     .into_any_element();
             }
             Control::Range { min, max, step, unit } => (min, max, step, unit),
+            Control::Choice { none, names } => {
+                let mut options = vec![(none.to_owned(), 0.0)];
+                options.extend(names().into_iter().map(|name| (chosen(&name), name)).map(|(v, name)| (name, v)));
+                if options.iter().all(|(_, v)| *v != value) {
+                    options.push(("Не подключено".into(), value));
+                }
+                let buttons = options.into_iter().enumerate().map(|(i, (name, to))| {
+                    let (owner, id) = (owner.clone(), id.clone());
+                    let button = Button::new((path.clone(), i)).small().label(name);
+                    let button = if to == value { button.primary() } else { button.outline() };
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.view_input(&owner, &id, Input::Value(to));
+                        cx.notify();
+                    }))
+                });
+                return div().flex().flex_wrap().gap_2().children(buttons).into_any_element();
+            }
         };
         let button = |name, label, to: f32, usable| {
             let owner = owner.clone();

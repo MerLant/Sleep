@@ -59,8 +59,14 @@ fn load(name: &str) -> Result<()> {
     loader::load(&folder).map(drop).map_err(|e| anyhow!(e))
 }
 
+/// The microphone and the speakers. Comes with the client.
+const DEVICES: &str = "devices";
+
 /// Loads what the user has agreed to. Returns what they should know.
-pub fn start(settings: &Settings) -> Vec<String> {
+pub fn start(settings: &mut Settings) -> Vec<String> {
+    loader::add(DEVICES, sleep_plugin_devices::SLEEP_PLUGIN.exports);
+    settings.plugins.retain(|p| p != DEVICES);
+    settings.plugins.insert(0, DEVICES.into());
     let mut notices = store().map(|s| s.finish()).unwrap_or_default();
     for name in &settings.plugins {
         if let Err(e) = load(name) {

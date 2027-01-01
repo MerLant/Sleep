@@ -1,7 +1,5 @@
 //! Devices have any number of channels; we hear one and play two.
 
-use cpal::{FromSample, SizedSample};
-
 /// Mono from the first two channels. Further ones are loopback or auxiliary
 /// inputs on audio interfaces. A microphone plugged into one input leaves the
 /// other silent, and averaging with silence would halve its level.
@@ -31,9 +29,9 @@ impl Downmix {
 }
 
 /// A single speaker, and any beyond the first two, get both sides.
-pub fn spread<T: SizedSample + FromSample<f32>>([left, right]: [f32; 2], frame: &mut [T]) {
-    frame.fill(T::from_sample_(f32::midpoint(left, right)));
+pub fn spread([left, right]: [f32; 2], frame: &mut [f32]) {
+    frame.fill(f32::midpoint(left, right));
     if let [l, r, ..] = frame {
-        (*l, *r) = (T::from_sample_(left), T::from_sample_(right));
+        (*l, *r) = (left, right);
     }
 }

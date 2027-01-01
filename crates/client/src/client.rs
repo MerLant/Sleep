@@ -136,20 +136,6 @@ impl Client {
         self.change(|s| change(&mut s.sound))
     }
 
-    /// `None` is the one the system prefers.
-    pub fn set_input_device(&mut self, name: Option<String>) {
-        self.change(|s| s.input_device = name);
-    }
-
-    /// `None` is the one the system prefers.
-    pub fn set_output_device(&mut self, name: Option<String>) {
-        self.change(|s| s.output_device = name);
-    }
-
-    pub fn set_only_speech(&mut self, on: bool) {
-        self.change(|s| s.only_speech = on);
-    }
-
     /// In percent, for what they send to everybody with this note. The voice has none.
     pub fn set_volume(&mut self, user: UserId, note: &str, percent: u32) {
         self.change(|s| s.set_volume(user, note, percent));

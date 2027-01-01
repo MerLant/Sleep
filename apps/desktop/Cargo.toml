@@ -6,8 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Echo cancellation; see crates/media-audio.
-aec = ["sleep-media-audio/aec"]
+# Echo cancellation; see plugins/devices.
+aec = ["sleep-plugin-devices/aec"]
 
 [dependencies]
 chrono.workspace = true
@@ -18,6 +18,7 @@ sleep-protocol.workspace = true
 sleep-ui.workspace = true
 sleep-node-editor.workspace = true
 sleep-media-audio.workspace = true
+sleep-plugin-devices.workspace = true
 sleep-plugin-host.workspace = true
 sleep-plugin.workspace = true
 sleep-plugin-package.workspace = true
