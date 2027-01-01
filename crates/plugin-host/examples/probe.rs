@@ -9,6 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
+use sleep_plugin::sound::{self, Block, CHUNK, Source};
 use sleep_plugin::state::State;
 use sleep_plugin::stream::{Action, Feed, Media};
 use sleep_plugin::ui::{self, Input};
@@ -74,11 +75,6 @@ fn describe(samples: &[f32], side: usize) -> String {
     format!("{:.1} dB, {} Hz", 10.0 * power.max(1e-12).log10(), waves * 48_000 / samples.len().max(1))
 }
 
-enum Got {
-    Picture(usize),
-    Sound(Vec<f32>),
-}
-
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let folder = args.first().ok_or("usage: probe <plugin folder> [title] [seconds] [kbit/s] [program[=volume]]...")?;
@@ -93,6 +89,11 @@ fn main() -> Result<(), String> {
     let library = loader::load(Path::new(folder))?;
     let client = Client::new(listener.events(), library.directory.clone(), data);
     let mut plugin = (library.exports.open)(client.clone())?;
+    // The sound of programs, if the plugin has that.
+    let mut node = match actions.try_recv() {
+        Ok(Any::Sound(sound::Action::Offer([kind]))) => Some((kind.create)(&library.directory, Source::Microphone)?),
+        _ => None,
+    };
     let state = State { room: Some(ROOM), connected: true, ..State::default() };
     client.set_state(Arc::new(state.clone()));
     plugin.input("open", Input::Click);
@@ -110,38 +111,28 @@ fn main() -> Result<(), String> {
     };
     println!("started in {:?}", start.elapsed());
     let (tx, got) = mpsc::channel();
-    let attach = |feed: &Feed| {
-        let tx = tx.clone();
-        feed.set_bitrate(bitrate);
-        feed.attach(move |media| {
-            let _ = match media {
-                Media::Needs(needs) => return println!("{needs:?}"),
-                Media::Picture { data, .. } => tx.send(Got::Picture(data.len())),
-                Media::Sound(samples) => tx.send(Got::Sound(samples.to_vec())),
-            };
-        });
-    };
-    attach(&feed);
-    // The sound comes as a stream of its own.
-    let mut feeds = vec![feed];
+    feed.set_bitrate(bitrate);
+    feed.attach(move |media| match media {
+        Media::Needs(needs) => println!("{needs:?}"),
+        Media::Picture { data, .. } => drop(tx.send(data.len())),
+    });
     let (start, busy) = (Instant::now(), cpu());
     let (mut packets, mut bytes, mut heard) = (0u64, 0, vec![]);
     while start.elapsed() < Duration::from_secs(seconds) {
-        match got.recv_timeout(Duration::from_millis(100)) {
-            Ok(Got::Picture(size)) => (packets, bytes) = (packets + 1, bytes + size),
-            Ok(Got::Sound(samples)) => heard.extend(samples),
-            Err(_) => {}
-        }
+        std::thread::sleep(Duration::from_millis(2));
+        got.try_iter().for_each(|size| (packets, bytes) = (packets + 1, bytes + size));
         for action in actions.try_iter() {
             match action {
                 Any::Ui(ui::Action::Notify(text)) => println!("{text}"),
-                Any::Stream(Action::Start { feed, .. }) => {
-                    attach(&feed);
-                    feeds.push(feed);
-                }
                 Any::Stream(Action::End(_)) => return Err("ended".into()),
                 _ => {}
             }
+        }
+        let Some(node) = &mut node else { continue };
+        while (heard.len() as u128) < start.elapsed().as_millis() * 96 {
+            let mut outputs = [[0.0; CHUNK]; 2];
+            node.process(&mut Block { inputs: &[], outputs: &mut outputs, speech: 0.0, volume: 1.0 })?;
+            heard.extend((0..CHUNK).flat_map(|i| outputs.map(|side| side[i])));
         }
     }
     let time = start.elapsed().as_secs_f64();

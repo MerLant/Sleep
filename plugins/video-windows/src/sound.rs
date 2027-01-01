@@ -2,7 +2,6 @@
 //! to everything but these. A program that runs several times is captured as often, and
 //! mixed.
 
-use std::any::Any;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -264,7 +263,7 @@ impl Drop for Capture {
     }
 }
 
-pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Any + Send>, String> {
+pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Send>, String> {
     let ((stop, stopped), (tx, opened)) = (channel(), channel());
     let thread = std::thread::Builder::new().name("sound".into()).spawn(move || {
         let com = Com::new().map_err(text);

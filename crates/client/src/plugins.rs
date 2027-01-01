@@ -4,14 +4,13 @@
 use std::sync::Arc;
 
 use sleep_media_audio::Extension;
-use sleep_media_audio::graph::{Graph, MAX_EXITS};
-use sleep_plugin::stream::Content;
+use sleep_media_audio::graph::MAX_EXITS;
 use sleep_plugin::ui::View;
 use sleep_plugin::{Action, sound, state, stream};
 use sleep_plugin_host::host::{Event, Host};
 use sleep_plugin_host::loader::{Plugin, loaded};
 use sleep_plugin_host::nodes;
-use sleep_protocol::{ChannelId, ChannelKind, MAX_TRACKS, ServerEvent, TrackSpec, User, UserId, VoiceState};
+use sleep_protocol::{ChannelId, ChannelKind, MAX_TRACKS, ServerEvent, Track, TrackSpec, User, UserId, VoiceState};
 
 use crate::backend::{Order, Update};
 use crate::client::Client;
@@ -51,13 +50,11 @@ struct Receiving {
     stream: u64,
 }
 
-/// What this person streams. The number of a stream is the name of its track; those of exits
-/// are no numbers.
+/// What this person streams. The number of a stream is the name of its track.
 fn streams(state: &VoiceState) -> Vec<state::Stream> {
     let stream = |t: &TrackSpec| {
-        let sound = if t.on_request { Content::Sound } else { Content::Aloud };
-        let content = codecs::for_plugin(t.codec).map_or(sound, Content::Picture);
-        Some(state::Stream { number: t.name.parse().ok()?, content, note: t.note.clone() })
+        let (number, codec) = (t.name.parse().ok()?, codecs::for_plugin(t.codec)?);
+        Some(state::Stream { number, codec, note: t.note.clone() })
     };
     let mut streams: Vec<_> = state.tracks.iter().filter_map(stream).collect();
     streams.sort_by_key(|s| s.number);
@@ -78,6 +75,8 @@ pub struct Plugins {
     streamed: u64,
     /// Every stream is there once.
     receiving: Vec<Receiving>,
+    /// What the server sends us for that.
+    subscribed: Vec<(UserId, TrackSpec)>,
     /// Those of the open topic, as plugins get them.
     messages: Option<(ChannelId, Arc<[state::Message]>)>,
 }
@@ -100,7 +99,7 @@ impl Plugins {
 
     /// Whether the others can ask for something of a plugin.
     pub fn streaming(&self) -> bool {
-        self.streaming.iter().any(|s| s.spec.on_request)
+        !self.streaming.is_empty()
     }
 
     /// To be called when the window is drawn.
@@ -113,6 +112,7 @@ impl Plugins {
         if matches!(update, Update::Voice(_) | Update::SignedOut(_)) {
             self.streaming.clear();
             self.receiving.clear();
+            self.subscribed.clear();
         }
         let anew = matches!(update, Update::SignedOut(_) | Update::Server(ServerEvent::Ready { .. }));
         self.messages.take_if(|(topic, _)| anew || update.messages_of() == Some(*topic));
@@ -148,22 +148,34 @@ impl Client {
     fn stop_orphaned_streams(&mut self) {
         let hosts: Vec<_> = self.plugins.hosts().map(|(folder, _)| folder).collect();
         self.stop_streaming(|s| !hosts.contains(&s.plugin));
-        self.stop_receiving(|r| !hosts.contains(&r.plugin));
+        self.stop_receiving(|_, r| !hosts.contains(&r.plugin));
     }
 
-    fn stop_receiving(&mut self, which: impl FnMut(&mut Receiving) -> bool) {
-        for Receiving { user, stream, .. } in self.plugins.receiving.extract_if(.., which) {
+    fn stop_receiving(&mut self, which: impl Fn(&Model, &Receiving) -> bool) {
+        for Receiving { user, stream, .. } in self.plugins.receiving.extract_if(.., |r| which(&self.model, r)) {
             self.backend.send(Order::Receive { user, name: stream.to_string(), sink: None });
         }
+        self.subscribe();
     }
 
-    /// They or we have left, or they have stopped.
+    /// They or we have left, or they have stopped, or have something else for those who watch.
     pub(crate) fn stop_obsolete_receiving(&mut self) {
-        let model = &self.model;
-        for Receiving { user, stream, .. } in
-            self.plugins.receiving.extract_if(.., |r| !can_receive(model, r.user, r.stream))
-        {
-            self.backend.send(Order::Receive { user, name: stream.to_string(), sink: None });
+        self.stop_receiving(|model, r| !can_receive(model, r.user, r.stream));
+    }
+
+    /// Beside what everybody gets: the pictures that plugins want, and the sounds on request of the
+    /// same people.
+    fn subscribe(&mut self) {
+        let all = self.plugins.receiving.iter().flat_map(|r| {
+            let tracks = self.model.voice.get(&r.user).map(|v| &*v.tracks).unwrap_or_default();
+            let wanted = |t: &&TrackSpec| t.on_request && (!t.codec.is_video() || t.name == r.stream.to_string());
+            tracks.iter().filter(wanted).map(|t| (r.user, t.clone()))
+        });
+        let all: Vec<_> = all.collect();
+        if self.plugins.subscribed != all {
+            let track = |(user_id, spec): &(UserId, TrackSpec)| Track { user_id: *user_id, name: spec.name.clone() };
+            self.backend.send(Order::Subscribe(all.iter().map(track).collect()));
+            self.plugins.subscribed = all;
         }
     }
 
@@ -198,13 +210,10 @@ impl Client {
         match action {
             Action::Ui(action) => return Some(Update::PluginUi(&plugin.folder, action)),
             Action::Sound(action) => self.sound_action(plugin, action),
-            Action::Stream(stream::Action::Start { room, content, note, feed }) => {
+            Action::Stream(stream::Action::Start { room, codec, note, feed }) => {
                 let number = self.plugins.streamed + 1;
-                let codec = match content {
-                    Content::Picture(codec) => codecs::of_plugin(codec),
-                    Content::Sound | Content::Aloud => sleep_protocol::Codec::Opus,
-                };
-                let spec = TrackSpec { name: number.to_string(), codec, on_request: content != Content::Aloud, note };
+                let codec = codecs::of_plugin(codec);
+                let spec = TrackSpec { name: number.to_string(), codec, on_request: true, note };
                 // The user may add exits at any time.
                 let room_left = self.plugins.streaming.len() < MAX_TRACKS - MAX_EXITS;
                 let fits = room_left && TrackSpec::all_valid(std::slice::from_ref(&spec));
@@ -230,10 +239,11 @@ impl Client {
                     receiving.retain(|r| (r.user, r.stream) != (user, stream));
                     receiving.push(Receiving { plugin: &plugin.folder, id: sink.id(), user, stream });
                     self.backend.send(Order::Receive { user, name: stream.to_string(), sink: Some(sink) });
+                    self.subscribe();
                 }
             }
             Action::Stream(stream::Action::Leave(id)) => {
-                self.stop_receiving(|r| (r.plugin, r.id) == (&plugin.folder, id));
+                self.stop_receiving(|_, r| (r.plugin, r.id) == (&plugin.folder, id));
             }
         }
         None
@@ -248,18 +258,16 @@ impl Client {
                     return self.backend.notice(format!("Узлы плагина «{}» не добавлены: {e}", plugin.folder));
                 }
                 // Those that are in the graph already can run now.
-                self.change_sound(Graph::complete);
+                self.change_sound(|graph| {
+                    kinds.iter().for_each(|kind| graph.introduce(kind));
+                    graph.complete();
+                });
             }
             sound::Action::Configure { node, param, value } => {
                 if own(&node) {
                     let all = self.settings().sound.nodes.iter().filter(|s| s.kind() == node);
                     let all: Vec<_> = all.map(|s| s.id.clone()).collect();
                     all.iter().for_each(|id| self.set_value(id, &param, value));
-                }
-            }
-            sound::Action::Message { node, message } => {
-                if own(&node) {
-                    self.backend.send(Order::Message { node, message });
                 }
             }
         }
@@ -293,12 +301,15 @@ impl Client {
 
     fn own_nodes(&self, folder: &str) -> Vec<state::Node> {
         let mut nodes = vec![];
-        for slot in &self.settings().sound.nodes {
+        let graph = &self.settings().sound;
+        for slot in &graph.nodes {
             let extension = self.settings().usable(slot.kind()).filter(|e| e.plugin == Some(folder));
             let Some(extension) = extension else { continue };
             let ids = extension.params.iter().map(|p| p.id.to_owned());
             let values = ids.zip(extension.values(&slot.values)).collect();
-            nodes.push(state::Node { id: slot.kind().to_owned(), on: slot.on, values });
+            let ends = graph.after([&*slot.id]).into_iter().filter_map(|id| graph.slot(id)?.extension());
+            let on = slot.on && ends.clone().any(|e| e.outputs.is_empty());
+            nodes.push(state::Node { id: slot.kind().to_owned(), on, values });
         }
         nodes
     }

@@ -4,7 +4,6 @@
 //!
 //! The client's own nodes implement [`Node`], too.
 
-use std::any::Any;
 use std::path::Path;
 
 use crate::Client;
@@ -15,7 +14,6 @@ pub struct Sound<'a>(pub(crate) &'a Client);
 pub enum Action {
     Offer(&'static [Kind]),
     Configure { node: String, param: String, value: f32 },
-    Message { node: String, message: Box<dyn Any + Send> },
 }
 
 impl Sound<'_> {
@@ -28,12 +26,6 @@ impl Sound<'_> {
     /// in [`State::nodes`](crate::state::State::nodes).
     pub fn configure(&self, node: impl Into<String>, param: impl Into<String>, value: f32) {
         self.0.ask(Action::Configure { node: node.into(), param: param.into(), value });
-    }
-
-    /// Hands something to the plugin's node for the microphone, as [`Event::Message`]. Lost
-    /// while there is none, or while the user is muted.
-    pub fn message(&self, node: impl Into<String>, message: impl Any + Send) {
-        self.0.ask(Action::Message { node: node.into(), message: Box::new(message) });
     }
 }
 
@@ -51,6 +43,8 @@ pub type Samples = [f32; CHUNK];
 pub type Ports = &'static [&'static str];
 pub const MONO: Ports = &["моно"];
 pub const STEREO: Ports = &["Л", "П"];
+/// For where sound ends: what comes to the first one is heard on both sides.
+pub const MONO_OR_STEREO: Ports = &["моно", "Л", "П"];
 
 /// What a node works on: 10 ms at each of its inputs and outputs.
 pub struct Block<'a> {
@@ -74,21 +68,12 @@ impl Block<'_> {
     }
 }
 
-pub enum Event {
-    /// From the same plugin, by [`Sound::message`].
-    Message(Box<dyn Any + Send>),
-    /// Fall silent; also sent when the user mutes.
-    Stop,
-}
-
 /// Handles the sound of one [`Source`]. Voices are not mixed before they get here: a node
 /// that is wired to several people exists once for each of them. So signal state belongs
 /// in the node, never in a `static`.
 pub trait Node: Send {
     /// All parameter values in declared order. First called before `process`.
     fn configure(&mut self, _values: &[f32]) {}
-    /// Runs on the audio thread, too.
-    fn event(&mut self, _event: Event) {}
     /// Runs on the audio thread and must take far less than 10 ms. After an
     /// error the node is switched off.
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String>;
@@ -169,11 +154,14 @@ pub struct Kind {
     /// Up to [`MAX_PORTS`] each, and not none at all. While a node is off or loads, every input
     /// goes to the output with the same number.
     ///
-    /// The user puts nodes where they want them. Only those without an input are wired up
-    /// at once, to the room and to the speakers.
+    /// The user puts nodes where they want them. Only those without an input are in the graph
+    /// at once, with an exit to the room of their own, and are heard by the user as well.
     pub inputs: Ports,
     pub outputs: Ports,
     pub params: &'static [Param],
+    /// It brings what the computer plays anyway, to go with a picture: the user does not hear it
+    /// twice, and of the others only those who watch hear it. Unless the user decides otherwise.
+    pub recorded: bool,
     /// Gets the plugin's folder. Runs on a thread of its own, may be slow.
     pub create: Create,
 }

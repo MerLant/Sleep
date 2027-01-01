@@ -135,7 +135,7 @@ fn a_node_that_runs_for_all_is_added_up() {
 #[test]
 fn nodes_get_ready_before_there_is_something_to_hear() {
     let mut studio = Studio::new(Settings { metered: true, ..always(Graph::plain()) });
-    let _silent = studio.engine.player(Track::Streams, 1, None).unwrap();
+    let _silent = studio.engine.player(1, "Музыка".into()).unwrap();
     let mut healths = vec![];
     for _ in 0..200 {
         studio.play_mono();

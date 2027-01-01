@@ -1,9 +1,10 @@
 //! Sound between a device and the client. Each has a clock of its own, and neither is exact;
 //! the device may also have another sample rate.
 
+use rtrb::Consumer;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
-use sleep_plugin::sound::CHUNK;
+use sleep_plugin::sound::{CHUNK, SAMPLE_RATE};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -22,7 +23,8 @@ impl Flow {
     pub fn new(from: u32, to: u32, ours: FixedAsync, channels: usize, block: usize) -> Result<Self, Error> {
         let sinc = SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2);
         let ratio = f64::from(to) / f64::from(from);
-        let resampler = Async::new_sinc(ratio, 1.0 + Self::RANGE, &sinc, CHUNK, channels, ours)?;
+        // It takes this for a factor, both ways: a little more room than we use.
+        let resampler = Async::new_sinc(ratio, 1.0 + 2.0 * Self::RANGE, &sinc, CHUNK, channels, ours)?;
         let most = resampler.input_frames_max().max(resampler.output_frames_max());
         Ok(Self { target: (block + most) * channels, resampler, channels })
     }
@@ -41,5 +43,46 @@ impl Flow {
         let mut output = InterleavedSlice::new_mut(&mut out, self.channels, frames)?;
         self.resampler.process_into_buffer(&input, &mut output, None)?;
         Ok(out)
+    }
+}
+
+/// Changes the volume within this block, as a jump would click.
+pub fn fade(samples: &mut [f32], from: f32, to: f32) {
+    let step = (to - from) / samples.len() as f32;
+    samples.iter_mut().enumerate().for_each(|(i, s)| *s *= from + step * (i + 1) as f32);
+}
+
+/// What a device brings, on its way to a node.
+pub struct Inlet {
+    ring: Consumer<f32>,
+    flow: Flow,
+    /// Waits until there is enough to go on without a gap.
+    dry: bool,
+}
+
+impl Inlet {
+    /// Of what comes at this rate, `block` samples of each channel at once. Whoever fills the
+    /// ring puts in whole frames; if it is full, the client is stalled, and they are lost.
+    pub fn new(ring: Consumer<f32>, rate: u32, channels: usize, block: usize) -> Result<Self, Error> {
+        Ok(Self { ring, flow: Flow::new(rate, SAMPLE_RATE, FixedAsync::Output, channels, block)?, dry: true })
+    }
+
+    /// Nothing will come any more.
+    pub fn is_over(&self) -> bool {
+        self.ring.is_abandoned()
+    }
+
+    /// The next 10 ms, channels in turn. `None` if there is not enough.
+    pub fn take(&mut self) -> Result<Option<Vec<f32>>, Error> {
+        let waiting = self.ring.slots();
+        let need = self.flow.next(waiting)?;
+        self.dry = waiting < if self.dry { self.flow.target } else { need };
+        if self.dry {
+            return Ok(None);
+        }
+        // The client was stalled: what is old would only be a delay.
+        let old = if waiting > 4 * self.flow.target { waiting - self.flow.target } else { 0 };
+        let input: Vec<_> = std::iter::from_fn(|| self.ring.pop().ok()).take(old + need).skip(old).collect();
+        self.flow.process(&input).map(Some)
     }
 }

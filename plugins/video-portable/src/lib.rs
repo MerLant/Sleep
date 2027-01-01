@@ -14,7 +14,12 @@ use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
 use sleep_plugin_kit::programs::Sound;
 
 #[cfg(target_os = "linux")]
-const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: |_| vec![], start: sound::start });
+const SOUND: Option<Sound> = Some(Sound {
+    node: &sleep_plugin_kit::programs::node("portable_sound"),
+    apps: sound::apps,
+    within: |_| vec![],
+    start: sound::start,
+});
 #[cfg(not(target_os = "linux"))]
 const SOUND: Option<Sound> = None;
 

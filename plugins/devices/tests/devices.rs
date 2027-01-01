@@ -4,8 +4,8 @@ use std::f32::consts::TAU;
 
 use rubato::FixedAsync;
 use sleep_plugin::sound::{CHUNK, Control, MAX_PORTS, chosen};
-use sleep_plugin_devices::flow::Flow;
-use sleep_plugin_devices::{NODES, fade};
+use sleep_plugin_devices::NODES;
+use sleep_plugin_kit::flow::{Flow, fade};
 
 fn tone(rate: u32, hz: f32, samples: usize) -> Vec<f32> {
     let step = f64::from(hz) / f64::from(rate);

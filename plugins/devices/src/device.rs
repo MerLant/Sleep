@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Stream};
-use rtrb::{Consumer, Producer, RingBuffer};
+use rtrb::{Producer, RingBuffer};
 use rubato::FixedAsync;
 use sleep_plugin::sound::{SAMPLE_RATE, chosen};
+use sleep_plugin_kit::flow::{Error, Flow, Inlet};
 
 use crate::channels::{Downmix, spread};
-use crate::flow::{Error, Flow};
 
 /// Names of all microphones, and of all speakers.
 pub fn names() -> [Vec<String>; 2] {
@@ -29,20 +29,20 @@ fn pick(choice: f32, mut all: impl Iterator<Item = Device>, default: Option<Devi
     Ok(found.ok_or("устройство не подключено")?)
 }
 
-/// Our end of an open device.
-pub struct Link<R> {
-    pub ring: R,
+/// Our end of open speakers.
+pub struct Outlet {
+    pub ring: Producer<f32>,
     pub flow: Flow,
 }
 
 /// Opens the [chosen] device; the flag is set once it is lost.
-pub type Open<R> = fn(f32, Arc<AtomicBool>) -> Result<(Stream, Link<R>), Error>;
+pub type Open<R> = fn(f32, Arc<AtomicBool>) -> Result<(Stream, R), Error>;
 
 /// A device that comes as soon as it can be opened, and again after it was lost. Opening may
 /// take long, as the system asks the user for permission, so it has a thread.
 pub struct Line<R> {
-    coming: Receiver<Link<R>>,
-    link: Option<Link<R>>,
+    coming: Receiver<R>,
+    link: Option<R>,
     /// Closes the device when this is gone.
     _wanted: Sender<()>,
 }
@@ -69,7 +69,7 @@ impl<R: Send + 'static> Line<R> {
     }
 
     /// `None` while it is not there.
-    pub fn get(&mut self) -> Option<&mut Link<R>> {
+    pub fn get(&mut self) -> Option<&mut R> {
         self.link = self.coming.try_iter().last().or(self.link.take());
         self.link.as_mut()
     }
@@ -84,7 +84,7 @@ fn on_error(lost: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
     }
 }
 
-pub fn input(choice: f32, lost: Arc<AtomicBool>) -> Result<(Stream, Link<Consumer<f32>>), Error> {
+pub fn input(choice: f32, lost: Arc<AtomicBool>) -> Result<(Stream, Inlet), Error> {
     let host = cpal::default_host();
     let device = pick(choice, host.input_devices()?, host.default_input_device())?;
     let config = device.default_input_config()?;
@@ -99,12 +99,12 @@ pub fn input(choice: f32, lost: Arc<AtomicBool>) -> Result<(Stream, Link<Consume
     };
     let stream = device.build_input_stream(config.config(), capture, on_error(lost), None)?;
     stream.play()?;
-    let flow = Flow::new(config.sample_rate(), SAMPLE_RATE, FixedAsync::Output, 1, stream.buffer_size()? as usize)?;
-    Ok((stream, Link { ring, flow }))
+    let inlet = Inlet::new(ring, config.sample_rate(), 1, stream.buffer_size()? as usize)?;
+    Ok((stream, inlet))
 }
 
 /// Left and right, in turn.
-pub fn output(choice: f32, lost: Arc<AtomicBool>) -> Result<(Stream, Link<Producer<f32>>), Error> {
+pub fn output(choice: f32, lost: Arc<AtomicBool>) -> Result<(Stream, Outlet), Error> {
     let host = cpal::default_host();
     let device = pick(choice, host.output_devices()?, host.default_output_device())?;
     let config = device.default_output_config()?;
@@ -118,5 +118,5 @@ pub fn output(choice: f32, lost: Arc<AtomicBool>) -> Result<(Stream, Link<Produc
     let stream = device.build_output_stream(config.config(), render, on_error(lost), None)?;
     stream.play()?;
     let flow = Flow::new(SAMPLE_RATE, config.sample_rate(), FixedAsync::Input, 2, stream.buffer_size()? as usize)?;
-    Ok((stream, Link { ring, flow }))
+    Ok((stream, Outlet { ring, flow }))
 }

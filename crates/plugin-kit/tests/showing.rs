@@ -5,11 +5,11 @@ mod common;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use common::{Desk, Got, ROOM, WAIT, until};
-use sleep_plugin::stream::{Codec, Content, Needs};
+use common::{Desk, Got, Heard, ROOM, WAIT, until};
+use sleep_plugin::stream::{Codec, Needs};
 use sleep_plugin_kit::capture::{Capture, Request, Sink, Start};
 use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
-use sleep_plugin_kit::programs::{Listen, Sound, Sounds};
+use sleep_plugin_kit::programs::{Listen, Sound, Sounds, node};
 use sleep_plugin_kit::showing::Showing;
 
 fn request(source: &str) -> Request {
@@ -146,6 +146,7 @@ impl Drop for Running {
 
 /// Plays all the time, or has no permission.
 const LOUD: Sound = Sound {
+    node: &node("test"),
     apps: || Ok(vec![]),
     within: |_| vec![],
     start: |listen, sink| {
@@ -178,14 +179,13 @@ fn a_slow_start_holds_nothing_up_and_can_be_stopped() {
 
     let showing = show(&desk, slow, Some(LOUD), "screen", program("1"));
     go.send(()).unwrap();
-    let (_, note, feed) = desk.started();
-    let (content, same, heard) = desk.started();
-    assert!(content == Content::Sound && same == note);
-    let got = Got::from(&heard);
-    until(|| got.sound() > 0);
+    let feed = desk.feed();
+    let mut heard = Heard::new(LOUD.node);
+    until(|| heard.next()[0][0] > 0.05);
     // Another program at any time, without another capture of the picture.
     showing.change(showing.shown(), program("2"));
-    until(|| got.sound() > 0);
+    until(|| heard.next()[0][0] == 0.0);
+    until(|| heard.next()[0][0] > 0.05);
     assert!(stopped.try_recv().is_err());
     // The client ends it.
     drop(feed);

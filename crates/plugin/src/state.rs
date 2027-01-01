@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::stream::Content;
+use crate::stream::Codec;
 
 /// What the user sees. Ids are the server's.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -56,12 +56,12 @@ pub struct Voice {
     pub streams: Vec<Stream>,
 }
 
-/// A picture or a sound that somebody sends to the room.
+/// Pictures that somebody sends to the room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stream {
     /// Unlike all others of this person.
     pub number: u64,
-    pub content: Content,
+    pub codec: Codec,
     /// What the plugin that sends it wants others to know, in words of its own.
     pub note: String,
 }
@@ -82,7 +82,7 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: String,
-    /// Whether it is among the user's nodes now.
+    /// Whether it is among the user's nodes now, and wired up to where sound ends.
     pub on: bool,
     /// Of every parameter, by id.
     pub values: BTreeMap<String, f32>,

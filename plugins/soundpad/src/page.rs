@@ -5,16 +5,13 @@ use std::path::PathBuf;
 
 use sleep_plugin::state::State;
 use sleep_plugin::ui::{
-    Align, Color, Input, Look, Part, Region, View, button, column, icon_button, note, row, slider, text, wrap,
+    Align, Color, Input, Look, Part, Region, View, button, column, icon_button, note, param, row, text, wrap,
 };
 use sleep_plugin::{Client, Plugin};
 
-use crate::player::{Message, Player};
-use crate::{clip, files};
+use crate::{ID, Message, PARAMS, clip, files, tell};
 
 const PAGE: &str = "sounds";
-/// In the folder with the sounds, in percent.
-const VOLUME: &str = "volume";
 
 pub struct Page {
     client: Client,
@@ -22,48 +19,12 @@ pub struct Page {
     files: Vec<String>,
     /// First click on a sound's bin; the second one deletes.
     removing: Option<String>,
-    volume: f32,
-    /// While the user is in a room.
-    player: Option<Player>,
 }
 
 impl Page {
     pub fn new(client: Client) -> Self {
         let folder = client.data().to_owned();
-        let volume = std::fs::read_to_string(folder.join(VOLUME)).ok().and_then(|v| v.parse().ok()).unwrap_or(50.0);
-        Self { client, folder, files: vec![], removing: None, volume, player: None }
-    }
-
-    fn send(&self, message: Message) {
-        if let Some(player) = &self.player {
-            player.send(message);
-        }
-    }
-
-    fn send_volume(&self) {
-        // Squared: closer to how loudness is perceived.
-        self.send(Message::Volume((self.volume / 100.0).powi(2)));
-    }
-
-    /// Ready before the first sound, as the others need a moment to get a new stream.
-    fn follow(&mut self, state: &State) {
-        let room = state.room.filter(|_| state.connected);
-        if self.player.as_ref().filter(|p| !p.is_over()).map(|p| p.room) != room {
-            self.player = room.map(|room| Player::start(&self.client, room));
-            self.send_volume();
-        }
-        if state.muted || state.deafened {
-            self.send(Message::Stop);
-        }
-    }
-
-    fn set_volume(&mut self, volume: f32) {
-        self.volume = volume;
-        self.send_volume();
-        let made = std::fs::create_dir_all(&self.folder);
-        if let Err(e) = made.and_then(|()| std::fs::write(self.folder.join(VOLUME), volume.to_string())) {
-            eprintln!("the volume is not remembered: {e}");
-        }
+        Self { client, folder, files: vec![], removing: None }
     }
 
     fn sound(&self, file: &str, playable: bool) -> View {
@@ -76,10 +37,11 @@ impl Page {
     }
 
     fn page(&self, state: &State) -> View {
+        let node = state.node(ID);
         let hint = if state.room.is_none() || !state.connected {
             Some("Зайдите в голосовой канал, чтобы включать звуки")
-        } else if state.muted || state.deafened {
-            Some("Микрофон выключен: звуки тоже не слышны")
+        } else if node.is_none_or(|n| !n.on) {
+            Some("Подключите узел «Саундпад» в настройках звука")
         } else {
             None
         };
@@ -90,22 +52,20 @@ impl Page {
         } else {
             wrap(self.files.iter().map(|f| self.sound(f, playable))).gap(12.0).padding(20.0).scroll()
         };
-        let level = slider(VOLUME, self.volume, (0.0, 100.0), 10.0);
-        let volume = row([text(format!("Громкость звуков: {} %", self.volume)).grow(), level]).text_size(12.0);
+        let value = |id| node.and_then(|n| n.values.get(id)).copied().unwrap_or_default();
         let actions = row([
             button("add", "Добавить файлы").with_icon("plus"),
             button("stop", "Остановить всё").with_icon("square").enabled(playable),
         ]);
+        let below = PARAMS.iter().map(|p| param(p, value(p.id))).chain([actions]);
         let hint = hint.map(|h| note(h).color(Color::Moon).paddings(20.0, 8.0));
         let line = row([]).height(1.0).background(Color::Line);
-        column(hint.into_iter().chain([sounds.grow(), line, column([volume, actions]).gap(12.0).padding(16.0)]))
-            .gap(0.0)
-            .grow()
+        column(hint.into_iter().chain([sounds.grow(), line, column(below).gap(12.0).padding(16.0)])).gap(0.0).grow()
     }
 
     fn play(&self, file: &str) {
         match clip::load(&self.folder.join(file)) {
-            Ok(clip) => self.send(Message::Play(clip)),
+            Ok(clip) => tell(&Message::Play(clip.into())),
             // Put into the folder by hand, or damaged since.
             Err(e) => self.client.ui().notify(format!("{file}: {e}")),
         }
@@ -139,9 +99,8 @@ impl Plugin for Page {
     fn view(&mut self) -> Vec<Part> {
         let state = self.client.state();
         let open = state.page.as_deref() == Some(PAGE);
-        self.follow(&state);
-        let button = icon_button("open", "music", "Саундпад").chosen(open);
-        vec![Part::page(PAGE, "Саундпад", self.page(&state)), Part::after(Region::Switches, button)]
+        let switch = icon_button("open", "music", "Саундпад").chosen(open);
+        vec![Part::page(PAGE, "Саундпад", self.page(&state)), Part::after(Region::Switches, switch)]
     }
 
     fn input(&mut self, id: &str, input: Input) {
@@ -156,8 +115,8 @@ impl Plugin for Page {
             (("remove", file), _) => self.remove(file),
             (("add", _), Input::Files(new)) => self.add(&new),
             (("add", _), _) => self.client.ui().choose_files("add", "Добавить"),
-            (("stop", _), _) => self.send(Message::Stop),
-            ((VOLUME, _), Input::Value(value)) => self.set_volume(value),
+            (("stop", _), _) => tell(&Message::Stop),
+            ((param, _), Input::Value(value)) => self.client.sound().configure(ID, param, value),
             _ => {}
         }
     }

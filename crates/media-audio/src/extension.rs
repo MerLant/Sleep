@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use sleep_plugin::sound::{Control, Kind, MAX_PORTS, MONO, Node, Param, STEREO, Source};
+use sleep_plugin::sound::{Control, Kind, MAX_PORTS, MONO, MONO_OR_STEREO, Node, Param, STEREO, Source};
 
 use crate::graph::{PEOPLE, ROOM, STREAMS};
 use crate::nodes::{Clarity, Edge, RnNoise};
@@ -32,25 +32,42 @@ impl Deref for Extension {
 
 pub const RNNOISE: &str = "rn_noise";
 pub const CLARITY: &str = "clarity";
-/// Of a [`ROOM`] node: it sends only while the user speaks. Otherwise always.
+/// Of a [`ROOM`] node: it sends in mono while the user speaks. Otherwise in stereo, and whenever
+/// there is a sound.
 pub const ONLY_SPEECH: Param =
     Param { id: "only_speech", name: "Только речь", initial: 1.0, control: Control::Switch };
 
+/// Of a [`ROOM`] node: only those get it who watch what the user shows.
+pub const ON_REQUEST: Param =
+    Param { id: "on_request", name: "Только зрителям", initial: 0.0, control: Control::Switch };
+
 /// Where sound comes into the graph or leaves it.
-const EDGE: Kind =
-    Kind { id: "", name: "", about: "", inputs: &[], outputs: &[], params: &[], create: |_, _| Ok(Box::new(Edge)) };
+const EDGE: Kind = Kind {
+    id: "",
+    name: "",
+    about: "",
+    inputs: &[],
+    outputs: &[],
+    params: &[],
+    recorded: false,
+    create: |_, _| Ok(Box::new(Edge)),
+};
 
 static BUILT_IN: &[Kind] = &[
     Kind { id: PEOPLE, name: "Собеседники", about: "Каждый отдельно", outputs: MONO, ..EDGE },
     Kind {
-        id: STREAMS, name: "Стримы", about: "Звук стримов и саундпадов, каждый отдельно", outputs: STEREO, ..EDGE
+        id: STREAMS,
+        name: "Стримы",
+        about: "Всё, что не голос: звук экрана, саундпад. Каждый отдельно",
+        outputs: STEREO,
+        ..EDGE
     },
     Kind {
         id: ROOM,
         name: "Выход",
         about: "Отдельный звук в канал: у остальных для него своя громкость",
-        inputs: MONO,
-        params: &[ONLY_SPEECH],
+        inputs: MONO_OR_STEREO,
+        params: &[ONLY_SPEECH, ON_REQUEST],
         ..EDGE
     },
     Kind {
@@ -60,6 +77,7 @@ static BUILT_IN: &[Kind] = &[
         inputs: MONO,
         outputs: MONO,
         params: &[],
+        recorded: false,
         create: |_, _| Ok(Box::new(RnNoise::new())),
     },
     Kind {
@@ -74,6 +92,7 @@ static BUILT_IN: &[Kind] = &[
             initial: 50.0,
             control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
         }],
+        recorded: false,
         create: |_, _| Ok(Box::new(Clarity::new())),
     },
 ];

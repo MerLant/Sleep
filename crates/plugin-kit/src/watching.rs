@@ -1,19 +1,15 @@
-//! Watching what others stream: a button for every stream beside the person, the picture in the
-//! middle of the window, and how loud it is. The sound of a picture is the one with the same
-//! note, as [`showing`](crate::showing) sends them.
+//! Watching what others stream: a button for every stream beside the person, and the picture in
+//! the middle of the window. The client brings and plays the sound that goes with it.
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::state::{self, State};
-use sleep_plugin::stream::{Codec, Content, Incoming, Received};
+use sleep_plugin::stream::{Codec, Incoming, Received};
 use sleep_plugin::ui::{
-    self, Align, Color, Input, Look, Part, Region, Surface, View, button, column, icon, icon_button, layers, note, row,
-    slider, surface, text,
+    self, Align, Color, Input, Part, Region, Surface, View, column, icon, icon_button, layers, row, surface, text,
 };
 use sleep_plugin::{Client, Plugin};
 
@@ -96,8 +92,6 @@ type Stream = (i64, u64);
 struct Watching {
     stream: Stream,
     incoming: Arc<Incoming>,
-    /// With its number.
-    sound: Option<(u64, Incoming)>,
     surface: Surface,
     status: Arc<Mutex<Status>>,
 }
@@ -153,7 +147,7 @@ impl Watching {
         let asks = Arc::downgrade(&incoming);
         let work = move || decode(&queue, &news, &viewer, &asks);
         std::thread::Builder::new().name("video-decode".into()).spawn(work).map_err(|e| e.to_string())?;
-        Ok(Self { stream, sound: None, incoming, surface, status })
+        Ok(Self { stream, incoming, surface, status })
     }
 
     fn is_over(&self) -> bool {
@@ -190,49 +184,6 @@ fn decode(units: &Receiver<Unit>, opened: &Receiver<()>, viewer: &Weak<Slot>, in
     }
 }
 
-// ---- how loud everybody is ----
-
-const NORMAL: u32 = 100;
-const LOUDEST: u32 = 200;
-
-/// In percent, by server and person: ids mean something only together with their server.
-struct Volumes {
-    file: PathBuf,
-    changed: BTreeMap<(String, i64), u32>,
-}
-
-impl Volumes {
-    fn read(file: PathBuf) -> Self {
-        let line = |line: &str| {
-            let mut parts = line.rsplitn(3, ' ');
-            let (volume, user) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-            Some(((parts.next()?.to_owned(), user), volume))
-        };
-        let changed = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(line).collect();
-        Self { file, changed }
-    }
-
-    fn get(&self, server: &str, user: i64) -> u32 {
-        self.changed.get(&(server.to_owned(), user)).copied().unwrap_or(NORMAL).min(LOUDEST)
-    }
-
-    fn set(&mut self, server: &str, user: i64, volume: u32) {
-        if self.changed.insert((server.to_owned(), user), volume) == Some(volume) {
-            return;
-        }
-        let lines = self.changed.iter().map(|((server, user), volume)| format!("{server} {user} {volume}\n"));
-        let made = self.file.parent().map_or(Ok(()), std::fs::create_dir_all);
-        if let Err(e) = made.and_then(|()| std::fs::write(&self.file, lines.collect::<String>())) {
-            eprintln!("the volume is not remembered: {e}");
-        }
-    }
-}
-
-/// Squared: closer to how loudness is perceived. 200 % are 12 dB.
-fn gain(percent: u32) -> f32 {
-    (percent as f32 / NORMAL as f32).powi(2)
-}
-
 // ---- what the user sees ----
 
 /// After this, a click is forgotten if the user has not gone to the room: they were asked
@@ -243,7 +194,6 @@ const PATIENCE: Duration = Duration::from_secs(30);
 pub struct Watcher {
     decoders: Decoders,
     client: Client,
-    volumes: Volumes,
     watching: Option<Watching>,
     /// Whose stream to open as soon as the room is connected, and since when.
     wanted: Option<(Stream, Instant)>,
@@ -261,21 +211,14 @@ fn find(state: &State, (user, number): Stream) -> Option<(i64, &state::Stream)> 
     Some((room, all.iter().find(|s| s.number == number)?))
 }
 
-/// The number of the sound that belongs to this picture.
-fn sound_of(all: &[state::Stream], picture: &state::Stream) -> Option<u64> {
-    let it = |s: &&state::Stream| s.content == Content::Sound && !s.note.is_empty() && s.note == picture.note;
-    all.iter().find(it).map(|s| s.number)
-}
-
 impl Watcher {
     pub fn new(decoders: Decoders, client: Client) -> Self {
-        let volumes = Volumes::read(client.data().join("volumes"));
-        Self { decoders, client, volumes, watching: None, wanted: None }
+        Self { decoders, client, watching: None, wanted: None }
     }
 
     /// `None` if it is nothing for this plugin.
     fn opens(&self, stream: &state::Stream) -> Option<Open> {
-        self.decoders.iter().find(|(codec, _)| Content::Picture(*codec) == stream.content).map(|(_, open)| *open)
+        self.decoders.iter().find(|(codec, _)| *codec == stream.codec).map(|(_, open)| *open)
     }
 
     fn watched(&self) -> Option<Stream> {
@@ -301,23 +244,8 @@ impl Watcher {
             Ok(watching) => {
                 self.watching = Some(watching);
                 self.client.ui().show_stage();
-                self.listen(&state);
             }
             Err(e) => self.client.ui().notify(format!("Просмотр не запущен: {e}")),
-        }
-    }
-
-    /// The sound may begin and end while the picture goes on.
-    fn listen(&mut self, state: &State) {
-        let Some(watching) = &mut self.watching else { return };
-        let user = watching.stream.0;
-        let number = find(state, watching.stream).and_then(|(_, p)| sound_of(streams(state, user)?.1, p));
-        if watching.sound.as_ref().map(|(number, _)| *number) != number {
-            watching.sound = number.map(|number| {
-                let incoming = self.client.stream().receive(user, number, |_| {});
-                incoming.set_volume(gain(self.volumes.get(&state.server, user)));
-                (number, incoming)
-            });
         }
     }
 
@@ -328,15 +256,6 @@ impl Watcher {
             Some(room) if state.room == Some(room) && state.connected => self.watch(stream),
             Some(room) if state.room != Some(room) && since.elapsed() > PATIENCE => self.wanted = None,
             Some(_) => {}
-        }
-    }
-
-    fn set_volume(&mut self, user: i64, volume: u32) {
-        let volume = volume.min(LOUDEST);
-        self.volumes.set(&self.client.state().server, user, volume);
-        let watching = self.watching.as_ref().filter(|w| w.stream.0 == user);
-        if let Some((_, sound)) = watching.and_then(|w| w.sound.as_ref()) {
-            sound.set_volume(gain(volume));
         }
     }
 
@@ -362,14 +281,6 @@ impl Watcher {
         switch.border(if watching { Color::Voice } else { Color::Line })
     }
 
-    /// `place` tells the two of them apart.
-    fn fader(&self, state: &State, place: &str, user: i64) -> [View; 2] {
-        let volume = self.volumes.get(&state.server, user);
-        let level = slider(format!("{place}:{user}"), volume as f32, (0.0, LOUDEST as f32), 5.0);
-        let reset = button(format!("reset:{user}"), format!("{volume} %")).small().look(Look::Plain);
-        [level, row([reset.tooltip("Вернуть 100 %")]).width(56.0).justify(Align::End)]
-    }
-
     fn stage(&self, state: &State, watching: &Watching) -> View {
         let user = watching.stream.0;
         let Status { size, paused, .. } = *lock(&watching.status);
@@ -386,13 +297,9 @@ impl Watcher {
         let picture = picture.background(Color::Rgba(0x0000_00ff)).grow();
         let hint = "Картинка на паузе: не хватает скорости интернета. Звук идёт, картинка вернётся сама";
         let hint = paused.then(|| row([text(hint).color(Color::Moon)]).paddings(16.0, 8.0).background(Color::Panel));
-        let sound = watching.sound.as_ref().map(|_| {
-            let [level, volume] = self.fader(state, "stage-volume", user);
-            [icon("volume-2").text_size(14.0).color(Color::Faint).tooltip("Звук стрима"), level.width(130.0), volume]
-        });
         let start = [icon("monitor-up").color(Color::Moon), text(title.clone()).cut().grow().tooltip(title)];
         let close = icon_button("close", "x", "Закрыть").small();
-        let bar = row(start.into_iter().chain(sound.into_iter().flatten()).chain([close]));
+        let bar = row(start.into_iter().chain([close]));
         let bar = bar.height(40.0).paddings(16.0, 0.0);
         column([picture].into_iter().chain(hint).chain([bar])).gap(0.0).grow()
     }
@@ -403,45 +310,30 @@ impl Plugin for Watcher {
         let state = self.client.state();
         self.watching.take_if(|w| w.is_over());
         self.watch_if_wanted(&state);
-        self.listen(&state);
         let mut parts = vec![];
         for person in state.people.iter().filter(|p| Some(p.id) != state.me) {
             let user = person.id;
             let Some((room, all)) = streams(&state, user) else { continue };
             // Counted with those for other plugins, which may have buttons as well.
-            let pictures: Vec<_> = all.iter().filter(|s| matches!(s.content, Content::Picture(_))).collect();
-            let mut sound = false;
-            for (i, stream) in pictures.iter().enumerate().filter(|(_, s)| self.opens(s).is_some()) {
-                sound |= sound_of(all, stream).is_some();
-                let which = if pictures.len() > 1 { format!(" {}", i + 1) } else { String::new() };
+            for (i, stream) in all.iter().enumerate().filter(|(_, s)| self.opens(s).is_some()) {
+                let which = if all.len() > 1 { format!(" {}", i + 1) } else { String::new() };
                 let switch = self.switch(&state, (user, stream.number), room, &which);
                 parts.push(Part::after(Region::Participant(user), switch));
-            }
-            if sound && state.room == Some(room) {
-                let title =
-                    row([icon("monitor-up").text_size(14.0).color(Color::Faint), note("Стрим").color(Color::Text)]);
-                let [level, volume] = self.fader(&state, "volume", user);
-                // In line with the client's own volumes above it.
-                let level = row([level.grow()]).paddings(8.0, 0.0).grow();
-                let fader = row([level, volume]).gap(4.0).height(28.0);
-                parts.push(Part::after(Region::PersonMenu(user), column([title, fader]).gap(0.0)));
             }
         }
         parts.extend(self.watching.as_ref().map(|w| Part::stage(self.stage(&state, w))));
         parts
     }
 
-    fn input(&mut self, id: &str, input: Input) {
+    fn input(&mut self, id: &str, _: Input) {
         let (what, user) = id.split_once(':').unwrap_or((id, ""));
         let (user, number) = user.split_once(':').unwrap_or((user, ""));
         let (user, number) = (user.parse().unwrap_or_default(), number.parse().unwrap_or_default());
-        match (what, input) {
-            ("close", _) => self.watching = None,
-            ("watch", _) if self.watched() != Some((user, number)) => self.watch((user, number)),
-            ("watch", _) if self.client.state().stage => self.watching = None,
-            ("watch", _) => self.client.ui().show_stage(),
-            ("reset", _) => self.set_volume(user, NORMAL),
-            ("volume" | "stage-volume", Input::Value(volume)) => self.set_volume(user, volume.round().max(0.0) as u32),
+        match what {
+            "close" => self.watching = None,
+            "watch" if self.watched() != Some((user, number)) => self.watch((user, number)),
+            "watch" if self.client.state().stage => self.watching = None,
+            "watch" => self.client.ui().show_stage(),
             _ => {}
         }
     }

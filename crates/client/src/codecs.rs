@@ -28,7 +28,7 @@ pub fn for_rtc(codec: Wire) -> Rtc {
     }
 }
 
-/// `None` if it is no video.
+/// `None` if it is no picture.
 pub fn for_plugin(codec: Wire) -> Option<Plugin> {
     Some(match codec {
         Wire::Opus => return None,

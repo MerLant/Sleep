@@ -9,13 +9,12 @@ fn a_stream_lasts_until_one_side_ends_it() {
     let (tx, actions) = mpsc::channel();
     let listener = Listener::new(move |a| drop(tx.send(a)));
     let client = Client::new(listener.events(), "".into(), "".into());
-    let content = Content::Picture(Codec::Av1);
     let start = || {
-        let outgoing = client.stream().start(7, content, "mine");
-        let Ok(Any::Stream(Action::Start { room: 7, content: c, note, feed })) = actions.try_recv() else {
+        let outgoing = client.stream().start(7, Codec::Av1, "mine");
+        let Ok(Any::Stream(Action::Start { room: 7, codec: Codec::Av1, note, feed })) = actions.try_recv() else {
             panic!("no stream")
         };
-        assert_eq!((c, note.as_str()), (content, "mine"));
+        assert_eq!(note, "mine");
         (outgoing, feed)
     };
     let (outgoing, feed) = start();
@@ -27,9 +26,7 @@ fn a_stream_lasts_until_one_side_ends_it() {
     feed.attach(move |media| drop(tx.send(format!("{media:?}"))));
     assert!(outgoing.wants_keyframe() && !outgoing.wants_keyframe());
     outgoing.picture(5, &[2]);
-    outgoing.clone().sound(&[0.5; 2]);
-    outgoing.sound(&[]);
-    let expected = [Media::Needs(needs), Media::Picture { time: 5, data: &[2] }, Media::Sound(&[0.5; 2])];
+    let expected = [Media::Needs(needs), Media::Picture { time: 5, data: &[2] }];
     assert_eq!(got.try_iter().collect::<Vec<_>>(), expected.map(|m| format!("{m:?}")));
     assert_eq!(outgoing.bitrate(), FIRST_BITRATE);
     feed.set_bitrate(5);
@@ -71,13 +68,11 @@ fn what_others_stream_comes_until_one_side_ends_it() {
 
     let (incoming, sink, got) = start();
     // The client is not ready yet; it learns only what it cannot do without.
-    incoming.set_volume(0.5);
     incoming.request_keyframe();
     let (tx, asked) = mpsc::channel();
-    sink.attach(move |ask| tx.send(ask).unwrap_or_default());
+    sink.attach(move || tx.send(()).unwrap_or_default());
     incoming.request_keyframe();
-    incoming.set_volume(2.0);
-    assert_eq!(asked.try_iter().collect::<Vec<_>>(), [Ask::Volume(0.5), Ask::Keyframe, Ask::Volume(2.0)]);
+    assert_eq!(asked.try_iter().count(), 1);
     let picture = Picture { time: 1, data: [1].into(), keyframe: true, contiguous: true };
     sink.send(Received::Picture(picture.clone()));
     // The client ends it.

@@ -2,11 +2,11 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, Track};
-use sleep_media_audio::{AudioEvent, CLARITY, Check, Player, Settings, StreamEncoder};
+use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, Track, Wire};
+use sleep_media_audio::{AudioEvent, CLARITY, Check, Player, Settings};
 use sleep_plugin::sound::{CHUNK, Source};
 
 fn plain() -> Settings {
@@ -123,8 +123,8 @@ fn a_restarted_sender_is_followed() {
 fn everybody_has_their_own_volume() {
     let packets = spoken(1000.0, 0.1, 50);
     for (gain, expected) in [(1.0, 0.1), (2.0, 0.2), (0.0, 0.0)] {
-        let mut studio = Studio::new(Settings { gains: [((1, "a".into()), gain)].into(), ..plain() });
-        let player = studio.add(Track::People, 1, Some("a"));
+        let mut studio = Studio::new(Settings { gains: [((1, String::new()), gain)].into(), ..plain() });
+        let player = studio.add(1, "");
         studio.players.insert(1, player);
         let heard = hear(&mut studio, &packets.iter().map(|p| vec![p.clone()]).collect::<Vec<_>>());
         let level = rms(&heard[heard.len() / 2..]) * std::f32::consts::SQRT_2;
@@ -205,7 +205,7 @@ fn nodes_rest_while_nobody_speaks() {
 #[test]
 fn whoever_has_two_exits_is_one_person() {
     let mut studio = Studio::new(plain());
-    let players = [1, 1].map(|id| studio.add(Track::People, id, None));
+    let players = [1, 1].map(|id| studio.add(id, ""));
     let [low, high] = [300.0, 2000.0].map(|hz| spoken(hz, 0.2, 50));
     let mut pass = |players: &[Player], from: usize| {
         let mut heard = vec![];
@@ -228,79 +228,39 @@ fn whoever_has_two_exits_is_one_person() {
 
 // ---- streams ----
 
-/// Left and right carry different tones: they must neither mix nor swap.
-#[test]
-fn the_sound_of_a_stream_stays_stereo() {
-    let mut studio = Studio::new(plain());
-    let player = studio.stream();
-    let mut encoder = StreamEncoder::new().unwrap();
-    let start = Instant::now();
-    let [left, right] = [300.0, 2000.0].map(|hz| tone(hz, 0.3, 100 * 512));
-    let samples: Vec<f32> = left.into_iter().zip(right).flat_map(|(l, r)| [l, r]).collect();
+/// What an exit for music sends of a tone on one of its sides.
+fn music(side: u32) -> Vec<Packet> {
+    let mut graph = chain(MIC, [beeper(30.0)]);
+    graph.remove(MICROPHONE);
+    graph.disconnect(&Wire::between(BEEPER, ROOM));
+    graph.connect(Wire::new(Port::new(BEEPER, 0), Port::new(ROOM, side + 1))).unwrap();
+    let mut studio = Studio::new(always(graph));
+    beep("400-200");
+    studio.devices.record(&[0.0; 100 * FRAME]);
+    studio.packets()
+}
+
+/// How loud both sides are, without the first moments.
+fn sides(studio: &mut Studio, players: &[(&Player, &[Packet])]) -> [f32; 2] {
     let mut heard = vec![];
-    // Not in whole packets, as systems deliver it.
-    for (i, part) in samples.chunks(2 * 512).enumerate() {
-        let now = start + Duration::from_micros(i as u64 * 512_000 / 48);
-        encoder.push(part, now, |time, data| {
-            player.play(time, data);
-            (0..2).for_each(|_| heard.extend(studio.play()));
-        });
+    for n in 0..50 {
+        players.iter().for_each(|(player, packets)| player.play(packets[n].0, packets[n].1.clone()));
+        (0..2).for_each(|_| heard.extend(studio.play()));
     }
-    for (side, expected) in [300.0, 2000.0].into_iter().enumerate() {
-        let body: Vec<f32> = heard[heard.len() / 4..].iter().map(|frame| frame[side]).collect();
-        let (level, hz) = (rms(&body), pitch(48_000, &body));
-        assert!((level - 0.212).abs() < 0.02 && (hz - expected).abs() < 20.0, "{level} at {hz} Hz");
-    }
+    [0, 1].map(|side| rms(&heard[25 * FRAME..].iter().map(|frame| frame[side]).collect::<Vec<_>>()))
 }
 
 #[test]
-fn streams_sound_together_each_with_its_own_volume() {
-    let mut studio = Studio::new(plain());
-    let [first, second] = [studio.stream(), studio.stream()];
-    // One is on the left, the other one on the right.
-    let packets = [0, 1].map(|side| {
-        let on = |sample| [0, 1].map(|s| if s == side { sample } else { 0.0 });
-        let samples: Vec<_> = tone(400.0, 0.3, 100 * FRAME).into_iter().flat_map(on).collect();
-        let mut packets = vec![];
-        StreamEncoder::new().unwrap().push(&samples, Instant::now(), |time, data| packets.push((time, data)));
-        packets
-    });
-    // How loud both sides are, without the first moments.
-    let mut heard = |players: [Option<&Player>; 2], range: std::ops::Range<usize>| {
-        let mut played = vec![];
-        for n in range {
-            for (player, packets) in players.iter().zip(&packets) {
-                let (time, data) = packets[n].clone();
-                player.inspect(|p| p.play(time, data));
-            }
-            (0..2).for_each(|_| played.extend(studio.play()));
-        }
-        let settled = &played[25 * FRAME..];
-        [0, 1].map(|side| rms(&settled.iter().map(|frame| frame[side]).collect::<Vec<_>>()))
-    };
-    second.gain()(0.5);
-    let [left, right] = heard([Some(&first), Some(&second)], 0..50);
-    assert!((left - 0.212).abs() < 0.03 && (right - 0.106).abs() < 0.03, "{left} and {right}");
+fn music_stays_stereo_and_everybody_has_a_volume_for_it() {
+    let [left, right] = [0, 1].map(music);
+    let gains = [((1, "b".to_owned()), 0.5)].into();
+    let mut studio = Studio::new(Settings { gains, ..plain() });
+    let [first, second] = [studio.add(1, "a"), studio.add(1, "b")];
+    let [l, r] = sides(&mut studio, &[(&first, &left), (&second, &right)]);
+    assert!((l - 0.212).abs() < 0.03 && (r - 0.106).abs() < 0.03, "{l} and {r}");
+    // That is no voice.
+    assert!(speaking(&studio).is_empty());
     drop(first);
-    let [left, right] = heard([None, Some(&second)], 50..100);
-    assert!(left < 0.01 && (right - 0.106).abs() < 0.03, "{left} and {right}");
-}
-
-#[test]
-fn pauses_are_not_sent_but_keep_the_time() {
-    let mut encoder = StreamEncoder::new().unwrap();
-    let start = Instant::now();
-    let mut times = |sample, at| {
-        let mut times = vec![];
-        encoder.push(&[sample; 2 * 20 * FRAME], start + Duration::from_millis(at), |time, _| {
-            times.push(time / FRAME as u64);
-        });
-        times
-    };
-    // Nothing has sounded yet.
-    assert!(times(0.0, 0).is_empty());
-    assert_eq!(times(0.1, 20), (20..40).collect::<Vec<_>>());
-    assert_eq!(times(0.0, 40), (40..50).collect::<Vec<_>>());
-    // The system was silent for a second.
-    assert_eq!(times(0.1, 1040)[0], 60 + 51);
+    let [l, r] = sides(&mut studio, &[(&second, &right[50..])]);
+    assert!(l < 0.01 && (r - 0.106).abs() < 0.03, "{l} and {r}");
 }

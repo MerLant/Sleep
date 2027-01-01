@@ -15,17 +15,15 @@ mod meter;
 mod nodes;
 mod pipeline;
 mod readings;
-mod stream;
 
 pub use delay::Delay;
-pub use engine::{AudioEngine, AudioEvent, BITRATE, Check, Manual, Player, Settings};
-pub use extension::{CLARITY, Extension, ONLY_SPEECH, RNNOISE, Values, add_nodes, extensions};
+pub use engine::{AudioEngine, AudioEvent, Check, Manual, Player, Settings};
+pub use extension::{CLARITY, Extension, ON_REQUEST, ONLY_SPEECH, RNNOISE, Values, add_nodes, extensions};
 pub use graph::Track;
 pub use meter::{Meters, NodeMeter, Timing};
 pub use pipeline::Health;
 pub use readings::{Lag, Readings, Way};
 pub use sleep_plugin::sound::{Control, MONO, Param};
-pub use stream::StreamEncoder;
 
 /// Everything between the device layer and the codec is at 48 kHz.
 pub const SAMPLE_RATE: u32 = sleep_plugin::sound::SAMPLE_RATE;

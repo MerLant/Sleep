@@ -13,7 +13,7 @@ use sleep_plugin::ui::{self, Image, Input, Part, What};
 use sleep_plugin::{Action, Plugin};
 use sleep_plugin_kit::capture::{Kind, Request, Source, Start};
 use sleep_plugin_kit::panel::{Offer, PAGE, RATES, SIZES, SharePage, add_pictures, option};
-use sleep_plugin_kit::programs::{App, Listen, Sound};
+use sleep_plugin_kit::programs::{App, Listen, Sound, node};
 
 /// Programs that are running, with `a` having two windows and `b` none. Nothing is known
 /// about the sound of the other one.
@@ -29,6 +29,8 @@ fn sources() -> Result<Vec<Source>, String> {
 
 const CURSOR: Param = Param { id: "cursor", name: "", initial: 1.0, control: Control::Switch };
 
+const NODE: &sleep_plugin::sound::Kind = &node("test");
+
 /// What starts is told by `start`, and the sound has no permission.
 const fn offer(start: Start) -> Offer {
     Offer {
@@ -36,6 +38,7 @@ const fn offer(start: Start) -> Offer {
         start,
         sources,
         sound: Some(Sound {
+            node: NODE,
             apps: || Ok(["a", "b"].map(|a| App { id: a.into(), name: a.into() }).into()),
             within: |_| vec![],
             start: |listen, _| Err(format!("{listen:?} не сейчас")),

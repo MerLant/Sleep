@@ -732,7 +732,7 @@ impl AppView {
             .children(before);
         if Some(user) != self.client.model.me {
             menu = menu.child(section("Громкость у вас"));
-            let notes: BTreeSet<_> = state.tracks.iter().filter(|t| !t.on_request).map(|t| &t.note).collect();
+            let notes: BTreeSet<_> = state.tracks.iter().filter(|t| !t.codec.is_video()).map(|t| &t.note).collect();
             for note in notes {
                 let label = if note.is_empty() { "Голос" } else { note }.to_owned();
                 menu = menu.child(div().truncate().text_xs().child(label)).child(self.volume(user, note, cx));

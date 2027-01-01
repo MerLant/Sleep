@@ -1,17 +1,16 @@
-//! One stay in a voice channel: the WebRTC peer, what it plays, and the streams that plugins
-//! send and get.
+//! One stay in a voice channel: the WebRTC peer, the sound of everybody, and the pictures that
+//! plugins send and get.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
 
 use anyhow::Result;
 use sleep_media_audio::graph::{Graph, ROOM};
-use sleep_media_audio::{AudioEngine, BITRATE, Player, StreamEncoder, Track as Kind};
+use sleep_media_audio::{AudioEngine, ON_REQUEST, Player};
 use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
-use sleep_plugin::stream::{Ask, FIRST_BITRATE, Feed, Media, Picture, Received, Sink};
+use sleep_plugin::stream::{FIRST_BITRATE, Feed, Media, Picture, Received, Sink};
 use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::info;
@@ -30,14 +29,16 @@ pub struct Voice {
     tracks: HashMap<Mid, Track>,
     /// What leaves the sound graph: a track for every exit, named after its node.
     exits: Vec<TrackSpec>,
+    /// What all of them take together, in bits per second.
+    sound: u64,
     streams: Vec<Streaming>,
     demand: Demand,
     /// What our connection takes, once that is known, while there are streams.
     uplink: Option<u64>,
     /// In the order in which they were asked for.
     receiving: Vec<Receiving>,
-    /// What the others send to everybody.
-    aloud: HashMap<Mid, Player>,
+    /// What the others send and is no picture.
+    players: HashMap<Mid, Player>,
 }
 
 /// On which track something travels, as soon as the server has made room for it.
@@ -86,20 +87,13 @@ struct Receiving {
     user: UserId,
     name: String,
     sink: Sink,
-    /// If it is a sound, it goes there.
-    player: Option<Player>,
     lane: Lane,
 }
 
-/// The track of an exit. The first one is the voice, and the others are called by their
-/// numbers. Streams have nothing but a number for a name.
-fn exit(id: &str) -> TrackSpec {
-    let note = id.strip_prefix(ROOM).and_then(|n| n.strip_prefix('-')).map(|n| format!("Выход {n}"));
-    TrackSpec { name: id.into(), codec: Codec::Opus, on_request: false, note: note.unwrap_or_default() }
-}
-
-fn exits(graph: &Graph) -> Vec<TrackSpec> {
-    graph.exits().map(|slot| exit(&slot.id)).collect()
+/// The track of an exit. Streams have nothing but a number for a name.
+fn exit(graph: &Graph, id: &str) -> TrackSpec {
+    let on_request = graph.slot(id).is_some_and(|slot| slot.is_set(&ON_REQUEST));
+    TrackSpec { name: id.into(), codec: Codec::Opus, on_request, note: graph.note(id) }
 }
 
 impl Voice {
@@ -114,11 +108,12 @@ impl Voice {
             me,
             tracks: HashMap::new(),
             exits: vec![],
+            sound: 0,
             streams: vec![],
             demand,
             uplink: None,
             receiving: vec![],
-            aloud: HashMap::new(),
+            players: HashMap::new(),
         }
     }
 
@@ -142,9 +137,9 @@ impl Voice {
         });
 
         let mut new = Self::new(channel, me, peer_tx);
-        new.exits = exits(graph);
+        new.set_exits(graph);
         // There is always a track in the first offer. The server gets the whole list later.
-        let first = new.exits.first().cloned().unwrap_or_else(|| exit(ROOM));
+        let first = new.exits.first().cloned().unwrap_or_else(|| exit(graph, ROOM));
         new.tracks.insert(own, Track { user_id: me, name: first.name.clone() });
         Ok((new, offer, [(own.to_string(), first)].into()))
     }
@@ -162,12 +157,11 @@ impl Voice {
         let infos: HashMap<_, _> = tracks.into_iter().map(named).collect();
         let tracks: HashMap<_, _> = infos.iter().map(|(mid, t)| (*mid, t.track.clone())).collect();
         if let Some(audio) = &self.audio {
-            self.aloud.retain(|mid, _| tracks.get(mid) == self.tracks.get(mid));
+            self.players.retain(|mid, _| tracks.get(mid) == self.tracks.get(mid));
             for (mid, t) in tracks.iter().filter(|(_, t)| t.user_id != self.me) {
-                if !self.aloud.contains_key(mid) && self.received(t.user_id, &t.name).is_none() {
-                    let kind = if t.name.parse::<u64>().is_ok() { Kind::Streams } else { Kind::People };
-                    let player = audio.player(kind, t.user_id.0, Some(infos[mid].note.clone()));
-                    self.aloud.extend(player.ok().map(|p| (*mid, p)));
+                if !self.players.contains_key(mid) && self.received(t.user_id, &t.name).is_none() {
+                    let player = audio.player(t.user_id.0, infos[mid].note.clone());
+                    self.players.extend(player.ok().map(|p| (*mid, p)));
                 }
             }
         }
@@ -192,10 +186,7 @@ impl Voice {
     }
 
     pub fn sound(&self, mid: Mid, frame: EncodedFrame) {
-        let Some(Track { user_id: user, name }) = self.tracks.get(&mid) else { return };
-        // A plugin may take it over.
-        let player = self.received(*user, name).map_or_else(|| self.aloud.get(&mid), |r| r.player.as_ref());
-        if let Some(player) = player {
+        if let Some(player) = self.players.get(&mid) {
             player.play(frame.time, frame.data);
         }
     }
@@ -221,38 +212,23 @@ impl Voice {
 
     /// Returns whether we [publish](Self::published) something else now.
     pub fn set_exits(&mut self, graph: &Graph) -> bool {
-        let new = exits(graph);
+        let new: Vec<_> = graph.exits().map(|slot| exit(graph, &slot.id)).collect();
+        self.sound = graph.exits().map(|slot| u64::from(slot.bitrate())).sum();
         new != std::mem::replace(&mut self.exits, new.clone())
     }
 
-    /// What this user streams under this name goes to a plugin, or to the speakers if it is a sound.
-    /// Without a sink that is over.
+    /// What this user streams under this name goes to a plugin. Without a sink that is over.
     pub fn receive(&mut self, user: UserId, name: String, sink: Option<Sink>) {
-        // The old one falls silent before there is another.
         self.receiving.retain(|r| (r.user, &r.name) != (user, &name));
         let Some(sink) = sink else { return };
-        let player = self.audio.as_ref().and_then(|a| a.player(Kind::Streams, user.0, None).ok());
-        let gain = player.as_ref().map(Player::gain);
         let lane = Lane::new(Mutex::new(self.mid(user, &name)));
         let (peer, to) = (self.peer.clone(), lane.clone());
-        sink.attach(move |ask| match ask {
-            Ask::Keyframe => {
-                if let Some(mid) = *lock(&to) {
-                    let _ = peer.send(PeerCommand::RequestKeyframe(mid));
-                }
-            }
-            Ask::Volume(volume) => {
-                if let Some(gain) = &gain {
-                    gain(volume);
-                }
+        sink.attach(move || {
+            if let Some(mid) = *lock(&to) {
+                let _ = peer.send(PeerCommand::RequestKeyframe(mid));
             }
         });
-        self.receiving.push(Receiving { user, name, sink, player, lane });
-    }
-
-    /// All that the server has to send us beside what everybody gets.
-    pub fn subscriptions(&self) -> Vec<Track> {
-        self.receiving.iter().map(|r| Track { user_id: r.user, name: r.name.clone() }).collect()
+        self.receiving.push(Receiving { user, name, sink, lane });
     }
 
     pub fn paused(&self, track: &Track, paused: bool) {
@@ -262,7 +238,7 @@ impl Voice {
     }
 
     /// Sends what comes from a plugin to the others, under a name that is new.
-    pub fn stream(&mut self, spec: TrackSpec, feed: Feed) -> Result<()> {
+    pub fn stream(&mut self, spec: TrackSpec, feed: Feed) {
         let (lane, least) = (Lane::default(), Arc::new(AtomicU32::default()));
         let (peer, to, codec) = (self.peer.clone(), lane.clone(), codecs::for_rtc(spec.codec));
         let send = move |time, data| {
@@ -270,39 +246,17 @@ impl Voice {
                 let _ = peer.send(PeerCommand::Send(mid, codec, EncodedFrame { time, data }));
             }
         };
-        if spec.codec.is_video() {
-            let (demand, floor, name) = (self.demand.clone(), least.clone(), spec.name.clone());
-            feed.attach(move |media| match media {
-                Media::Needs(needs) => {
-                    info!("streaming {name} with up to {} kbit/s", needs.most / 1000);
-                    floor.store(needs.least, Ordering::Relaxed);
-                    demand.set(&name, Some(needs.most.into()));
-                }
-                Media::Picture { time, data } => send(time, data.into()),
-                Media::Sound(_) => {}
-            });
-        } else {
-            let mut encoder = StreamEncoder::new()?;
-            let own = self
-                .audio
-                .as_ref()
-                .filter(|_| !spec.on_request)
-                .and_then(|a| a.player(Kind::Streams, self.me.0, None).ok());
-            self.demand.set(&spec.name, Some(StreamEncoder::BITRATE.into()));
-            feed.attach(move |media| {
-                if let Media::Sound(samples) = media {
-                    encoder.push(samples, Instant::now(), |time, data| {
-                        if let Some(own) = &own {
-                            own.play(time, data.clone());
-                        }
-                        send(time, data);
-                    });
-                }
-            });
-        }
+        let (demand, floor, name) = (self.demand.clone(), least.clone(), spec.name.clone());
+        feed.attach(move |media| match media {
+            Media::Needs(needs) => {
+                info!("streaming {name} with up to {} kbit/s", needs.most / 1000);
+                floor.store(needs.least, Ordering::Relaxed);
+                demand.set(&name, Some(needs.most.into()));
+            }
+            Media::Picture { time, data } => send(time, data.into()),
+        });
         self.streams.push(Streaming { spec, feed, lane, least, viewers: u32::MAX });
         self.adapt();
-        Ok(())
     }
 
     pub fn stop_streaming(&mut self, name: &str) {
@@ -349,11 +303,10 @@ impl Voice {
 
     /// All pictures get the same share of our connection.
     fn adapt(&self) {
-        let count = self.streams.iter().filter(|s| s.spec.codec.is_video()).count() as u64;
-        let sounds = (self.streams.len() as u64 - count) * u64::from(StreamEncoder::BITRATE);
+        let count = self.streams.len() as u64;
         let share = |bps: u64| {
             // Leave room for the exits, retransmissions and packet headers.
-            let others = 80_000 + BITRATE as u64 * self.exits.len().max(1) as u64 + sounds;
+            let others = 80_000 + self.sound;
             u32::try_from((bps * 85 / 100).saturating_sub(others) / count.max(1)).unwrap_or(u32::MAX)
         };
         for s in &self.streams {

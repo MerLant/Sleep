@@ -1,6 +1,5 @@
 //! What can be shown, and what a plugin has to bring to show it.
 
-use std::any::Any;
 use std::collections::BTreeMap;
 
 use sleep_plugin::ui::Image;
@@ -46,7 +45,7 @@ pub struct Request {
 
 /// Captures and encodes until it is dropped; [`Encoding`](crate::encoding::Encoding) does
 /// most of the work. Starts with a keyframe. Several may exist at once.
-pub type Capture = Box<dyn Any + Send>;
+pub type Capture = Box<dyn Send>;
 
 /// Runs on a thread of its own, may be slow and may ask the user for permission.
 pub type Start = fn(Request, Sink) -> Result<Capture, String>;

@@ -26,7 +26,7 @@ fn branches_meet_in_a_node_with_two_inputs() {
     graph.connect(wire("beeper:0 > mixer:1")).unwrap();
     graph.connect(wire("in:0 > mixer:1")).unwrap();
     let mut studio = Studio::new(always(graph));
-    studio.message(BEEPER, "0-20");
+    beep("0-20");
     let out = studio.through(&voice());
     // The beeper goes to the room by itself, too.
     assert!(near(&out, voice().iter().map(|s| s + 2.0 * (s + 0.05) + 0.05)));
@@ -88,7 +88,7 @@ fn the_user_hears_every_sample_once() {
     for wired in [false, true] {
         let graph = if wired { audible(50.0, []) } else { chain(MIC, [beeper(50.0)]) };
         let mut studio = Studio::new(Settings { graph, ..Settings::default() });
-        studio.message(BEEPER, "0-20");
+        beep("0-20");
         let mut heard = 0.0;
         for _ in 0..40 {
             studio.devices.record(&SILENCE);
@@ -101,7 +101,7 @@ fn the_user_hears_every_sample_once() {
 #[test]
 fn changes_do_not_interrupt_a_clip() {
     let mut studio = Studio::new(Settings { graph: audible(40.0, []), ..Settings::default() });
-    studio.message(BEEPER, "0-20");
+    beep("0-20");
     let mut heard = vec![];
     for n in 0..40 {
         if n == 10 {

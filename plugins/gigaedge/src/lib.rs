@@ -39,6 +39,7 @@ const NODES: &[Kind] = &[
         inputs: MONO,
         outputs: MONO,
         params: &[],
+        recorded: false,
         create: |directory, _| Ok(Box::new(Denoiser::new(directory)?)),
     },
     Kind {
@@ -53,6 +54,7 @@ const NODES: &[Kind] = &[
             initial: -15.0,
             control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "дБ" },
         }],
+        recorded: false,
         create: |directory, _| Ok(Box::new(Loudness::new(directory)?)),
     },
 ];

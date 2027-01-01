@@ -1,7 +1,6 @@
 //! What encoding a captured screen takes besides the encoder: when to encode, at which size
 //! and with how many bits.
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
@@ -98,7 +97,7 @@ impl<F> Frames<F> {
 
 /// Encodes captured frames on a thread of its own, until it is dropped.
 pub struct Encoding {
-    capture: Option<Box<dyn Any + Send>>,
+    capture: Option<Box<dyn Send>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -122,7 +121,7 @@ impl Encoding {
     }
 
     /// Keeps the capture. It is dropped first, which has to stop it.
-    pub fn fed_by(mut self, capture: impl Any + Send) -> Self {
+    pub fn fed_by(mut self, capture: impl Send + 'static) -> Self {
         self.capture = Some(Box::new(capture));
         self
     }

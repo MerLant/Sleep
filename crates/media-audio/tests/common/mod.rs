@@ -14,7 +14,7 @@ use std::time::Duration;
 use opus::{Channels, Decoder};
 use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, SPEAKERS, Slot, Track, Wire};
 use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Meters, ONLY_SPEECH, Player, Settings, add_nodes};
-use sleep_plugin::sound::{Block, CHUNK, Control, Event, Kind, MONO, Node, Param, Source};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param, Source};
 
 /// 20 ms: one packet.
 pub const FRAME: usize = 2 * CHUNK;
@@ -38,7 +38,7 @@ pub const REFUSED: &str = "refused";
 /// Like [`BROKEN`], but it is made only when [`SLOW_MAY_START`] says so.
 pub const SLOW: &str = "slow";
 
-/// A message is a text like `440-50`: 50 blocks of a 440 Hz tone. 0 Hz gives a
+/// It is told by [`beep`], with a text like `440-50`: 50 blocks of a 440 Hz tone. 0 Hz gives a
 /// constant signal.
 #[derive(Default)]
 struct Beeper {
@@ -53,16 +53,10 @@ impl Node for Beeper {
         self.level = values[0] / 100.0;
     }
 
-    fn event(&mut self, event: Event) {
-        self.left = 0;
-        if let Event::Message(message) = event {
-            let name = *message.downcast::<&str>().unwrap();
-            let (hz, blocks) = name.split_once('-').unwrap();
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        if let Some((hz, blocks)) = BEEP.take().and_then(|text| text.split_once('-')) {
             (self.hz, self.left, self.phase) = (hz.parse().unwrap(), blocks.parse().unwrap(), 0);
         }
-    }
-
-    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         if self.left == 0 {
             return Ok(());
         }
@@ -129,7 +123,12 @@ thread_local! {
     /// What the microphone hears in this tick, and what the speakers play. Every test has a
     /// thread of its own.
     static SAID: Cell<[f32; CHUNK]> = const { Cell::new(SILENCE) };
+    static BEEP: Cell<Option<&'static str>> = const { Cell::new(None) };
     static PLAYED: RefCell<[[f32; CHUNK]; 2]> = const { RefCell::new([SILENCE; 2]) };
+}
+
+pub fn beep(text: &'static str) {
+    BEEP.set(Some(text));
 }
 
 struct Microphone;
@@ -170,18 +169,23 @@ const fn percent(id: &'static str, max: f32) -> Param {
     Param { id, name: "", initial: 50.0, control: Control::Range { min: 0.0, max, step: 1.0, unit: "" } }
 }
 
-const PLAIN: Kind =
-    Kind {
-        id: "", name: "", about: "", inputs: MONO, outputs: MONO, params: &[], create: |_, _| Err("никак".into())
-    };
+const PLAIN: Kind = Kind {
+    id: "",
+    name: "",
+    about: "",
+    inputs: MONO,
+    outputs: MONO,
+    params: &[],
+    recorded: false,
+    create: |_, _| Err("никак".into()),
+};
 
 static NODES: &[Kind] = &[
     Kind { id: MICROPHONE, inputs: &[], create: |_, _| Ok(Box::new(Microphone)), ..PLAIN },
-    Kind {
-        id: SPEAKERS, inputs: &["моно", "Л", "П"], outputs: &[], create: |_, _| Ok(Box::new(Speakers)), ..PLAIN
-    },
+    Kind { id: SPEAKERS, inputs: MONO_OR_STEREO, outputs: &[], create: |_, _| Ok(Box::new(Speakers)), ..PLAIN },
     Kind {
         id: BEEPER,
+        name: "Пищалка",
         inputs: &[],
         params: &[percent("level", 100.0)],
         create: |_, _| Ok(Box::<Beeper>::default()),
@@ -346,8 +350,8 @@ impl Studio {
         self.events().into_iter().filter_map(of).collect()
     }
 
-    pub fn add(&mut self, track: Track, person: i64, note: Option<&str>) -> Player {
-        let player = self.engine.player(track, person, note.map(Into::into)).unwrap();
+    pub fn add(&mut self, person: i64, note: &str) -> Player {
+        let player = self.engine.player(person, note.into()).unwrap();
         self.devices.wait();
         player
     }
@@ -355,23 +359,14 @@ impl Studio {
     /// Of the only exit of this person.
     pub fn player(&mut self, person: i64) -> &Player {
         if !self.players.contains_key(&person) {
-            let new = self.add(Track::People, person, None);
+            let new = self.add(person, "");
             self.players.insert(person, new);
         }
         &self.players[&person]
     }
 
-    /// For a sound that is no voice.
-    pub fn stream(&mut self) -> Player {
-        self.add(Track::Streams, 1, None)
-    }
-
     pub fn remove(&mut self, person: i64) {
         self.players.remove(&person);
-    }
-
-    pub fn message(&self, node: &str, message: &'static str) {
-        self.engine.message(node.into(), Box::new(message));
     }
 
     /// The next 10 ms for the speakers.

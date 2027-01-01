@@ -1,12 +1,11 @@
 //! Runs the nodes that the sound of one source gets to: the microphone, or something
 //! that somebody else sends.
 
-use std::any::Any;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use sleep_plugin::sound::{Block, Event, Node, Samples, Source};
+use sleep_plugin::sound::{Block, MAX_PORTS, Node, Samples, Source};
 
 use crate::CHUNK;
 use crate::delay::{BINS, loudness};
@@ -70,8 +69,8 @@ struct Slot {
     inputs: Vec<Vec<usize>>,
     /// Where the first of its outputs is.
     first: usize,
-    /// The last block at its first input.
-    taken: Samples,
+    /// The last block at each of its inputs.
+    taken: [Samples; MAX_PORTS],
     probe: Probe,
 }
 
@@ -87,7 +86,7 @@ impl Slot {
             state: State::Loading(rx),
             inputs: vec![],
             first: 0,
-            taken: SILENCE,
+            taken: [SILENCE; MAX_PORTS],
             probe: Probe::default(),
         }
     }
@@ -98,12 +97,6 @@ impl Slot {
                 node.configure(&values);
             }
             self.values = values;
-        }
-    }
-
-    fn event(&mut self, event: Event) {
-        if let State::Ready(node) = &mut self.state {
-            node.event(event);
         }
     }
 
@@ -217,27 +210,17 @@ impl Pipeline {
         self.slots.iter_mut().for_each(|s| s.wait(patience));
     }
 
-    /// Lost if the node is off, not connected, or still loading.
-    pub fn message(&mut self, id: &str, message: Box<dyn Any + Send>) {
-        // They cannot be told apart by the plugin, and rarely is there more than one.
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.extension.id == id) {
-            slot.event(Event::Message(message));
-        }
-    }
-
-    pub fn stop(&mut self) {
-        self.slots.iter_mut().for_each(|s| s.event(Event::Stop));
-    }
-
-    /// The last block at this exit. `None` if nothing is wired to it.
-    pub fn exit(&self, id: &str) -> Option<&Samples> {
-        self.slots.iter().find(|s| *s.id == *id).map(|s| &s.taken)
+    /// The last block at this exit, left and right in turn. Silence if nothing is wired to it.
+    pub fn exit(&self, id: &str) -> [f32; 2 * CHUNK] {
+        let [mono, left, right] =
+            self.slots.iter().find(|s| *s.id == *id).map_or([SILENCE; 3], |s| std::array::from_fn(|n| s.taken[n]));
+        std::array::from_fn(|i| mono[i / 2] + [left, right][i % 2][i / 2])
     }
 
     /// `sound` is what the source brings, one for each of its outputs, if that is not up to
-    /// its node. `volume` is that of the [`Block`]s. `failed` is called once for every node that
-    /// stops working.
-    pub fn process(&mut self, sound: &[Samples], volume: f32, mut failed: impl FnMut(String)) {
+    /// its node; nothing of that gets further if it is `muted`. `volume` is that of the [`Block`]s.
+    /// `failed` is called once for every node that stops working.
+    pub fn process(&mut self, sound: &[Samples], muted: bool, volume: f32, mut failed: impl FnMut(String)) {
         // Sources come first, so they are heard before any other node changes that.
         let mut heard = None;
         for slot in &mut self.slots {
@@ -249,9 +232,10 @@ impl Pipeline {
             }
             // Nodes hear only those before them.
             let (before, own) = self.sounds.split_at_mut(slot.first);
-            let mut inputs = [SILENCE; sleep_plugin::sound::MAX_PORTS];
-            inputs.iter_mut().zip(&slot.inputs).for_each(|(input, from)| *input = sum(before, from));
-            let inputs = &inputs[..slot.inputs.len()];
+            slot.taken = [SILENCE; MAX_PORTS];
+            slot.taken.iter_mut().zip(&slot.inputs).for_each(|(input, from)| *input = sum(before, from));
+            let taken = slot.taken;
+            let inputs = &taken[..slot.inputs.len()];
             let outputs = &mut own[..slot.extension.outputs.len()];
             outputs.fill(SILENCE);
             if slot.extension.id == self.track.source() {
@@ -260,10 +244,12 @@ impl Pipeline {
             let start = Instant::now();
             let result = slot.process(&mut Block { inputs, outputs: &mut *outputs, speech: self.speech, volume });
             let took = start.elapsed();
+            if muted && slot.extension.id == self.track.source() {
+                outputs.fill(SILENCE);
+            }
             if let Some(e) = result {
                 failed(format!("{}: {e}", slot.extension.name));
             }
-            slot.taken = inputs.first().copied().unwrap_or(SILENCE);
             let loudest = |sounds: &[Samples]| sounds.iter().map(peak).fold(0.0, f32::max);
             let heard = [inputs.first(), outputs.first()].map(|s| s.map_or([0.0; BINS], loudness));
             slot.probe = Probe { took, input: loudest(inputs), output: loudest(outputs), heard };

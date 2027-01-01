@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use opus::{Application, Channels, Decoder, Encoder};
 use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS};
-use sleep_media_audio::{AudioEngine, AudioEvent, ONLY_SPEECH, SAMPLE_RATE, Settings, Track, add_nodes};
+use sleep_media_audio::{AudioEngine, AudioEvent, ONLY_SPEECH, SAMPLE_RATE, Settings, add_nodes};
 use sleep_media_core::PreciseTimers;
 use sleep_plugin::sound::chosen;
 use sleep_plugin_devices::{NODES, device};
@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = AudioEngine::start(settings, move |e| drop(tx.send((Instant::now(), e))))?;
     std::thread::sleep(Duration::from_secs(2));
 
-    let player = engine.player(Track::People, 1, None)?;
+    let player = engine.player(1, String::new())?;
     let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Audio)?;
     let start = Instant::now();
     for n in 0..seconds * 50 {

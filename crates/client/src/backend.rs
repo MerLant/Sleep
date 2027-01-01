@@ -2,7 +2,6 @@
 //! [`Order`]s, and the program passes what comes back through the client; neither side ever
 //! waits.
 
-use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -80,12 +79,9 @@ pub(crate) enum Order {
         name: String,
         sink: Option<Sink>,
     },
+    /// All that the server sends us of what is on request.
+    Subscribe(Vec<Track>),
     Sound(Box<Settings>),
-    /// From a plugin to its node for the microphone.
-    Message {
-        node: String,
-        message: Box<dyn Any + Send>,
-    },
 }
 
 pub enum Update {
@@ -405,15 +401,15 @@ impl Actor {
             }
             Order::Typing(channel_id) => self.to_server(ClientCommand::Typing { channel_id }),
             Order::Stream { spec, feed } => self.stream(spec, feed),
-            Order::Receive { user, name, sink } => self.receive(user, name, sink),
+            Order::Receive { user, name, sink } => {
+                if let Some(voice) = &mut self.voice {
+                    voice.receive(user, name, sink);
+                }
+            }
+            Order::Subscribe(tracks) => self.to_server(ClientCommand::VoiceSubscribe { tracks }),
             Order::Sound(sound) => {
                 self.sound = *sound;
                 self.apply_audio();
-            }
-            Order::Message { node, message } => {
-                if let Some(audio) = &self.audio {
-                    audio.message(node, message);
-                }
             }
         }
     }
@@ -776,26 +772,13 @@ impl Actor {
         }
     }
 
-    fn receive(&mut self, user: UserId, name: String, sink: Option<Sink>) {
-        let Some(voice) = &mut self.voice else { return };
-        voice.receive(user, name, sink);
-        let tracks = voice.subscriptions();
-        self.to_server(ClientCommand::VoiceSubscribe { tracks });
-    }
-
     fn stream(&mut self, spec: TrackSpec, feed: Option<Feed>) {
         let Some(voice) = &mut self.voice else { return };
-        let started = match feed {
+        match feed {
             Some(feed) => voice.stream(spec, feed),
-            None => {
-                voice.stop_streaming(&spec.name);
-                Ok(())
-            }
-        };
-        self.publish();
-        if let Err(e) = started {
-            self.notice(format!("Показ не запущен: {e:#}"));
+            None => voice.stop_streaming(&spec.name),
         }
+        self.publish();
     }
 }
 

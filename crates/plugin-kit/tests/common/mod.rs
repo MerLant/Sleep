@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
+use sleep_plugin::sound::{self, Block, CHUNK, Kind, Node, Source};
 use sleep_plugin::state::State;
-use sleep_plugin::stream::{self, Content, Feed, Media, Needs, Sink};
+use sleep_plugin::stream::{self, Codec, Feed, Media, Needs, Sink};
 use sleep_plugin::ui::{self, Part, View, What};
 use sleep_plugin::{Action, Client};
 
@@ -39,11 +40,11 @@ impl Desk {
         self.client.set_state(Arc::new(state));
     }
 
-    /// The next thing the plugin asks for, except to be drawn.
+    /// The next thing the plugin asks for, except to be drawn, or to have its nodes known.
     pub fn next(&self) -> Action {
         loop {
             match self.actions.recv_timeout(WAIT).expect("something is wanted") {
-                Action::Ui(ui::Action::Redraw) => {}
+                Action::Ui(ui::Action::Redraw) | Action::Sound(sound::Action::Offer(_)) => {}
                 action => return action,
             }
         }
@@ -64,18 +65,12 @@ impl Desk {
         matches!(self.next(), Action::Ui(ui::Action::Close))
     }
 
-    /// Something goes to the room: what it is, and its note.
-    pub fn started(&self) -> (Content, String, Feed) {
+    /// Something goes to the room.
+    pub fn feed(&self) -> Feed {
         match self.next() {
-            Action::Stream(stream::Action::Start { room: ROOM, content, note, feed }) => (content, note, feed),
+            Action::Stream(stream::Action::Start { room: ROOM, codec: Codec::H264, feed, .. }) => feed,
             _ => panic!("no stream"),
         }
-    }
-
-    pub fn feed(&self) -> Feed {
-        let (content, _, feed) = self.started();
-        assert!(matches!(content, Content::Picture(_)));
-        feed
     }
 
     /// Whose stream is wanted, and its number.
@@ -91,18 +86,33 @@ impl Desk {
     }
 }
 
+/// The plugin's node for the sound of programs.
+pub struct Heard(Box<dyn Node>);
+
+impl Heard {
+    pub fn new(kind: &Kind) -> Self {
+        Self((kind.create)("".as_ref(), Source::Microphone).unwrap())
+    }
+
+    /// The next 10 ms: left and right.
+    pub fn next(&mut self) -> [[f32; CHUNK]; 2] {
+        let mut outputs = [[0.0; CHUNK]; 2];
+        self.0.process(&mut Block { inputs: &[], outputs: &mut outputs, speech: 0.0, volume: 1.0 }).unwrap();
+        outputs
+    }
+}
+
 /// What the others get.
 #[derive(Clone, Default)]
-pub struct Got(Arc<Mutex<Vec<(u8, u64)>>>, Arc<Mutex<usize>>, Arc<Mutex<Option<Needs>>>);
+pub struct Got(Arc<Mutex<Vec<(u8, u64)>>>, Arc<Mutex<Option<Needs>>>);
 
 impl Got {
     pub fn from(feed: &Feed) -> Self {
         let new = Self::default();
         let own = new.clone();
         feed.attach(move |media| match media {
-            Media::Needs(needs) => *own.2.lock().unwrap() = Some(needs),
+            Media::Needs(needs) => *own.1.lock().unwrap() = Some(needs),
             Media::Picture { time, data } => own.0.lock().unwrap().push((data[0], time)),
-            Media::Sound(samples) => *own.1.lock().unwrap() += samples.len(),
         });
         new
     }
@@ -114,12 +124,7 @@ impl Got {
 
     /// What the stream was last said to need.
     pub fn needs(&self) -> Option<Needs> {
-        *self.2.lock().unwrap()
-    }
-
-    /// Samples since the last call.
-    pub fn sound(&self) -> usize {
-        std::mem::take(&mut self.1.lock().unwrap())
+        *self.1.lock().unwrap()
     }
 }
 

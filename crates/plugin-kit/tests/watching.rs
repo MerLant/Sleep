@@ -6,10 +6,10 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use common::{Desk, ROOM, WAIT, elements, slider, until};
+use common::{Desk, ROOM, WAIT, elements, until};
 use sleep_plugin::events::Listener;
 use sleep_plugin::state::{self, Person, State, Voice};
-use sleep_plugin::stream::{self, Ask, Codec, Content, Picture, Received, Sink};
+use sleep_plugin::stream::{self, Codec, Picture, Received, Sink};
 use sleep_plugin::ui::{self, Input, Part, Place, Surface, What};
 use sleep_plugin::{Action, Plugin};
 use sleep_plugin_kit::watching::{Decoders, Pictures, Viewer, Watcher};
@@ -30,10 +30,9 @@ impl Viewer for TestViewer {
 }
 
 const OPEN: Decoders = &[(Codec::H264, |_, pictures| Ok(Box::new(TestViewer(pictures))))];
-const H264: Content = Content::Picture(Codec::H264);
 
-fn stream(number: u64, content: Content, note: &str) -> state::Stream {
-    state::Stream { number, content, note: note.into() }
+fn stream(number: u64, codec: Codec) -> state::Stream {
+    state::Stream { number, codec, note: String::new() }
 }
 
 /// In the same room as we.
@@ -52,7 +51,7 @@ fn desk(name: &str) -> Desk {
 fn sharing(state: &mut State, who: &[(i64, i64)]) {
     (state.me, state.server, state.stage) = (Some(1), "a b".into(), true);
     let voice =
-        |room| Voice { room, speaking: false, muted: false, deafened: false, streams: vec![stream(3, H264, "a")] };
+        |room| Voice { room, speaking: false, muted: false, deafened: false, streams: vec![stream(3, Codec::H264)] };
     let person =
         |(id, room): &(i64, i64)| Person {
             id: *id, name: "Кто-то".into(), online: true, voice: Some(voice(*room))
@@ -118,8 +117,7 @@ fn a_stream_is_shown_until_one_side_ends_it() {
     let (user, number, sink) = desk.sink();
     assert!(user == ANN && number == 3 && shows_stage(&desk));
     let (tx, asked) = channel();
-    sink.attach(move |ask| tx.send(ask).unwrap_or_default());
-    assert_eq!(asked.recv(), Ok(Ask::Volume(1.0)));
+    sink.attach(move || tx.send(()).unwrap_or_default());
 
     // What comes before there is a place for it waits.
     send(&sink, 3, true, true);
@@ -134,7 +132,7 @@ fn a_stream_is_shown_until_one_side_ends_it() {
 
     // After a hole or an error it goes on with a keyframe.
     send(&sink, 4, false, false);
-    assert_eq!(asked.recv_timeout(WAIT), Ok(Ask::Keyframe));
+    assert_eq!(asked.recv_timeout(WAIT), Ok(()));
     send(&sink, 5, false, true);
     send(&sink, 6, true, true);
     send(&sink, 255, false, true);
@@ -242,7 +240,7 @@ fn a_click_is_forgotten_if_the_user_stays() {
 #[test]
 fn every_stream_of_a_person_has_a_button() {
     let desk = desk("several");
-    ann_sends(&desk, vec![stream(3, H264, ""), stream(4, H264, "")]);
+    ann_sends(&desk, vec![stream(3, Codec::H264), stream(4, Codec::H264)]);
     let mut watcher = Watcher::new(OPEN, desk.client.clone());
     assert_eq!(watcher.view().len(), 2);
     click(&mut watcher, "watch:7:4");
@@ -260,39 +258,11 @@ fn every_stream_of_a_person_has_a_button() {
 #[test]
 fn what_cannot_be_decoded_is_left_alone() {
     let desk = desk("codecs");
-    ann_sends(&desk, vec![stream(1, Content::Picture(Codec::Av1), "a"), stream(2, Content::Sound, "a")]);
+    ann_sends(&desk, vec![stream(1, Codec::Av1)]);
     let mut watcher = Watcher::new(OPEN, desk.client.clone());
     assert!(watcher.view().is_empty());
     click(&mut watcher, "watch:7:1");
-    click(&mut watcher, "watch:7:2");
     assert!(desk.wants_nothing());
-}
-
-#[test]
-fn a_picture_brings_its_sound() {
-    let desk = desk("sound");
-    let (picture, other) = (stream(1, H264, "a"), stream(2, Content::Sound, "b"));
-    ann_sends(&desk, vec![picture.clone(), other.clone()]);
-    let mut watcher = Watcher::new(OPEN, desk.client.clone());
-    // Without a volume, as there is nothing to hear.
-    assert_eq!(watcher.view().len(), 1);
-    click(&mut watcher, "watch:7:1");
-    let (.., shown) = desk.sink();
-    assert!(shows_stage(&desk) && desk.wants_nothing());
-    // It begins later.
-    ann_sends(&desk, vec![picture.clone(), other.clone(), stream(3, Content::Sound, "a")]);
-    // The button, the volume and the stage.
-    assert_eq!(watcher.view().len(), 3);
-    let (user, number, heard) = desk.sink();
-    assert_eq!((user, number), (ANN, 3));
-    watcher.view();
-    assert!(desk.wants_nothing());
-    // It ends, and the picture goes on.
-    ann_sends(&desk, vec![picture, other]);
-    assert_eq!(watcher.view().len(), 2);
-    assert!(leaves(&desk, &heard) && desk.wants_nothing());
-    click(&mut watcher, "close");
-    assert!(leaves(&desk, &shown) && desk.wants_nothing());
 }
 
 #[test]
@@ -308,40 +278,4 @@ fn a_viewer_that_does_not_open_ends_it() {
     assert!(surface.open(true, ui::Pictures::new(listener.events())).is_err());
     assert!(desk.notice().contains("нет декодера"));
     assert!(surface_of(&watcher.view()).is_none() && leaves(&desk, &sink));
-}
-
-#[test]
-fn volumes_belong_to_a_person_on_a_server() {
-    let desk = desk("volumes");
-    ann_sends(&desk, vec![stream(3, H264, "a"), stream(4, Content::Sound, "a")]);
-    let mut watcher = Watcher::new(OPEN, desk.client.clone());
-    watcher.input("volume:7", Input::Value(50.0));
-    watcher.input("stage-volume:8", Input::Value(900.0));
-    click(&mut watcher, "watch:7:3");
-    desk.sink();
-    assert!(shows_stage(&desk));
-    let (.., sink) = desk.sink();
-    let (tx, asked) = channel();
-    sink.attach(move |ask| tx.send(ask).unwrap_or_default());
-    watcher.input("stage-volume:7", Input::Value(200.0));
-    assert_eq!(asked.try_iter().collect::<Vec<_>>(), [Ask::Volume(0.25), Ask::Volume(4.0)]);
-    click(&mut watcher, "reset:7");
-    assert_eq!(asked.recv(), Ok(Ask::Volume(1.0)));
-    watcher.input("volume:7", Input::Value(35.0));
-    drop(watcher);
-
-    // After a restart. Somebody else has the same number on another server.
-    let mut watcher = Watcher::new(OPEN, desk.client.clone());
-    let mut shown = |server: &str| {
-        desk.show(|s| {
-            sharing(s, &[(ANN, ROOM), (BOB, ROOM)]);
-            s.server = server.into();
-            let sound = || stream(4, Content::Sound, "a");
-            s.people.iter_mut().for_each(|p| p.voice.as_mut().unwrap().streams.push(sound()));
-        });
-        let parts = watcher.view();
-        ["volume:7", "volume:8"].map(|id| slider(&parts, id).unwrap().0)
-    };
-    assert_eq!((shown("a b"), shown("b")), ([35.0, 200.0], [100.0; 2]));
-    std::fs::remove_dir_all(desk.client.data()).unwrap();
 }

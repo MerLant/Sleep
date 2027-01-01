@@ -37,6 +37,7 @@ static BAD: &Kind = &Kind {
     inputs: MONO,
     outputs: MONO,
     params: &[],
+    recorded: false,
     create: |directory, _| {
         if directory == Path::new("/refuse") { Err("не хочу".into()) } else { Ok(Box::new(Bad(0.0))) }
     },
@@ -75,6 +76,7 @@ static SLOW: &Kind = &Kind {
     inputs: MONO,
     outputs: MONO,
     params: &[],
+    recorded: false,
     create: |_, _| Ok(Box::new(Slow(DESTROYED.lock().unwrap().clone().unwrap()))),
 };
 

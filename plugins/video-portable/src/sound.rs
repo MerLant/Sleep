@@ -2,7 +2,6 @@
 //! programs, beside the speakers, also to those that are opened later. PipeWire
 //! mixes them.
 
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -167,7 +166,7 @@ impl Drop for Capture {
     }
 }
 
-pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Any + Send>, String> {
+pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Send>, String> {
     let (stop, stopped) = pw::channel::channel();
     let (tx, started) = mpsc::channel();
     let thread = std::thread::Builder::new().name("sound".into()).spawn(move || {

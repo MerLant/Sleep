@@ -1,10 +1,13 @@
 //! What the others hear of the programs that are chosen.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, mpsc};
-use std::time::Duration;
+mod common;
 
-use sleep_plugin_kit::programs::{App, Listen, Listening, Sink, Sound, Sounds};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+
+use common::Heard;
+use sleep_plugin::sound::CHUNK;
+use sleep_plugin_kit::programs::{App, Listen, Listening, Sink, Sound, Sounds, node};
 
 static STOPPED: AtomicU32 = AtomicU32::new(0);
 
@@ -18,13 +21,14 @@ impl Drop for Running {
 }
 
 const SOUND: Sound = Sound {
+    node: &node("test"),
     apps: || Ok(vec![App { id: "1".into(), name: "Плеер".into() }]),
     within: |apps| apps.iter().filter(|a| *a == "game").cloned().collect(),
     start: |listen, sink| match listen {
         Listen::Everything => panic!("expected in this test"),
         Listen::App(id) if id == "game" => Err("слышно дважды".into()),
         Listen::App(_) => {
-            sink.samples(vec![0.5; 2]);
+            play(&sink, 10, [0.5; 2]);
             Ok(Box::new(Running(sink)))
         }
     },
@@ -34,18 +38,31 @@ fn app(id: &str) -> Listen {
     Listen::App(id.into())
 }
 
+/// All captures go to the same node.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// In blocks as systems deliver them.
+fn play(sink: &Sink, blocks: usize, [left, right]: [f32; 2]) {
+    (0..blocks).for_each(|_| sink.samples([left, right].repeat(CHUNK)));
+}
+
 #[test]
 fn sound_lasts_until_it_is_switched_off() {
-    let ((tx, samples), (failed, failures)) = (mpsc::channel(), mpsc::channel());
+    let (failed, failures) = mpsc::channel();
     let on_failed = move |sound: &Listen, e| drop(failed.send((sound.clone(), e)));
-    let mut listening = Listening::new(SOUND, move |s| drop(tx.send(s.to_vec())), on_failed);
+    let _alone = alone();
+    let mut heard = Heard::new(SOUND.node);
+    let mut listening = Listening::new(SOUND, on_failed);
     listening.set(&Sounds::from([(app("1"), 100), (app("game"), 100), (app("silent"), 0)]));
-    assert_eq!(samples.try_iter().collect::<Vec<_>>(), [[0.5; 2]]);
+    assert_eq!(settled(&mut heard, 2), [0.5; 2]);
     // Another volume does not start it again.
-    listening.set(&Sounds::from([(app("1"), 50)]));
-    assert_eq!((samples.try_iter().count(), STOPPED.load(Ordering::Relaxed)), (0, 0));
+    listening.set(&Sounds::from([(app("1"), 40)]));
+    assert_eq!((settled(&mut heard, 2), STOPPED.load(Ordering::Relaxed)), ([0.08; 2], 0));
     listening.set(&Sounds::new());
-    assert_eq!((samples.try_iter().count(), STOPPED.load(Ordering::Relaxed)), (0, 1));
+    assert_eq!((heard.next(), STOPPED.load(Ordering::Relaxed)), ([[0.0; CHUNK]; 2], 1));
     assert!(failures.try_recv().is_err());
 
     // What fails is reported once.
@@ -55,14 +72,16 @@ fn sound_lasts_until_it_is_switched_off() {
     let failures: Vec<_> = failures.try_iter().collect();
     assert!(matches!(&failures[..], [(Listen::Everything, e)] if e.contains("паника")));
     listening.set(&Sounds::from([(app("1"), 100)]));
+    assert_eq!(settled(&mut heard, 2), [0.5; 2]);
     drop(listening);
-    assert_eq!((samples.try_iter().count(), STOPPED.load(Ordering::Relaxed)), (1, 2));
+    assert_eq!((heard.next(), STOPPED.load(Ordering::Relaxed)), ([[0.0; CHUNK]; 2], 2));
 }
 
 /// Of programs that sound when the test wants them to.
 static SINKS: Mutex<Vec<(Listen, Sink)>> = Mutex::new(vec![]);
 
 const QUIET: Sound = Sound {
+    node: &node("test"),
     apps: || Ok(vec![]),
     within: |_| vec![],
     start: |listen, sink| {
@@ -71,41 +90,58 @@ const QUIET: Sound = Sound {
     },
 };
 
-fn listen_to(sounds: &Sounds) -> (Listening, mpsc::Receiver<Vec<f32>>) {
-    let (tx, mixed) = mpsc::channel();
-    let mut listening = Listening::new(QUIET, move |s| drop(tx.send(s.to_vec())), |_, e| panic!("{e}"));
+fn listen_to(sounds: &Sounds) -> Listening {
+    let mut listening = Listening::new(QUIET, |_, e| panic!("{e}"));
     listening.set(sounds);
-    (listening, mixed)
+    listening
 }
 
-fn play(program: &str, samples: &[f32]) {
-    let sinks = SINKS.lock().unwrap();
-    sinks.iter().find(|(listen, _)| *listen == app(program)).unwrap().1.samples(samples.to_vec());
+fn sink(program: &str) -> Sink {
+    SINKS.lock().unwrap().iter().find(|(listen, _)| *listen == app(program)).unwrap().1.clone()
+}
+
+/// The last sample of both sides after so many blocks.
+fn settled(heard: &mut Heard, blocks: usize) -> [f32; 2] {
+    let last = (0..blocks).map(|_| heard.next()).last().unwrap();
+    last.map(|side| (side[CHUNK - 1] * 100.0).round() / 100.0)
 }
 
 #[test]
-fn a_silent_program_does_not_hold_up_another() {
-    let (_listening, mixed) = listen_to(&Sounds::from([(app("a"), 100), (app("b"), 100)]));
-    // `b` has never sounded.
-    play("a", &[0.25; 4]);
-    assert_eq!(mixed.try_recv().unwrap(), [0.25; 4]);
-    play("b", &[0.5; 6]);
-    // `a` is late now, and comes.
-    assert!(mixed.try_recv().is_err());
-    play("a", &[0.25; 4]);
-    assert_eq!(mixed.try_recv().unwrap(), [0.75; 4]);
-    // Then it stops.
-    std::thread::sleep(Duration::from_millis(100));
-    play("b", &[0.5; 2]);
-    assert_eq!(mixed.try_recv().unwrap(), [0.5; 4]);
+fn programs_sound_together_and_none_holds_up_another() {
+    let _alone = alone();
+    // `c` never sounds.
+    let _listening = listen_to(&Sounds::from([(app("a"), 100), (app("b"), 100), (app("c"), 100)]));
+    let mut heard = Heard::new(QUIET.node);
+    assert_eq!(heard.next(), [[0.0; CHUNK]; 2]);
+    play(&sink("a"), 11, [0.25, 0.0]);
+    assert_eq!(settled(&mut heard, 5), [0.25, 0.0]);
+    play(&sink("b"), 4, [0.25, 0.5]);
+    assert_eq!(settled(&mut heard, 2), [0.5, 0.5]);
+    // Then it stops, and the other one goes on.
+    assert_eq!(settled(&mut heard, 3), [0.25, 0.0]);
 }
 
 #[test]
 fn a_new_volume_does_not_click() {
-    let (mut listening, mixed) = listen_to(&Sounds::from([(app("loud"), 100)]));
+    let _alone = alone();
+    let mut listening = listen_to(&Sounds::from([(app("loud"), 100)]));
+    let mut heard = Heard::new(QUIET.node);
+    play(&sink("loud"), 10, [0.6; 2]);
+    assert_eq!(settled(&mut heard, 5), [0.6; 2]);
     listening.set(&Sounds::from([(app("loud"), 50)]));
-    (0..2).for_each(|_| play("loud", &[1.0; 200]));
-    let on_the_way = mixed.try_recv().unwrap();
-    assert!(on_the_way[0] > 0.95 && on_the_way.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.01));
-    assert_eq!(mixed.try_recv().unwrap(), [0.25; 200]);
+    let [on_the_way, _] = heard.next();
+    assert!(on_the_way[0] > 0.55 && on_the_way.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01));
+    assert_eq!(settled(&mut heard, 1), [0.15; 2]);
+}
+
+#[test]
+fn a_node_that_comes_later_is_heard() {
+    let _alone = alone();
+    let _listening = listen_to(&Sounds::from([(app("early"), 100)]));
+    // Nobody is there: what is old would only be a delay.
+    play(&sink("early"), 200, [0.5; 2]);
+    assert_eq!(settled(&mut Heard::new(QUIET.node), 2), [0.5; 2]);
+    // The node is removed, and added again.
+    play(&sink("early"), 10, [0.25; 2]);
+    assert_eq!(settled(&mut Heard::new(QUIET.node), 7), [0.25; 2]);
 }

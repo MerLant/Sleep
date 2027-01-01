@@ -3,7 +3,7 @@
 
 use std::mem::ManuallyDrop;
 
-use sleep_plugin::sound::{Block, Event, Kind, Node, Source};
+use sleep_plugin::sound::{Block, Kind, Node, Source};
 
 use crate::loader::{Owned, Plugin};
 
@@ -20,10 +20,6 @@ struct External(ManuallyDrop<Owned<dyn Node>>);
 impl Node for External {
     fn configure(&mut self, values: &[f32]) {
         self.0.tell(|node| node.configure(values));
-    }
-
-    fn event(&mut self, event: Event) {
-        self.0.tell(|node| node.event(event));
     }
 
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {

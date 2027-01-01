@@ -7457,6 +7457,8 @@ dependencies = [
 name = "sleep-plugin-kit"
 version = "0.1.0"
 dependencies = [
+ "rtrb",
+ "rubato",
  "sleep-dsp",
  "sleep-plugin",
 ]

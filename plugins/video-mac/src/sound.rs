@@ -1,7 +1,6 @@
 //! The sound of programs through ScreenCaptureKit, in a stream of its own: what
 //! is shown and what is heard need not belong together.
 
-use std::any::Any;
 use std::ptr::{NonNull, null_mut};
 
 use dispatch2::DispatchQueue;
@@ -188,7 +187,7 @@ fn samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
     }
 }
 
-pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Any + Send>, String> {
+pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Send>, String> {
     let filter = filter(&listen)?;
     let receiver = Receiver::alloc().set_ivars(sink);
     // SAFETY: NSObject's plain initialiser.

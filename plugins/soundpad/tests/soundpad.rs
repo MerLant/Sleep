@@ -1,33 +1,36 @@
-//! The plugin as the client sees it: files go in through the page, sound comes out of its stream.
+//! The plugin as the client sees it: files go in through the page, sound comes out of the node.
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::CHUNK;
-use sleep_plugin::state::State;
-use sleep_plugin::stream::{self, Content, Feed, Media};
+use sleep_plugin::sound::{self, Block, CHUNK, Node, Samples, Source};
+use sleep_plugin::state::{self, State};
 use sleep_plugin::ui::{self, Input, Part, What};
 use sleep_plugin::{Action, Client, Plugin};
 use sleep_plugin_soundpad::SLEEP_PLUGIN;
 
+const NODE: &str = "soundpad";
+const SILENCE: Samples = [0.0; CHUNK];
+
 struct Pad {
     client: Client,
     plugin: Box<dyn Plugin>,
+    node: Box<dyn Node>,
     actions: Receiver<Action>,
-    /// What the client takes of the stream.
-    feed: Option<Feed>,
-    heard: RefCell<Receiver<Vec<f32>>>,
     _listener: Listener<Action>,
     root: PathBuf,
+    /// What one page says is heard by every node.
+    _alone: MutexGuard<'static, ()>,
 }
 
 impl Pad {
-    /// In a room, at full volume.
+    /// In a room, with the node switched on.
     fn new() -> Self {
+        static ALONE: Mutex<()> = Mutex::new(());
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let unique = COUNT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("sleep-soundpad-{}-{unique}", std::process::id()));
@@ -36,36 +39,20 @@ impl Pad {
         let listener = Listener::new(move |a| drop(tx.send(a)));
         let client = Client::new(listener.events(), root.clone(), root.join("data"));
         let plugin = (SLEEP_PLUGIN.exports.open)(client.clone()).unwrap();
-        let heard = RefCell::new(mpsc::channel().1);
-        let mut new = Self { client, plugin, actions, feed: None, heard, _listener: listener, root };
+        let Ok(Action::Sound(sound::Action::Offer([kind]))) = actions.try_recv() else { panic!("one node is offered") };
+        assert_eq!((kind.id, kind.params.len()), (NODE, 1));
+        let mut node = (kind.create)(&root, Source::Microphone).unwrap();
+        node.configure(&[100.0]);
+        let new = Self { client, plugin, node, actions, _listener: listener, root, _alone };
         new.show(|_| {});
-        new.take_stream();
-        new.plugin.input("volume", Input::Value(100.0));
         new
     }
 
-    fn show(&mut self, change: impl FnOnce(&mut State)) {
-        let mut state = State { room: Some(1), connected: true, ..State::default() };
+    fn show(&self, change: impl FnOnce(&mut State)) {
+        let node = state::Node { id: NODE.into(), on: true, values: [("volume".into(), 70.0)].into() };
+        let mut state = State { room: Some(1), connected: true, nodes: vec![node], ..State::default() };
         change(&mut state);
         self.client.set_state(state.into());
-        self.plugin.view();
-    }
-
-    fn take_stream(&mut self) {
-        let Ok(Action::Stream(stream::Action::Start { room: 1, content: Content::Aloud, note, feed })) =
-            self.actions.try_recv()
-        else {
-            panic!("no stream")
-        };
-        assert_eq!(note, "Саундпад");
-        let (tx, heard) = mpsc::channel();
-        feed.attach(move |media| {
-            if let Media::Sound(both) = media {
-                assert!(both.chunks(2).all(|s| s[0] == s[1]));
-                let _ = tx.send(both.iter().step_by(2).copied().collect());
-            }
-        });
-        (self.feed, self.heard) = (Some(feed), RefCell::new(heard));
     }
 
     fn file(&self, name: &str, content: &[u8]) -> PathBuf {
@@ -95,18 +82,15 @@ impl Pad {
         self.click(&format!("play:{file}"));
     }
 
-    /// The next 10 ms.
-    fn hear(&self) -> Vec<f32> {
-        self.heard.borrow().recv_timeout(Duration::from_secs(5)).expect("something is played")
+    fn hear(&mut self) -> Samples {
+        let mut output = [SILENCE];
+        self.node.process(&mut Block { inputs: &[], outputs: &mut output, speech: 0.0, volume: 1.0 }).unwrap();
+        output[0]
     }
 
-    /// Everything until nothing more comes, without the silence at the end.
-    fn hear_all(&self) -> Vec<f32> {
-        let heard = self.heard.borrow();
-        let mut all: Vec<f32> =
-            std::iter::from_fn(|| heard.recv_timeout(Duration::from_millis(300)).ok()).flatten().collect();
-        all.truncate(all.iter().rposition(|s| *s != 0.0).map_or(0, |last| last + 1));
-        all
+    /// Everything until it is silent.
+    fn hear_all(&mut self) -> Vec<f32> {
+        std::iter::from_fn(|| Some(self.hear()).filter(|s| *s != SILENCE)).flatten().collect()
     }
 
     /// Sounds on the page, in order.
@@ -178,7 +162,7 @@ fn any_rate_and_layout_sounds_the_same() {
         assert_eq!(pad.notice(), None);
         pad.play(&name);
         let heard = pad.hear_all();
-        assert!(heard.len().abs_diff(48_000) <= 2 * CHUNK, "{rate}: {}", heard.len());
+        assert!(heard.len().abs_diff(48_000) <= CHUNK, "{rate}: {}", heard.len());
         let body = &heard[12_000..36_000];
         let rms = (body.iter().map(|s| s * s).sum::<f32>() / body.len() as f32).sqrt();
         assert!((rms - 0.353).abs() < 0.02, "{rate}: {rms}");
@@ -236,61 +220,50 @@ fn a_sound_is_removed_with_the_second_click() {
 #[test]
 fn overlapping_sounds_add_up_and_end() {
     let mut pad = Pad::new();
-    let files = [pad.file("long.wav", &steady(0.125, 50 * CHUNK + 10)), pad.file("short.wav", &steady(0.25, CHUNK))];
+    let files = [pad.file("long.wav", &steady(0.125, CHUNK + 10)), pad.file("short.wav", &steady(0.25, CHUNK))];
     pad.add(files);
     pad.play("long.wav");
-    pad.hear();
     pad.play("short.wav");
-    let heard = pad.hear_all();
-    assert_eq!(heard.len(), 49 * CHUNK + 10);
-    assert_eq!(heard.iter().filter(|s| **s == 0.375).count(), CHUNK);
+    assert_eq!(pad.hear(), [0.375; CHUNK]);
+    let rest = pad.hear();
+    assert_eq!((rest[9], rest[10]), (0.125, 0.0));
+    assert_eq!(pad.hear(), SILENCE);
 }
 
 #[test]
 fn a_sound_plays_until_it_is_stopped() {
     let mut pad = Pad::new();
-    let file = pad.file("a.wav", &steady(0.5, CHUNK * 500));
+    let file = pad.file("a.wav", &steady(0.5, CHUNK * 9));
     pad.add([file]);
-    let stops: [fn(&mut Pad); 2] = [|pad| pad.click("stop"), |pad| pad.show(|s| s.muted = true)];
-    for stop in stops {
-        pad.play("a.wav");
-        pad.hear();
-        stop(&mut pad);
-        assert!(pad.hear_all().len() < 100 * CHUNK);
-    }
-}
-
-#[test]
-fn every_room_gets_a_stream_of_its_own() {
-    let mut pad = Pad::new();
-    pad.show(|_| {});
-    assert!(pad.actions.try_recv().is_err(), "it goes on");
-    pad.show(|s| s.room = None);
-    assert!(matches!(pad.actions.recv_timeout(Duration::from_secs(5)), Ok(Action::Stream(stream::Action::End(_)))));
-    pad.show(|_| {});
-    pad.take_stream();
-    // The client has ended it.
-    pad.feed = None;
-    pad.show(|_| {});
-    pad.take_stream();
-}
-
-#[test]
-fn the_volume_is_remembered_and_changes_what_is_heard() {
-    let mut pad = Pad::new();
-    let file = pad.file("a.wav", &steady(0.5, CHUNK));
-    pad.add([file]);
-    pad.plugin.input("volume", Input::Value(50.0));
     pad.play("a.wav");
-    assert!((pad.hear()[0] - 0.125).abs() < 1e-3);
-    pad.plugin = (SLEEP_PLUGIN.exports.open)(pad.client.clone()).unwrap();
+    assert_ne!(pad.hear(), SILENCE);
+    pad.click("stop");
+    assert_eq!(pad.hear(), SILENCE);
+}
+
+#[test]
+fn the_volume_is_on_the_page_and_changes_what_is_heard() {
+    let mut pad = Pad::new();
     let mut shown = None;
     pad.page().view.walk(&mut |v| {
-        if let What::Slider { value, .. } = &v.what {
+        if let (Some("volume"), What::Control { value, .. }) = (v.id.as_deref(), &v.what) {
             shown = Some(*value);
         }
     });
-    assert_eq!(shown, Some(50.0));
+    assert_eq!(shown, Some(70.0));
+    pad.plugin.input("volume", Input::Value(50.0));
+    assert!(matches!(pad.actions.try_recv(),
+        Ok(Action::Sound(sound::Action::Configure { node, param, value: 50.0 })) if node == NODE && param == "volume"));
+
+    let file = pad.file("a.wav", &steady(0.5, CHUNK * 9));
+    pad.add([file]);
+    pad.play("a.wav");
+    let loud = pad.hear()[0];
+    pad.node.configure(&[50.0]);
+    let quiet = pad.hear()[0];
+    assert!(0.0 < quiet && quiet < loud, "{quiet}, {loud}");
+    pad.node.configure(&[0.0]);
+    assert_eq!(pad.hear(), SILENCE);
 }
 
 #[test]
@@ -307,9 +280,11 @@ fn the_page_opens_and_closes_with_the_button_of_the_room() {
 #[test]
 fn the_page_says_why_nothing_can_be_played() {
     let mut pad = Pad::new();
-    assert!(!pad.says("Микрофон выключен"));
+    // It is heard all the same.
     pad.show(|s| s.muted = true);
-    assert!(pad.says("Микрофон выключен"));
+    assert!(!pad.says("Подключите узел") && !pad.says("Зайдите"));
+    pad.show(|s| s.nodes[0].on = false);
+    assert!(pad.says("Подключите узел"));
     pad.show(|s| s.room = None);
     assert!(pad.says("Зайдите в голосовой канал"));
 }

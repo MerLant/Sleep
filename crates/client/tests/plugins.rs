@@ -7,20 +7,21 @@ use sleep_client::settings::Settings;
 use sleep_client::{Client, Fixed, Incoming, Seen, Update};
 use sleep_plugin::export::Exports;
 use sleep_plugin::sound::{self, Block, Control, Kind, Node, Param};
-use sleep_plugin::stream::{self, Content};
+use sleep_plugin::stream;
 use sleep_plugin::ui::{Input, Part, Region, text};
 use sleep_plugin::{Client as Api, Open, Plugin as Draws, state};
 use sleep_plugin_host::loader::Plugin;
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-fn sound(name: &str, note: &str) -> TrackSpec {
-    TrackSpec { name: name.into(), codec: Codec::Opus, on_request: true, note: note.into() }
+fn picture(name: &str) -> TrackSpec {
+    TrackSpec { name: name.into(), codec: Codec::H264, on_request: true, note: "note".into() }
 }
 
 /// What everybody has, and these streams.
 fn own_tracks(streams: impl Iterator<Item = TrackSpec>) -> Vec<TrackSpec> {
-    std::iter::once(TrackSpec { on_request: false, ..sound("out", "") }).chain(streams).collect()
+    let sound = |name: &str, on_request| TrackSpec { codec: Codec::Opus, on_request, ..picture(name) };
+    [sound("out", false), sound("out-2", true)].into_iter().chain(streams).collect()
 }
 
 struct Nothing;
@@ -42,6 +43,7 @@ const NODES: &[Kind] = &[Kind {
         initial: 50.0,
         control: Control::Range { min: 0.0, max: 100.0, step: 1.0, unit: "" },
     }],
+    recorded: false,
     create: |_, _| Ok(Box::new(Nothing)),
 }];
 
@@ -57,8 +59,8 @@ impl Draws for Test {
     fn input(&mut self, id: &str, _: Input) {
         match id {
             "volume" => self.0.sound().configure("test_pad", "volume", 70.0),
-            "stream" => self.1 = Some(self.0.stream().start(2, Content::Sound, "")),
-            "wordy" => self.1 = Some(self.0.stream().start(2, Content::Sound, "x".repeat(2000))),
+            "stream" => self.1 = Some(self.0.stream().start(2, stream::Codec::H264, "")),
+            "wordy" => self.1 = Some(self.0.stream().start(2, stream::Codec::H264, "x".repeat(2000))),
             "end" => self.1 = None,
             "notify" => self.0.ui().notify("привет"),
             _ => panic!("expected in this test"),
@@ -200,7 +202,7 @@ async fn a_stream_is_received_while_it_is_shared_and_the_plugin_runs() {
     };
     c.update(Update::Server(ready).into());
     let shares = |user_id, sharing: bool| {
-        let tracks = own_tracks(sharing.then(|| sound("1", "")).into_iter());
+        let tracks = own_tracks(sharing.then(|| picture("1")).into_iter());
         let state = VoiceState { user_id, channel_id: room, muted: false, deafened: false, tracks };
         Incoming::from(Update::Server(ServerEvent::VoiceUpdated { state }))
     };
@@ -257,23 +259,18 @@ async fn plugins_see_what_a_stream_is() {
     let seen = Seen::default();
     until(c, u, &seen, |_, left| matches!(left, Some(Update::SignedOut(_)))).await;
     let codecs = [
-        (Codec::H264, Content::Picture(stream::Codec::H264)),
-        (Codec::H265, Content::Picture(stream::Codec::H265)),
-        (Codec::H266, Content::Picture(stream::Codec::H266)),
-        (Codec::Vp8, Content::Picture(stream::Codec::Vp8)),
-        (Codec::Vp9, Content::Picture(stream::Codec::Vp9)),
-        (Codec::Av1, Content::Picture(stream::Codec::Av1)),
-        (Codec::Opus, Content::Sound),
-        (Codec::Opus, Content::Aloud),
+        (Codec::H264, stream::Codec::H264),
+        (Codec::H265, stream::Codec::H265),
+        (Codec::H266, stream::Codec::H266),
+        (Codec::Vp8, stream::Codec::Vp8),
+        (Codec::Vp9, stream::Codec::Vp9),
+        (Codec::Av1, stream::Codec::Av1),
     ];
     // By their numbers, 10 after 9, and without what everybody sends.
     let numbered = || (7u64..).zip(codecs).collect::<Vec<_>>().into_iter();
-    let specs = numbered().rev().map(|(n, (codec, content))| {
-        let on_request = content != Content::Aloud;
-        TrackSpec { codec, on_request, ..sound(&n.to_string(), "note") }
-    });
+    let specs = numbered().rev().map(|(n, (codec, _))| TrackSpec { codec, ..picture(&n.to_string()) });
     let expected: Vec<_> =
-        numbered().map(|(number, (_, content))| state::Stream { number, content, note: "note".into() }).collect();
+        numbered().map(|(number, (_, codec))| state::Stream { number, codec, note: "note".into() }).collect();
     let user = User { id: UserId(1), username: "ann".into(), display_name: "Ann".into(), role: Role::Member };
     let tracks = own_tracks(specs);
     let voice = VoiceState { user_id: user.id, channel_id: ChannelId(1), muted: false, deafened: false, tracks };

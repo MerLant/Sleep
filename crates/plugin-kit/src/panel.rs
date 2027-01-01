@@ -63,6 +63,7 @@ pub struct SharePage {
 impl SharePage {
     pub fn new(offer: Offer, client: Client) -> Self {
         let file = client.data().join("share");
+        offer.sound.iter().for_each(|s| client.sound().offer(std::slice::from_ref(s.node)));
         Self { offer, client, file, basics: None, showing: None }
     }
 }
@@ -98,7 +99,12 @@ impl Plugin for SharePage {
         let label = if shown.is_some() { "Переключить показ" } else { "Начать показ" };
         let news = basics.request().is_some_and(|r| shown.as_ref() != Some(&r));
         let start = button("start", label).look(Look::Primary).enabled(news);
-        let hint = shown.is_some().then(|| note("Качество и звук меняются сразу, другое окно — по кнопке"));
+        let wired = self.offer.sound.is_none_or(|s| state.node(s.node.id).is_some_and(|n| n.on));
+        let hint = if !wired && !basics.sounds().is_empty() {
+            Some(note("Звук никуда не идёт: подключите узел «Звук экрана» в настройках звука").color(Color::Moon))
+        } else {
+            shown.is_some().then(|| note("Качество и звук меняются сразу, другое окно — по кнопке"))
+        };
         let stop = shown.is_some().then(|| button("stop", "Остановить").with_icon("monitor-off").look(Look::Danger));
         let buttons = row(stop.into_iter().chain([start])).justify(Align::End);
         let bottom = column(hint.into_iter().chain([buttons])).padding(16.0);

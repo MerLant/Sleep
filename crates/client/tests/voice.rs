@@ -4,13 +4,13 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use sleep_client::voice::Voice;
-use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS, Wire};
-use sleep_media_audio::{AudioEngine, Manual, Settings, add_nodes};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS};
+use sleep_media_audio::{AudioEngine, Manual, ON_REQUEST, Settings, add_nodes};
 use sleep_media_core::{EncodedFrame, PeerCommand};
 use sleep_plugin::Client;
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{Block, CHUNK, Kind, Node};
-use sleep_plugin::stream::{Action, Content, Feed, Needs, Outgoing, Picture, Received};
+use sleep_plugin::sound::{Block, CHUNK, Kind, MONO, MONO_OR_STEREO, Node};
+use sleep_plugin::stream::{self, Action, Feed, Needs, Outgoing, Picture, Received};
 use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -30,15 +30,32 @@ impl Node for Speakers {
     }
 }
 
-const NODES: &[Kind] = &[Kind {
-    id: SPEAKERS,
-    name: "",
+const MICROPHONE_KIND: Kind = Kind { id: MICROPHONE, recorded: false, ..PAD };
+const PAD: Kind = Kind {
+    id: "pad",
+    name: "Пищалка",
     about: "",
-    inputs: &["моно", "Л", "П"],
-    outputs: &[],
+    inputs: &[],
+    outputs: MONO,
     params: &[],
-    create: |_, _| Ok(Box::new(Speakers)),
-}];
+    recorded: true,
+    create: |_, _| Err("никак".into()),
+};
+
+const NODES: &[Kind] = &[
+    PAD,
+    MICROPHONE_KIND,
+    Kind {
+        id: SPEAKERS,
+        name: "",
+        about: "",
+        inputs: MONO_OR_STEREO,
+        outputs: &[],
+        params: &[],
+        recorded: false,
+        create: |_, _| Ok(Box::new(Speakers)),
+    },
+];
 
 fn engine() -> (AudioEngine, Manual) {
     add_nodes("test", NODES, |kind, source| (kind.create)("".as_ref(), source)).unwrap();
@@ -58,7 +75,7 @@ fn start() -> (Outgoing, Feed) {
     let (tx, actions) = std::sync::mpsc::channel();
     let listener = Listener::new(move |a| drop(tx.send(a)));
     let client = Client::new(listener.events(), "".into(), "".into());
-    let outgoing = client.stream().start(1, Content::Sound, "");
+    let outgoing = client.stream().start(1, stream::Codec::H264, "");
     let Ok(sleep_plugin::Action::Stream(Action::Start { feed, .. })) = actions.recv() else { panic!("no stream") };
     (outgoing, feed)
 }
@@ -91,28 +108,22 @@ fn streams_go_out_until_they_are_stopped() {
     let mut sent = || std::iter::from_fn(|| sent.try_recv().ok()).map(describe).collect::<Vec<_>>();
     let (first, feed) = start();
     first.needs(Needs { most: 1_000_000, least: 400_000 });
-    voice.stream(spec("1", Codec::H264), feed).unwrap();
-    let (sound, feed) = start();
-    voice.stream(spec("2", Codec::Opus), feed).unwrap();
-    assert_eq!(voice.published().len(), 3);
+    voice.stream(spec("1", Codec::H264), feed);
+    assert_eq!(voice.published().len(), 2);
     assert!(first.wants_keyframe());
     // The server has no room for it yet.
     first.picture(6, &[1]);
-    assert_eq!(sent(), ["wants 1000000", "wants 1128000"]);
-    let (a, b) = (info("a", ME, "1"), info("b", ME, "2"));
+    assert_eq!(sent(), ["wants 1000000"]);
+    let a = info("a", ME, "1");
     // Somebody else's of the same name is not ours.
-    voice.offered(String::new(), vec![info("x", UserId(6), "1"), a.clone(), b.clone()]);
+    voice.offered(String::new(), vec![info("x", UserId(6), "1"), a.clone()]);
     assert!(first.wants_keyframe());
     first.picture(7, &[1]);
-    sound.sound(&[0.1; 2 * 960]);
-    // Not what these are.
-    first.sound(&[0.1; 2 * 960]);
-    sound.picture(7, &[1]);
-    assert_eq!(sent(), ["offer", "a H264 at 7", "b Opus at 0"]);
+    assert_eq!(sent(), ["offer", "a H264 at 7"]);
     voice.bandwidth(1_000_000);
-    assert_eq!(first.bitrate(), 594_000);
+    assert_eq!(first.bitrate(), 722_000);
     voice.viewer_limit("x".into(), 1);
-    assert_eq!(first.bitrate(), 594_000);
+    assert_eq!(first.bitrate(), 722_000);
     voice.viewer_limit("a".into(), 500_000);
     assert_eq!(first.bitrate(), 500_000);
     // Not too little, for the sake of the others.
@@ -123,14 +134,14 @@ fn streams_go_out_until_they_are_stopped() {
 
     // Another picture goes beside it.
     let (second, feed) = start();
-    voice.stream(spec("3", Codec::Av1), feed).unwrap();
-    voice.offered(String::new(), vec![a, b, info("c", ME, "3")]);
+    voice.stream(spec("3", Codec::Av1), feed);
+    voice.offered(String::new(), vec![a, info("c", ME, "3")]);
     second.picture(1, &[4]);
     first.picture(10, &[4]);
-    assert_eq!(sent(), ["wants 1128000", "offer", "c Av1 at 1", "a H264 at 10"]);
+    assert_eq!(sent(), ["wants 1000000", "offer", "c Av1 at 1", "a H264 at 10"]);
     voice.viewer_limit("a".into(), 9_000_000);
     voice.bandwidth(2_000_000);
-    assert_eq!((first.bitrate(), second.bitrate()), (722_000, 722_000));
+    assert_eq!((first.bitrate(), second.bitrate()), (786_000, 786_000));
     first.wants_keyframe();
     second.wants_keyframe();
     voice.keyframe_requested("c".into());
@@ -138,11 +149,10 @@ fn streams_go_out_until_they_are_stopped() {
 
     voice.stop_streaming("1");
     first.picture(11, &[4]);
-    assert!(first.is_over() && !second.is_over() && !sound.is_over());
-    assert_eq!((second.bitrate(), sent()), (1_444_000, vec!["wants 128000".to_owned()]));
-    voice.stop_streaming("2");
+    assert!(first.is_over() && !second.is_over());
+    assert_eq!((second.bitrate(), sent()), (1_572_000, vec!["wants 0".to_owned()]));
     voice.stop_streaming("3");
-    assert_eq!((voice.published().len(), sent()), (1, vec!["wants 0".to_owned(); 2]));
+    assert_eq!((voice.published().len(), sent()), (1, vec!["wants 0".to_owned()]));
 }
 
 #[test]
@@ -152,7 +162,7 @@ fn every_codec_travels_as_itself() {
         let (peer, mut sent) = unbounded_channel();
         let mut voice = Voice::new(ChannelId(1), ME, peer);
         let (outgoing, feed) = start();
-        voice.stream(spec("1", codec), feed).unwrap();
+        voice.stream(spec("1", codec), feed);
         voice.offered(String::new(), vec![info("a", ME, "1")]);
         outgoing.picture(7, &[1]);
         let sent: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).map(describe).collect();
@@ -179,7 +189,6 @@ fn a_plugin_gets_the_streams_it_has_asked_for() {
     let (incoming, got) = receive(&mut voice, 2, 1);
     let (_other, from_other) = receive(&mut voice, 2, 2);
     let tracks = vec![info("a", UserId(1), "1"), info("b", UserId(2), "1"), info("c", UserId(2), "2")];
-    assert_eq!(voice.subscriptions(), [tracks[1].track.clone(), tracks[2].track.clone()]);
 
     // The server makes room only now.
     voice.offered(String::new(), tracks.clone());
@@ -207,64 +216,23 @@ fn set(voice: &Voice, settings: Settings) {
 }
 
 #[test]
-fn what_is_for_everybody_is_heard_without_a_plugin() {
-    let join = |me| {
-        let (peer, sent) = unbounded_channel();
-        let mut voice = Voice::new(ChannelId(1), me, peer);
-        let (engine, devices) = engine();
-        voice.audio = Some(engine.into());
-        (voice, devices, sent)
-    };
-    let loudest = |devices: &mut Manual| (0..20).map(|_| play(devices)).fold(0.0, f32::max);
-    let other = UserId(6);
-    let (mut mine, mut my_speakers, mut sent) = join(ME);
-    let (mut theirs, mut their_speakers, _) = join(other);
-    let (outgoing, feed) = start();
-    mine.stream(TrackSpec { on_request: false, ..spec("1", Codec::Opus) }, feed).unwrap();
-    mine.offered(String::new(), vec![info("a", ME, "1")]);
-    theirs.offered(String::new(), vec![info("b", ME, "1")]);
-    let mut pass = |theirs: &Voice| {
-        // 480 Hz: a constant signal would not last.
-        let tone: Vec<_> = (0..10 * 960).flat_map(|n| [if n / 50 % 2 == 0 { 0.3 } else { -0.3 }; 2]).collect();
-        outgoing.sound(&tone);
-        while let Ok(command) = sent.try_recv() {
-            if let PeerCommand::Send(_, _, frame) = command {
-                theirs.sound("b".into(), frame);
-            }
-        }
-    };
-    pass(&theirs);
-    assert!(loudest(&mut my_speakers) > 0.2, "the user hears it, too");
-    assert!(loudest(&mut their_speakers) > 0.2);
-    // The voice is something else.
-    set(&theirs, Settings { gains: [((ME.0, String::new()), 0.0)].into(), ..Settings::default() });
-    pass(&theirs);
-    assert!(loudest(&mut their_speakers) > 0.2);
-    set(&theirs, Settings { gains: [((ME.0, "pad".into()), 0.0)].into(), ..Settings::default() });
-    loudest(&mut their_speakers);
-    pass(&theirs);
-    assert_eq!(loudest(&mut their_speakers), 0.0);
-    set(&theirs, Settings::default());
-    theirs.offered(String::new(), vec![]);
-    pass(&theirs);
-    assert_eq!(loudest(&mut their_speakers), 0.0);
-}
-
-#[test]
-fn every_exit_is_a_track_with_its_name() {
+fn every_exit_is_a_track_for_all_or_for_those_who_watch() {
+    let _ = engine();
     let (peer, _sent) = unbounded_channel();
     let mut voice = Voice::new(ChannelId(1), ME, peer);
     let mut graph = Graph::default();
-    let second = graph.add(ROOM);
+    graph.introduce(&PAD);
     assert!(voice.set_exits(&graph));
     let all = voice.published();
-    assert!(TrackSpec::all_valid(&all) && all.iter().all(|t| !t.on_request));
-    let names: Vec<_> = all.iter().map(|t| (t.name.as_str(), t.note.as_str())).collect();
-    assert_eq!(names, [(ROOM, ""), ("out-2", "Выход 2")]);
+    assert!(TrackSpec::all_valid(&all));
+    let all: Vec<_> = all.iter().map(|t| (t.name.as_str(), t.note.as_str(), t.on_request)).collect();
+    assert_eq!(all, [(ROOM, "", false), ("out-2", "Пищалка", true)]);
     // The server hears only of what has changed for it.
-    graph.disconnect(&Wire::between(MICROPHONE, ROOM));
+    graph.add(SPEAKERS);
     assert!(!voice.set_exits(&graph));
-    graph.remove(&second);
+    graph.slot_mut("out-2").unwrap().values.insert(ON_REQUEST.id.into(), 0.0);
+    assert!(voice.set_exits(&graph) && !voice.published()[1].on_request);
+    graph.remove("out-2");
     assert!(voice.set_exits(&graph));
     assert_eq!(voice.published().len(), 1);
 }

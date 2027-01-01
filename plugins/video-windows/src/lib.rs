@@ -15,9 +15,10 @@ mod sound;
 
 use sleep_plugin::stream::Codec;
 use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
-use sleep_plugin_kit::programs::Sound;
+use sleep_plugin_kit::programs::{Sound, node};
 
-const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: sound::within, start: sound::start });
+const SOUND: Option<Sound> =
+    Some(Sound { node: &node("windows_sound"), apps: sound::apps, within: sound::within, start: sound::start });
 const OFFER: Offer = Offer {
     sources: capture::sources,
     start: capture::start,

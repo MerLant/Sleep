@@ -20,6 +20,7 @@ const NODES: &[Kind] = &[Kind {
         initial: -20.0,
         control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
     }],
+    recorded: false,
     create: |_, _| Ok(Box::new(Level::new())),
 }];
 

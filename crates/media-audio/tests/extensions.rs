@@ -25,6 +25,7 @@ fn an_id_is_taken_once() {
         inputs: MONO,
         outputs: MONO,
         params: &[],
+        recorded: false,
         create: |_, _| Err("не нужно".into()),
     };
     let add = |plugin, kinds| add_nodes(plugin, kinds, |_, _| Err("не нужно".into()));

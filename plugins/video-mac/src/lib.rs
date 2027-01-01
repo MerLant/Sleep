@@ -11,9 +11,10 @@ pub mod toolbox;
 use sleep_plugin::sound::{Control, Param};
 use sleep_plugin::stream::Codec;
 use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
-use sleep_plugin_kit::programs::Sound;
+use sleep_plugin_kit::programs::{Sound, node};
 
-const SOUND: Option<Sound> = Some(Sound { apps: sound::apps, within: |_| vec![], start: sound::start });
+const SOUND: Option<Sound> =
+    Some(Sound { node: &node("mac_sound"), apps: sound::apps, within: |_| vec![], start: sound::start });
 
 const CURSOR: Param =
     Param { id: "cursor", name: "Показывать курсор", initial: 1.0, control: Control::Switch };

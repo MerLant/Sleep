@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use sleep_graph::{Node, Refusal};
 pub use sleep_graph::{Port, Wire};
-use sleep_plugin::sound::MAX_PORTS;
+use sleep_plugin::sound::{Kind, MAX_PORTS, Param};
 
-use crate::extension::{CLARITY, Extension, RNNOISE, Values};
+use crate::extension::{CLARITY, Extension, ON_REQUEST, ONLY_SPEECH, RNNOISE, Values};
 
 pub const MICROPHONE: &str = "in";
-/// The voices of the others.
+/// The voices of the others: what leaves the exits that their microphones get to.
 pub const PEOPLE: &str = "people";
 /// Everything else that they send.
 pub const STREAMS: &str = "streams";
@@ -32,7 +32,7 @@ pub enum Track {
     Microphone,
     /// One for each of the others.
     People,
-    /// One for each of their streams.
+    /// One for everything else that they send.
     Streams,
 }
 
@@ -70,6 +70,17 @@ impl Slot {
 
     pub fn extension(&self) -> Option<&'static Extension> {
         Extension::find(self.kind())
+    }
+
+    /// Of one of the switches of an exit.
+    pub fn is_set(&self, switch: &Param) -> bool {
+        switch.repair(self.values.get(switch.id).copied()) != 0.0
+    }
+
+    /// Of an exit, in bits per second. Transparent for speech in mono, or else for nearly
+    /// everything in stereo.
+    pub fn bitrate(&self) -> u32 {
+        if self.is_set(&ONLY_SPEECH) { 48_000 } else { 128_000 }
     }
 }
 
@@ -112,7 +123,18 @@ impl Graph {
         self.all(ROOM).take(MAX_EXITS)
     }
 
-    /// What goes to the room goes to the speakers instead, for a user who listens to themself;
+    /// What the others call the sound of this exit: after what brings it, or nothing if the
+    /// microphone gets there. Then it is the user's voice.
+    pub fn note(&self, exit: &str) -> String {
+        let brings = |s: &&Slot| s.extension().is_some_and(|e| e.inputs.is_empty()) && self.reaches(&s.id, exit);
+        if self.all(MICROPHONE).any(|s| self.reaches(&s.id, exit)) {
+            return String::new();
+        }
+        let names: Vec<_> = self.nodes.iter().filter(brings).filter_map(|s| Some(s.extension()?.name)).collect();
+        names.join(", ")
+    }
+
+    /// The user's voice goes to the speakers instead, for a user who listens to themself;
     /// or to where the voices of the others go.
     pub(crate) fn checked(&self, as_other: bool) -> Self {
         let mut new = self.clone();
@@ -121,7 +143,8 @@ impl Graph {
             true => from(PEOPLE).map(|w| w.to.clone()).collect(),
             false => self.all(SPEAKERS).map(|s| Port::new(&s.id, 0)).collect(),
         };
-        for sent in self.wires.iter().filter(|w| self.all(ROOM).any(|s| s.id == w.to.node)) {
+        let voice = |w: &&Wire| self.all(ROOM).any(|s| s.id == w.to.node && self.note(&s.id).is_empty());
+        for sent in self.wires.iter().filter(voice) {
             to.iter().for_each(|to| _ = new.connect(Wire::new(sent.from.clone(), to.clone())));
         }
         new
@@ -193,6 +216,27 @@ impl Graph {
         let of = (id != kind).then(|| kind.to_owned());
         self.nodes.push(Slot { id: id.clone(), of, on: true, values: Values::new() });
         id
+    }
+
+    /// Wires up what a plugin brings, unless the user has had it before: see [`Kind::inputs`].
+    pub fn introduce(&mut self, kind: &Kind) {
+        if !kind.inputs.is_empty() || EDGES.contains(&kind.id) || self.nodes.iter().any(|s| s.kind() == kind.id) {
+            return;
+        }
+        let (node, exit) = (self.add(kind.id), self.add(ROOM));
+        let mut ends = vec![exit.clone()];
+        if let Some(slot) = self.slot_mut(&exit) {
+            let values = [(ONLY_SPEECH, false), (ON_REQUEST, kind.recorded)];
+            slot.values = values.map(|(switch, on)| (switch.id.to_owned(), f32::from(on))).into();
+        }
+        if !kind.recorded {
+            ends.extend(self.all(SPEAKERS).next().map(|s| s.id.clone()));
+        }
+        // Mono goes to the first input, and the sides to those after it.
+        let first = u32::from(kind.outputs.len() > 1);
+        for (end, output) in ends.iter().flat_map(|end| (0..kind.outputs.len() as u32).map(move |o| (end, o))) {
+            self.wires.push(Wire::new(Port::new(&node, output), Port::new(end, first + output)));
+        }
     }
 
     /// Moves a node into a wire, see [`sleep_graph::Graph::put_into`].

@@ -1,13 +1,14 @@
-//! Pictures and sounds that the user sends to the room, and those of the others.
+//! Pictures that the user sends to the room, and those of the others. Sound is up to
+//! [nodes](crate::sound), as is who hears it; what is meant for those who watch comes along with
+//! any picture of the same person.
 //!
-//! The client only carries them. What is shown, and how it is captured, encoded and mixed, is
+//! The client only carries them. What is shown, and how it is captured and encoded, is
 //! the plugin's own business: the client takes a finished stream, and says how many bits there
 //! are for it. So is whom the user watches, and how that is decoded and drawn: the client hands
-//! over what has arrived, and plays the sound.
+//! over what has arrived.
 //!
-//! A stream is either a picture or a sound. There may be several at once, both to and from the
-//! room, and the client does not know which of them belong together, nor what they are. If that
-//! matters, plugins tell each other in the [note](crate::state::Stream::note) of a stream.
+//! There may be several at once, both to and from the room, and the client does not know what
+//! they are. If that matters, plugins tell each other in the [note](crate::state::Stream::note).
 //!
 //! The [codec](Codec) is up to the plugin that sends the picture. Whoever gets it can see that [beforehand](crate::state::Stream), and should
 //! leave alone what it cannot decode: nobody converts anything.
@@ -36,22 +37,12 @@ pub enum Codec {
     Av1,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Content {
-    Picture(Codec),
-    /// Only for those who ask for it.
-    Sound,
-    /// Everybody in the room hears it at once, without any plugin. So does the user. Listeners set
-    /// its volume apart from the voice; the note is what it is called there.
-    Aloud,
-}
-
 /// What a plugin can ask for: see [`Client::stream`].
 pub struct Stream<'a>(pub(crate) &'a Client);
 
 pub enum Action {
     /// Something is to be shown in the room with this id.
-    Start { room: i64, content: Content, note: String, feed: Feed },
+    Start { room: i64, codec: Codec, note: String, feed: Feed },
     /// The plugin has ended the stream with this [id](Feed::id).
     End(u64),
     /// This stream of this user is wanted.
@@ -69,7 +60,7 @@ impl Stream<'_> {
     ///
     /// The client may end it as well, or not begin at all: if the user is not in that room,
     /// there are too many already, or the note is longer than 1024 bytes. See [`Outgoing::is_over`].
-    pub fn start(&self, room: i64, content: Content, note: impl Into<String>) -> Outgoing {
+    pub fn start(&self, room: i64, codec: Codec, note: impl Into<String>) -> Outgoing {
         let line = Arc::new(Line {
             id: next(),
             bitrate: AtomicU32::new(FIRST_BITRATE),
@@ -77,7 +68,7 @@ impl Stream<'_> {
             over: AtomicBool::new(false),
             end: Mutex::default(),
         });
-        self.0.ask(Action::Start { room, content, note: note.into(), feed: Feed(line.clone()) });
+        self.0.ask(Action::Start { room, codec, note: note.into(), feed: Feed(line.clone()) });
         Outgoing(Arc::new(Sending { line, client: self.0.clone() }))
     }
 
@@ -106,8 +97,7 @@ impl Stream<'_> {
                     client.ui().redraw();
                 }
             };
-            let wishes = Mutex::new(Wishes { volume: 1.0, answer: None });
-            Pipe { id, over: AtomicBool::new(false), get: Mutex::new(Some(Box::new(get))), wishes }
+            Pipe { id, over: AtomicBool::new(false), get: Mutex::new(Some(Box::new(get))), answer: Mutex::default() }
         });
         self.0.ask(Action::Receive { user, stream, sink: Sink(pipe.clone()) });
         Incoming { pipe, client: self.0.clone() }
@@ -130,7 +120,7 @@ pub const FIRST_BITRATE: u32 = 2_000_000;
 pub struct Needs {
     /// More would not make it better.
     pub most: u32,
-    /// Slow viewers do not bring it below that; they get the sound only.
+    /// Slow viewers do not bring it below that; they get no picture then.
     pub least: u32,
 }
 
@@ -143,8 +133,6 @@ pub enum Media<'a> {
         time: u64,
         data: &'a [u8],
     },
-    /// 48 kHz, left and right in turn, nominally -1 to 1.
-    Sound(&'a [f32]),
 }
 
 struct Line {
@@ -208,14 +196,6 @@ impl Outgoing {
     pub fn picture(&self, time: u64, data: &[u8]) {
         if !data.is_empty() {
             self.0.line.send(Media::Picture { time, data });
-        }
-    }
-
-    /// 48 kHz, left and right in turn, nominally -1 to 1, as it is captured. While nothing
-    /// sounds, send silence or nothing at all.
-    pub fn sound(&self, samples: &[f32]) {
-        if !samples.is_empty() {
-            self.0.line.send(Media::Sound(samples));
         }
     }
 
@@ -296,32 +276,20 @@ pub struct Picture {
     pub contiguous: bool,
 }
 
-/// What the plugin wants of a stream it gets.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Ask {
-    Keyframe,
-    /// A factor for the sound; 1 changes nothing.
-    Volume(f32),
-}
-
 type Get = Box<dyn FnMut(Received) + Send>;
-type Answer = Box<dyn FnMut(Ask) + Send>;
+type Answer = Box<dyn FnMut() + Send>;
 
 struct Pipe {
     id: u64,
     over: AtomicBool,
     get: Mutex<Option<Get>>,
-    wishes: Mutex<Wishes>,
-}
-
-struct Wishes {
-    volume: f32,
-    answer: Option<Answer>,
+    /// Asks for a keyframe.
+    answer: Mutex<Option<Answer>>,
 }
 
 impl Pipe {
-    fn wishes(&self) -> MutexGuard<'_, Wishes> {
-        self.wishes.lock().unwrap_or_else(PoisonError::into_inner)
+    fn answer(&self) -> MutexGuard<'_, Option<Answer>> {
+        self.answer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn get(&self) -> MutexGuard<'_, Option<Get>> {
@@ -345,18 +313,8 @@ impl Incoming {
     /// Asks the sender for a keyframe, after which the picture can be decoded again. Not too
     /// often: everybody who watches gets it.
     pub fn request_keyframe(&self) {
-        if let Some(answer) = &mut self.pipe.wishes().answer {
-            answer(Ask::Keyframe);
-        }
-    }
-
-    /// A factor for the sound, 1 at first. The client plays it with everything else the user
-    /// hears.
-    pub fn set_volume(&self, volume: f32) {
-        let mut wishes = self.pipe.wishes();
-        wishes.volume = volume;
-        if let Some(answer) = &mut wishes.answer {
-            answer(Ask::Volume(volume));
+        if let Some(answer) = &mut *self.pipe.answer() {
+            answer();
         }
     }
 
@@ -382,12 +340,9 @@ impl Sink {
         self.0.id
     }
 
-    /// From now on, `answer` gets what the plugin wants, on its threads. The volume comes
-    /// first.
-    pub fn attach(&self, mut answer: impl FnMut(Ask) + Send + 'static) {
-        let mut wishes = self.0.wishes();
-        answer(Ask::Volume(wishes.volume));
-        wishes.answer = Some(Box::new(answer));
+    /// From now on, `answer` is called whenever the plugin wants a keyframe, on its threads.
+    pub fn attach(&self, answer: impl FnMut() + Send + 'static) {
+        *self.0.answer() = Some(Box::new(answer));
     }
 
     pub fn send(&self, received: Received) {
@@ -400,7 +355,7 @@ impl Sink {
 impl Drop for Sink {
     fn drop(&mut self) {
         self.0.over.store(true, Relaxed);
-        let answer = self.0.wishes().answer.take();
+        let answer = self.0.answer().take();
         drop(answer);
         self.send(Received::Ended);
     }

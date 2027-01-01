@@ -5,17 +5,15 @@ pub mod channels;
 pub mod device;
 #[cfg(feature = "aec")]
 mod echo;
-pub mod flow;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use device::{Line, Open};
-use flow::Error;
-use rtrb::{Consumer, Producer};
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param};
+use device::{Line, Open, Outlet};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param};
 use sleep_plugin::ui::Part;
 use sleep_plugin::{Client, Plugin};
+use sleep_plugin_kit::flow::{Error, Inlet, fade};
 use sleep_plugin_kit::soft_clip;
 
 sleep_plugin::export!(|client| {
@@ -64,24 +62,20 @@ pub const NODES: &[Kind] = &[
         inputs: &[],
         outputs: MONO,
         params: &[device(|| lock(&NAMES)[0].clone()), VOLUME],
+        recorded: false,
         create: |_, _| Ok(Box::new(Sound::new("Микрофон", device::input))),
     },
     Kind {
         id: "speakers",
         name: "Динамики",
         about: "То, что слышите вы. У каждых своё устройство: например, голоса в наушники, а стримы в колонки",
-        inputs: &["моно", "Л", "П"],
+        inputs: MONO_OR_STEREO,
         outputs: &[],
         params: &[device(|| lock(&NAMES)[1].clone()), VOLUME],
+        recorded: false,
         create: |_, _| Ok(Box::new(Sound::new("Динамики", device::output))),
     },
 ];
-
-/// Changes the volume within this block, as a jump would click.
-pub fn fade(samples: &mut [f32], from: f32, to: f32) {
-    let step = (to - from) / samples.len() as f32;
-    samples.iter_mut().enumerate().for_each(|(i, s)| *s *= from + step * (i + 1) as f32);
-}
 
 /// A node with a device.
 struct Sound<R> {
@@ -92,8 +86,6 @@ struct Sound<R> {
     /// What the user wants, and what it is now.
     volume: f32,
     now: f32,
-    /// Waits until there is enough to go on without a gap.
-    dry: bool,
     #[cfg(feature = "aec")]
     echo: echo::Canceller,
 }
@@ -107,7 +99,6 @@ impl<R: Send + 'static> Sound<R> {
             choice: 0.0,
             volume: 1.0,
             now: 0.0,
-            dry: true,
             #[cfg(feature = "aec")]
             echo: Default::default(),
         }
@@ -134,24 +125,16 @@ fn told(name: &'static str, error: Option<Error>) {
     }
 }
 
-impl Node for Sound<Consumer<f32>> {
+impl Node for Sound<Inlet> {
     fn configure(&mut self, values: &[f32]) {
         self.set(values);
     }
 
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         let Some(link) = self.line.as_mut().and_then(Line::get) else { return Ok(()) };
-        let waiting = link.ring.slots();
-        let need = link.flow.next(waiting).map_err(|e| e.to_string())?;
-        self.dry = waiting < if self.dry { link.flow.target } else { need };
-        if self.dry {
-            return Ok(());
-        }
-        // The client was stalled: what is old would only be a delay.
-        let old = if waiting > 4 * link.flow.target { waiting - link.flow.target } else { 0 };
-        let input: Vec<_> = std::iter::from_fn(|| link.ring.pop().ok()).take(old + need).skip(old).collect();
+        let Some(sound) = link.take().map_err(|e| e.to_string())? else { return Ok(()) };
         let out = &mut block.outputs[0];
-        out.copy_from_slice(&link.flow.process(&input).map_err(|e| e.to_string())?);
+        out.copy_from_slice(&sound);
         #[cfg(feature = "aec")]
         self.echo.clean(out);
         fade(out, std::mem::replace(&mut self.now, self.volume), self.volume);
@@ -159,7 +142,7 @@ impl Node for Sound<Consumer<f32>> {
     }
 }
 
-impl Node for Sound<Producer<f32>> {
+impl Node for Sound<Outlet> {
     fn configure(&mut self, values: &[f32]) {
         self.set(values);
     }

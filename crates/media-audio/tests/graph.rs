@@ -4,6 +4,8 @@ mod common;
 
 use common::*;
 use sleep_media_audio::graph::{Graph, MAX_EXITS, MICROPHONE, PEOPLE, ROOM, SPEAKERS, STREAMS, Wire};
+use sleep_media_audio::{ON_REQUEST, ONLY_SPEECH};
+use sleep_plugin::sound::{Kind, MONO, Ports, STEREO};
 
 /// Without those that go straight through.
 fn wires(graph: &Graph) -> Vec<String> {
@@ -78,7 +80,7 @@ fn impossible_wires_are_refused() {
     for circle in ["clarity:0 > rn_noise:0", "rn_noise:0 > rn_noise:0"] {
         assert!(g.connect(wire(circle)).unwrap_err().contains("по кругу"));
     }
-    for wrong in ["in:1 > out:0", "in:0 > out:1", "in:0 > mixer:2", "in:0 > nothing:0", "speakers:0 > out:0"] {
+    for wrong in ["in:1 > out:0", "in:0 > out:3", "in:0 > mixer:2", "in:0 > nothing:0", "speakers:0 > out:0"] {
         assert!(g.connect(wire(wrong)).is_err(), "{wrong}");
     }
     assert!(g.connect(wire("in:0 > mixer:1")).is_ok());
@@ -119,4 +121,41 @@ fn settings_from_before_there_were_such_nodes_still_work() {
     g.remove(STREAMS);
     g.complete();
     assert!(!g.reaches(STREAMS, SPEAKERS));
+}
+
+/// The kind of a node that brings sound, in stereo or not.
+fn source(id: &'static str, outputs: Ports, recorded: bool) -> Kind {
+    Kind { id, outputs, recorded, name: "", about: "", inputs: &[], params: &[], create: |_, _| Err("".into()) }
+}
+
+#[test]
+fn what_a_plugin_brings_is_wired_up_once() {
+    install();
+    let mut g = Graph::plain();
+    g.introduce(&source(BEEPER, MONO, false));
+    assert_eq!(wires(&g), ["beeper:0 > out-2:0", "beeper:0 > speakers:0"]);
+    let values = |g: &Graph, id: &str| [ONLY_SPEECH, ON_REQUEST].map(|switch| g.slot(id).unwrap().is_set(&switch));
+    assert_eq!((values(&g, ROOM), values(&g, "out-2")), ([true, false], [false, false]));
+    // The user hears a recording anyway.
+    g.introduce(&source("film", STEREO, true));
+    assert!(wires(&g).ends_with(&["film:0 > out-3:1".into(), "film:1 > out-3:2".into()]) && wires(&g).len() == 4);
+    assert_eq!(values(&g, "out-3"), [false, true]);
+    // Whoever does not want that is not asked again.
+    g.remove(BEEPER);
+    let before = g.clone();
+    g.introduce(&source(BEEPER, MONO, false));
+    g.introduce(&source("film", STEREO, true));
+    g.introduce(&source(MICROPHONE, MONO, false));
+    assert_eq!(g, before);
+}
+
+#[test]
+fn an_exit_is_called_after_what_it_brings() {
+    install();
+    let mut g = Graph::plain();
+    g.introduce(&source(BEEPER, MONO, false));
+    assert_eq!([g.note(ROOM), g.note("out-2")], ["", "Пищалка"]);
+    // With the voice, it is the voice.
+    g.connect(wire("in:0 > out-2:0")).unwrap();
+    assert_eq!(g.note("out-2"), "");
 }

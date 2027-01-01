@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use openh264_plugin::{Encoder, Frame};
-use sleep_media_audio::StreamEncoder;
 use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
 use sleep_plugin::events::Listener;
 use sleep_plugin::ui::{self, Picture};
@@ -45,10 +44,16 @@ async fn main() -> Result<()> {
 
     let address = tokio::net::lookup_host(server).await?.next().context("unknown host")?;
     let (peer, offer, own_voice) = Peer::connect(address)?;
-    let spec = |name: &str, codec, on_request| TrackSpec { name: name.into(), codec, on_request, note: "bot".into() };
-    let always = spec("out", Codec::Opus, false);
+    // What has no note is a voice.
+    let spec = |name: &str, codec, note: &str| TrackSpec {
+        name: name.into(),
+        codec,
+        on_request: !note.is_empty(),
+        note: note.into(),
+    };
+    let always = spec("out", Codec::Opus, "");
     let in_offer: BTreeMap<_, _> = [(own_voice.to_string(), always.clone())].into();
-    let streams = [(PICTURE, Codec::H264), (SOUND, Codec::Opus)].map(|(name, codec)| spec(name, codec, true));
+    let streams = [(PICTURE, Codec::H264), (SOUND, Codec::Opus)].map(|(name, codec)| spec(name, codec, "bot"));
     let (tx, commands) = unbounded_channel();
     let (event_tx, mut events) = unbounded_channel();
     tokio::spawn(peer.run(commands, event_tx));
@@ -152,7 +157,8 @@ async fn main() -> Result<()> {
 
 /// The client numbers its streams, and that is the name of their tracks.
 const PICTURE: &str = "1";
-const SOUND: &str = "2";
+/// That of an exit is its node.
+const SOUND: &str = "out-2";
 
 /// One of our own tracks.
 type Lane = Arc<OnceLock<Mid>>;
@@ -198,7 +204,7 @@ fn hum(peer: &UnboundedSender<PeerCommand>, hz: f64, mid: Mid) -> Result<()> {
 
 /// The sound of the test picture: a quiet tone that wanders from left to right.
 fn play(peer: &UnboundedSender<PeerCommand>, lane: &Lane) -> Result<()> {
-    let mut encoder = StreamEncoder::new()?;
+    let mut encoder = opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio)?;
     let start = Instant::now();
     for n in 0u64.. {
         let samples: Vec<f32> = (n * 960..(n + 1) * 960)
@@ -208,13 +214,10 @@ fn play(peer: &UnboundedSender<PeerCommand>, lane: &Lane) -> Result<()> {
                 [tone * (1.0 - right), tone * right]
             })
             .collect();
-        let mut sent = Ok(());
-        encoder.push(&samples, Instant::now(), |time, data| {
-            if let Some(mid) = lane.get() {
-                sent = peer.send(PeerCommand::Send(*mid, Rtc::Opus, EncodedFrame { time, data }));
-            }
-        });
-        if sent.is_err() {
+        let data = encoder.encode_vec_float(&samples, 1275)?.into();
+        if let Some(mid) = lane.get()
+            && peer.send(PeerCommand::Send(*mid, Rtc::Opus, EncodedFrame { time: n * 960, data })).is_err()
+        {
             return Ok(());
         }
         sleep_until(start + Duration::from_millis(20 * (n + 1)));

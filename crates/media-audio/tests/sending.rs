@@ -36,27 +36,30 @@ fn a_voice_without_a_wire_is_not_sent() {
 }
 
 #[test]
-fn muting_ends_sounds() {
-    let mut studio = Studio::new(always(chain(MIC, [beeper(30.0)])));
-    studio.message(BEEPER, "440-100");
-    studio.devices.record(&[0.0; 10 * CHUNK]);
-    assert_eq!(studio.packets().len(), 5);
-    studio.change(|s| s.muted = true);
-    studio.devices.record(&[0.0; 10 * CHUNK]);
-    // Nor does it go on afterwards, or start while nobody would hear it.
-    studio.message(BEEPER, "440-100");
-    studio.change(|s| s.muted = false);
-    studio.devices.record(&[0.0; 80 * CHUNK]);
-    // The first packets still have the last moment of before.
-    let heard = decoded(&studio.packets());
-    assert!(heard.iter().skip(3 * FRAME).all(|s| s.abs() < 0.01));
+fn muting_silences_the_microphone_only() {
+    let mut graph = Graph::plain();
+    let (second, pad) = (graph.add(ROOM), graph.add(BEEPER));
+    graph.connect(Wire::between(&pad, &second)).unwrap();
+    let mut studio = Studio::new(Settings { muted: true, ..always(graph) });
+    beep("440-9999");
+    let [own, beeps] = levels(&mut studio, [ROOM, &second], &tone(300.0, 0.3, 100 * CHUNK));
+    assert!(own == 0.0 && (beeps - 0.354).abs() < 0.05, "{own} and {beeps}");
+}
+
+#[test]
+fn silence_is_not_sent() {
+    let mut studio = Studio::new(always(Graph::plain()));
+    studio.devices.record(&[0.1; 10 * CHUNK]);
+    studio.devices.record(&[0.0; 100 * CHUNK]);
+    // With a tail, so that the end is not guessed.
+    assert_eq!(studio.packets().len(), 5 + 15);
 }
 
 #[test]
 fn a_source_is_heard_where_it_is_wired_to() {
     let mut studio = Studio::new(always(chain(MIC, [beeper(50.0)])));
     let level = |studio: &mut Studio| {
-        studio.message(BEEPER, "440-9999");
+        beep("440-9999");
         studio.packets();
         studio.devices.record(&[0.0; 100 * CHUNK]);
         let packets = studio.packets();
@@ -117,7 +120,7 @@ fn every_exit_sends_what_is_wired_to_it() {
     let mut studio = Studio::new(always(graph));
     let exits = [ROOM, &second];
     let voice = tone(300.0, 0.3, 100 * CHUNK);
-    studio.message(BEEPER, "440-9999");
+    beep("440-9999");
     let [own, beeps] = levels(&mut studio, exits, &voice);
     assert!((own - 0.212).abs() < 0.03 && (beeps - 0.354).abs() < 0.05, "{own} and {beeps}");
     // Both together, if the user wants that.
