@@ -1,13 +1,10 @@
-//! Every node the user can wire up: built-in ones and those of
-//! loaded plugins.
+//! Every node the user can wire up. All of them come from plugins.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, RwLock};
 
-use sleep_plugin::sound::{Control, Kind, MAX_PORTS, MONO, Node, Param, Source};
-
-use crate::nodes::{Clarity, RnNoise};
+use sleep_plugin::sound::{Control, Kind, MAX_PORTS, Node, Source};
 
 /// Parameter values by id. Missing ones take their defaults; a switch is 0 or 1.
 pub type Values = BTreeMap<String, f32>;
@@ -17,7 +14,7 @@ type Create = dyn Fn(&'static Kind, Source) -> Result<Box<dyn Node>, String> + S
 pub struct Extension {
     kind: &'static Kind,
     /// Folder name of the plugin it came from.
-    pub plugin: Option<&'static str>,
+    pub plugin: &'static str,
     create: Arc<Create>,
 }
 
@@ -29,44 +26,9 @@ impl Deref for Extension {
     }
 }
 
-pub const RNNOISE: &str = "rn_noise";
-pub const CLARITY: &str = "clarity";
-static BUILT_IN: &[Kind] = &[
-    Kind {
-        id: RNNOISE,
-        name: "RNNoise",
-        about: "Лёгкое подавление шума, задержка 10 мс",
-        inputs: MONO,
-        outputs: MONO,
-        params: &[],
-        recorded: false,
-        create: |_, _| Ok(Box::new(RnNoise::new())),
-    },
-    Kind {
-        id: CLARITY,
-        name: "Разборчивость",
-        about: "Убирает гул и бубнёж, подчёркивает согласные",
-        inputs: MONO,
-        outputs: MONO,
-        params: &[Param {
-            id: "strength",
-            name: "Сила",
-            initial: 50.0,
-            control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
-        }],
-        recorded: false,
-        create: |_, _| Ok(Box::new(Clarity::new())),
-    },
-];
+/// They stay loaded until the client exits.
+static ALL: RwLock<Vec<&'static Extension>> = RwLock::new(vec![]);
 
-/// Those of plugins stay loaded until the client exits.
-static ALL: LazyLock<RwLock<Vec<&'static Extension>>> = LazyLock::new(|| {
-    let create: Arc<Create> = Arc::new(|kind, source| (kind.create)("".as_ref(), source));
-    let new = |kind| &*Box::leak(Box::new(Extension { kind, plugin: None, create: create.clone() }));
-    RwLock::new(BUILT_IN.iter().map(new).collect())
-});
-
-/// Built-in extensions, then those of plugins.
 pub fn extensions() -> Vec<&'static Extension> {
     ALL.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -103,11 +65,11 @@ pub fn add_nodes(
     for kind in kinds {
         check(kind)?;
         match all.iter().chain(&new).find(|e| e.id == kind.id) {
-            Some(known) if known.plugin == Some(plugin) => continue,
+            Some(known) if known.plugin == plugin => continue,
             Some(_) => return Err(format!("id «{}» уже занят", kind.id)),
             None => {}
         }
-        new.push(Box::leak(Box::new(Extension { kind, plugin: Some(plugin), create: create.clone() })));
+        new.push(Box::leak(Box::new(Extension { kind, plugin, create: create.clone() })));
     }
     all.extend(new);
     Ok(())

@@ -35,6 +35,26 @@ pub struct State {
     pub streaming: bool,
     /// The plugin's own nodes that the user has added, now or before.
     pub nodes: Vec<Node>,
+    /// Between all nodes of the user.
+    pub wires: Vec<Wire>,
+    /// The user looks at the nodes and wires, which are [`Region::Graph`](crate::ui::Region::Graph).
+    pub graph: bool,
+}
+
+/// From an output to an input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wire {
+    pub from: Port,
+    pub to: Port,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Port {
+    /// Its id in the graph: that of its [kind](crate::sound::Kind::id), and a number if there
+    /// are more.
+    pub node: String,
+    /// From 0.
+    pub number: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

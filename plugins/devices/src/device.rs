@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
+use crate::flow::{Error, Flow, Inlet};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Stream};
 use rtrb::{Producer, RingBuffer};
 use rubato::FixedAsync;
 use sleep_plugin::sound::{SAMPLE_RATE, chosen};
-use sleep_plugin_kit::flow::{Error, Flow, Inlet};
 
 use crate::channels::{Downmix, spread};
 

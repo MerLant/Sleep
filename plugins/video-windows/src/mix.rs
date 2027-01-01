@@ -1,6 +1,6 @@
 //! Puts together what several processes play.
 
-use sleep_plugin_kit::soft_clip;
+use sleep_video_audio::soft_clip;
 
 /// What one source has brought and is not mixed yet.
 #[derive(Default)]

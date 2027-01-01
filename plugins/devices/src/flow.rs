@@ -67,11 +67,6 @@ impl Inlet {
         Ok(Self { ring, flow: Flow::new(rate, SAMPLE_RATE, FixedAsync::Output, channels, block)?, dry: true })
     }
 
-    /// Nothing will come any more.
-    pub fn is_over(&self) -> bool {
-        self.ring.is_abandoned()
-    }
-
     /// The next 10 ms, channels in turn. `None` if there is not enough.
     pub fn take(&mut self) -> Result<Option<Vec<f32>>, Error> {
         let waiting = self.ring.slots();

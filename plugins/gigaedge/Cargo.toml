@@ -78,7 +78,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 libloading.workspace = true
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+nnnoiseless.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Globalization"] }

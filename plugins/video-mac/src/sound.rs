@@ -16,7 +16,8 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType,
 };
 use sleep_plugin::sound::SAMPLE_RATE;
-use sleep_plugin_kit::programs::{App, Listen, Sink};
+use sleep_plugin_kit::programs::{App, Listen};
+use sleep_video_audio::Sink;
 
 use crate::capture::{Capture, Windows, content};
 

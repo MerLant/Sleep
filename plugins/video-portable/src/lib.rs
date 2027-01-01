@@ -15,10 +15,9 @@ use sleep_plugin_kit::programs::Sound;
 
 #[cfg(target_os = "linux")]
 const SOUND: Option<Sound> = Some(Sound {
-    node: &sleep_plugin_kit::programs::node("portable_sound"),
+    node: &sleep_video_audio::node("portable_sound"),
     apps: sound::apps,
-    within: |_| vec![],
-    start: sound::start,
+    listen: |failed| sleep_video_audio::Sources { within: |_| vec![], start: sound::start }.listen(failed),
 });
 #[cfg(not(target_os = "linux"))]
 const SOUND: Option<Sound> = None;

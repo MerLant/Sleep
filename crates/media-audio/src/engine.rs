@@ -1,15 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use sleep_plugin::sound::{Packet, Source};
+use sleep_plugin::events::Events;
+use sleep_plugin::sound::{self, Packet, Source, Work};
 
 use crate::AudioError;
 use crate::graph::{Graph, Track};
-use crate::meter::{Meter, Meters};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{Health, Pipeline};
 
 /// Everything happens once in this time.
 const TICK: Duration = Duration::from_millis(10);
@@ -27,8 +27,8 @@ pub struct Settings {
     /// The microphone brings nothing. Whatever else the user sends goes on.
     pub muted: bool,
     pub deafened: bool,
-    /// Somebody looks at the nodes: [`AudioEvent::Meters`] are wanted.
-    pub metered: bool,
+    /// They get to know what the nodes do.
+    pub watchers: Vec<Events<Arc<Work>>>,
     pub check: Option<Check>,
 }
 
@@ -59,8 +59,8 @@ pub enum AudioEvent {
     Speaking { source: Option<i64>, speaking: bool },
     /// A node stopped working; the signal now passes it by.
     NodeError(String),
-    /// Ten times a second for every [`Track`], if they are [wanted](Settings::metered).
-    Meters(Meters),
+    /// How all nodes are that run for anybody, whenever that changes.
+    Nodes(BTreeMap<Arc<str>, Health>),
 }
 
 enum Control {
@@ -212,8 +212,7 @@ struct Worker {
     voices: HashMap<u64, Voice>,
     /// Whose voice is heard now.
     speaking: HashSet<Option<i64>>,
-    /// While somebody looks at the nodes.
-    meters: Option<[Meter; 3]>,
+    nodes: BTreeMap<Arc<str>, Health>,
 }
 
 impl Worker {
@@ -223,7 +222,7 @@ impl Worker {
             emit,
             voices: [(OWN, Voice::new(None, String::new()))].into(),
             speaking: HashSet::new(),
-            meters: None,
+            nodes: BTreeMap::new(),
         };
         new.control(Control::Settings(settings));
         new
@@ -250,7 +249,6 @@ impl Worker {
         match control {
             Control::Settings(mut new) => {
                 new.graph.check_wires();
-                self.measure(&new);
                 self.settings = new;
                 self.voices.values_mut().for_each(|v| self.settings.configure(v));
             }
@@ -268,22 +266,14 @@ impl Worker {
         }
     }
 
-    /// Delays are kept until the node, or its settings, change.
-    fn measure(&mut self, new: &Settings) {
-        let old = &self.settings.graph;
-        match &mut self.meters {
-            Some(meters) if new.metered => {
-                for slot in new.graph.nodes.iter().filter(|s| old.slot(&s.id) != Some(s)) {
-                    meters.iter_mut().for_each(|m| m.forget(&slot.id));
-                }
-            }
-            _ => self.meters = new.metered.then(|| Track::ALL.map(Meter::new)),
-        }
-    }
-
     /// The next 10 ms of everything.
     fn tick(&mut self) {
-        self.voices.values_mut().for_each(|v| v.tick(&self.settings, &mut self.emit));
+        self.settings.watchers.retain(Events::is_heard);
+        let watched = !self.settings.watchers.is_empty();
+        for voice in self.voices.values_mut() {
+            voice.pipeline.ran = watched.then(Vec::new);
+            voice.tick(&self.settings, &mut self.emit);
+        }
         // Whoever has several exits speaks as long as one of them is heard.
         let heard = self.voices.values().filter(|v| v.quiet < Voice::PAUSE && v.pipeline.track != Track::Streams);
         let speaking: HashSet<_> = heard.map(|v| v.person).collect();
@@ -291,14 +281,27 @@ impl Worker {
             (self.emit)(AudioEvent::Speaking { source: *source, speaking: speaking.contains(source) });
         }
         self.speaking = speaking;
-        if let Some(mut meters) = self.meters.take() {
-            for meter in &mut meters {
-                let track = meter.track;
-                let pipelines = self.voices.iter_mut().map(|(id, v)| (*id, &mut v.pipeline));
-                let meters = meter.tick(pipelines.filter(|(_, p)| p.track == track));
-                meters.into_iter().for_each(|m| (self.emit)(AudioEvent::Meters(m)));
-            }
-            self.meters = Some(meters);
+        self.tell_health();
+        if watched {
+            let voices = self.voices.iter_mut().filter_map(|(id, v)| {
+                let nodes = v.pipeline.ran.take().filter(|nodes| !nodes.is_empty())?;
+                Some(sound::Voice { id: *id, source: v.pipeline.source, speaks: v.note.is_empty(), nodes })
+            });
+            let work = Arc::new(Work { voices: voices.collect() });
+            self.settings.watchers.iter().for_each(|w| w.send(work.clone()));
+        }
+    }
+
+    /// Of a node that runs for several people, the worst counts.
+    fn tell_health(&mut self) {
+        let mut nodes = BTreeMap::new();
+        for (id, health) in self.voices.values().flat_map(|v| v.pipeline.health()) {
+            let worst = nodes.entry(id.clone()).or_insert(health);
+            *worst = health.max(*worst);
+        }
+        if nodes != self.nodes {
+            self.nodes.clone_from(&nodes);
+            (self.emit)(AudioEvent::Nodes(nodes));
         }
     }
 }

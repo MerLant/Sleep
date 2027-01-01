@@ -87,7 +87,7 @@ impl Settings {
     /// The extension with this id, if its plugin is loaded and may run.
     pub fn usable(&self, kind: &str) -> Option<&'static Extension> {
         let allowed = |folder: &str| self.plugins.iter().any(|p| p == folder);
-        Extension::find(kind).filter(|e| e.plugin.is_none_or(allowed))
+        Extension::find(kind).filter(|e| allowed(e.plugin))
     }
 
     /// What the engine runs: nodes of plugins that are not allowed are off.

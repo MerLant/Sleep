@@ -1,4 +1,4 @@
-use sleep_desktop::figures::{fullness, number};
+use sleep_plugin_meter::figures::{fullness, number};
 
 #[test]
 fn numbers_are_short() {

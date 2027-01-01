@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use opus::{Channels, Decoder};
-use sleep_media_audio::graph::{Graph, MICROPHONE, ONLY_SPEECH, Port, ROOM, SPEAKERS, Slot, Track, Wire};
-use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Meters, Player, Settings, add_nodes};
+use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, SPEAKERS, Slot, Track, VOICE, Wire};
+use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Player, Settings, add_nodes};
 use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param, Source};
 
 /// 20 ms: one packet.
@@ -180,7 +180,18 @@ const PLAIN: Kind = Kind {
     create: |_, _| Err("никак".into()),
 };
 
+struct Gain;
+impl Node for Gain {
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        for sample in block.through() {
+            *sample *= 0.5;
+        }
+        Ok(())
+    }
+}
 static NODES: &[Kind] = &[
+    Kind { id: "gain", params: &[percent("strength", 100.0)], create: |_, _| Ok(Box::new(Gain)), ..PLAIN },
+    Kind { id: "half", create: |_, _| Ok(Box::new(Gain)), ..PLAIN },
     Kind { id: MICROPHONE, inputs: &[], create: |_, _| Ok(Box::new(Microphone)), ..PLAIN },
     Kind { id: SPEAKERS, inputs: MONO_OR_STEREO, outputs: &[], create: |_, _| Ok(Box::new(Speakers)), ..PLAIN },
     Kind {
@@ -243,7 +254,7 @@ pub fn wire(text: &str) -> Wire {
 /// beside it.
 pub fn chain(track: Track, nodes: impl IntoIterator<Item = Slot>) -> Graph {
     let end = if track == MIC { ROOM } else { SPEAKERS };
-    let mut new = Graph::plain();
+    let mut new = Graph::default();
     for slot in nodes {
         let id = slot.id.clone();
         let brings = slot.extension().is_some_and(|e| e.inputs.is_empty());
@@ -304,10 +315,10 @@ pub struct Studio {
     pub players: HashMap<i64, Player>,
 }
 
-/// Everything is sent, speech or not.
+/// Use stereo for all exits.
 pub fn always(mut graph: Graph) -> Settings {
     for exit in graph.nodes.iter_mut().filter(|s| s.kind() == ROOM) {
-        exit.values.insert(ONLY_SPEECH.into(), 0.0);
+        exit.values.insert(VOICE.into(), 0.0);
     }
     Settings { graph, ..Settings::default() }
 }
@@ -326,16 +337,6 @@ impl Studio {
         change(&mut self.settings);
         self.engine.apply(self.settings.clone());
         self.devices.wait();
-    }
-
-    /// Of the next 100 ms on the user's side, in silence.
-    pub fn meters(&mut self) -> Meters {
-        (0..10).for_each(|_| self.devices.record(&SILENCE));
-        let meters = self.events().into_iter().rev().find_map(|e| match e {
-            AudioEvent::Meters(meters) if meters.track == MIC => Some(meters),
-            _ => None,
-        });
-        meters.expect("meters ten times a second")
     }
 
     pub fn events(&self) -> Vec<AudioEvent> {
@@ -424,7 +425,7 @@ pub fn pitch(rate: u32, samples: &[f32]) -> f32 {
 
 /// A tone as somebody else would send it.
 pub fn spoken(hz: f32, level: f32, packets: usize) -> Vec<Packet> {
-    let mut sender = Studio::new(always(Graph::plain()));
+    let mut sender = Studio::new(always(Graph::default()));
     sender.devices.record(&tone(hz, level, packets * FRAME));
     let sent = sender.packets();
     assert_eq!(sent.len(), packets);

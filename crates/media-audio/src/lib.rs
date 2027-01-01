@@ -1,25 +1,18 @@
-//! Runs nodes. Where sound comes from and where it goes is up to them, too: the microphone, the
-//! speakers and both ends of the room are those of plugins. The nodes are the user's choice, see [`extensions`], and wired up as they like, all in
-//! one [`graph`]; everything that is received has its own.
+//! Runs nodes, and knows nothing of sound itself: all nodes are those of plugins, see
+//! [`extensions`], also the microphone, the speakers and both ends of the room. The user wires them
+//! up as they like, all in one [`graph`]; everything that is received has its own.
 //!
 //! All processing happens on one worker thread, once every 10 ms.
 
-pub mod delay;
 mod engine;
 mod extension;
 pub mod graph;
-mod meter;
-mod nodes;
 mod pipeline;
-mod readings;
 
-pub use delay::Delay;
 pub use engine::{AudioEngine, AudioEvent, Check, Manual, Player, Settings};
-pub use extension::{CLARITY, Extension, RNNOISE, Values, add_nodes, extensions};
+pub use extension::{Extension, Values, add_nodes, extensions};
 pub use graph::Track;
-pub use meter::{Meters, NodeMeter, Timing};
 pub use pipeline::Health;
-pub use readings::{Lag, Readings, Way};
 pub use sleep_plugin::sound::{Control, MONO, Param};
 
 /// Everything here is at 48 kHz.

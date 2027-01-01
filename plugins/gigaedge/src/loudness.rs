@@ -2,7 +2,26 @@
 
 use sleep_plugin::sound::Samples;
 
-use crate::filter::Biquad;
+#[derive(Clone)]
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    state: [f64; 2],
+}
+
+impl Biquad {
+    /// `a` without its leading 1.
+    const fn new(b: [f64; 3], a: [f64; 2]) -> Self {
+        Self { b, a, state: [0.0; 2] }
+    }
+
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.state[0];
+        self.state[0] = self.b[1] * x - self.a[0] * y + self.state[1];
+        self.state[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
 
 /// Weighs the sound by how well the ear hears it.
 pub struct Weighting([Biquad; 2]);

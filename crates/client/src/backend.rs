@@ -2,6 +2,8 @@
 //! [`Order`]s, and the program passes what comes back through the client; neither side ever
 //! waits.
 
+use sleep_plugin::{events::Events, sound::Work};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,7 +12,7 @@ use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::{AudioEngine, AudioEvent, Check, Meters, Settings};
+use sleep_media_audio::{AudioEngine, AudioEvent, Check, Health, Settings};
 use sleep_media_core::PeerEvent;
 use sleep_plugin::stream::{Feed, Sink};
 use sleep_plugin::ui;
@@ -55,11 +57,8 @@ pub enum Command {
         muted: bool,
         deafened: bool,
     },
-    /// Whether the user looks at the nodes, and whether they listen to themself.
-    Look {
-        metered: bool,
-        check: Option<Check>,
-    },
+    /// Whether the user listens to themself.
+    Check(Option<Check>),
 }
 
 /// All that the backend does, for the client only.
@@ -82,6 +81,8 @@ pub(crate) enum Order {
     /// All that the server sends us of what is on request.
     Subscribe(Vec<Track>),
     Sound(Box<Settings>),
+    /// A plugin wants to know what the nodes do.
+    Watch(Events<Arc<Work>>),
 }
 
 pub enum Update {
@@ -108,8 +109,8 @@ pub enum Update {
     PluginUi(&'static str, ui::Action),
     Invite(String),
     Notice(String),
-    /// Of the nodes, while the user looks at them.
-    Meters(Meters),
+    /// How the nodes are that run.
+    Nodes(BTreeMap<Arc<str>, Health>),
 }
 
 /// Something has happened. [`Client::update`](crate::Client::update) makes an [`Update`] of
@@ -292,7 +293,7 @@ struct Actor {
     storage: Arc<dyn Storage>,
     muted: bool,
     deafened: bool,
-    metered: bool,
+    watchers: Vec<Events<Arc<Work>>>,
     check: Option<Check>,
     /// Runs in a room, and for the check.
     audio: Option<Arc<AudioEngine>>,
@@ -319,7 +320,7 @@ impl Actor {
             storage,
             muted: false,
             deafened: false,
-            metered: false,
+            watchers: vec![],
             check: None,
             audio: None,
             updates,
@@ -407,6 +408,11 @@ impl Actor {
                 }
             }
             Order::Subscribe(tracks) => self.to_server(ClientCommand::VoiceSubscribe { tracks }),
+            Order::Watch(watcher) => {
+                self.watchers.retain(Events::is_heard);
+                self.watchers.push(watcher);
+                self.apply_audio();
+            }
             Order::Sound(sound) => {
                 self.sound = *sound;
                 self.apply_audio();
@@ -457,8 +463,8 @@ impl Actor {
                 self.apply_audio();
                 self.announce();
             }
-            Command::Look { metered, check } => {
-                (self.metered, self.check) = (metered, check);
+            Command::Check(check) => {
+                self.check = check;
                 self.apply_audio();
                 self.announce();
             }
@@ -714,7 +720,7 @@ impl Actor {
         Settings {
             muted: self.muted || self.deafened,
             deafened: self.deafened,
-            metered: self.metered,
+            watchers: self.watchers.clone(),
             check: self.check,
             ..self.sound.clone()
         }
@@ -723,7 +729,7 @@ impl Actor {
     fn apply_audio(&mut self) {
         if self.voice.is_none() && self.check.is_none() {
             self.audio = None;
-            return;
+            return self.update(Update::Nodes(BTreeMap::new()));
         }
         let settings = self.audio_settings();
         if self.voice.as_mut().is_some_and(|v| v.set_exits(&settings.graph)) {
@@ -752,7 +758,7 @@ impl Actor {
                 }
             }
             AudioEvent::NodeError(e) => self.notice(format!("Отключилось: {e}")),
-            AudioEvent::Meters(meters) => self.update(Update::Meters(meters)),
+            AudioEvent::Nodes(nodes) => self.update(Update::Nodes(nodes)),
         }
     }
 

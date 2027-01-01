@@ -7353,10 +7353,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sleep-dsp"
-version = "0.1.0"
-
-[[package]]
 name = "sleep-graph"
 version = "0.1.0"
 dependencies = [
@@ -7367,10 +7363,8 @@ dependencies = [
 name = "sleep-media-audio"
 version = "0.1.0"
 dependencies = [
- "nnnoiseless",
  "opus",
  "serde",
- "sleep-dsp",
  "sleep-graph",
  "sleep-plugin",
  "sleep-plugin-channel",
@@ -7429,6 +7423,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sleep-plugin-clarity"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
+]
+
+[[package]]
 name = "sleep-plugin-devices"
 version = "0.1.0"
 dependencies = [
@@ -7440,7 +7441,6 @@ dependencies = [
  "sleep-media-core",
  "sleep-plugin",
  "sleep-plugin-channel",
- "sleep-plugin-kit",
  "tracing",
  "webrtc-audio-processing",
 ]
@@ -7450,8 +7450,8 @@ name = "sleep-plugin-gigaedge"
 version = "0.1.0"
 dependencies = [
  "libloading",
+ "nnnoiseless",
  "sleep-plugin",
- "sleep-plugin-kit",
  "windows 0.62.2",
 ]
 
@@ -7469,9 +7469,6 @@ dependencies = [
 name = "sleep-plugin-kit"
 version = "0.1.0"
 dependencies = [
- "rtrb",
- "rubato",
- "sleep-dsp",
  "sleep-plugin",
 ]
 
@@ -7479,8 +7476,15 @@ dependencies = [
 name = "sleep-plugin-level"
 version = "0.1.0"
 dependencies = [
+ "nnnoiseless",
  "sleep-plugin",
- "sleep-plugin-kit",
+]
+
+[[package]]
+name = "sleep-plugin-meter"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
 ]
 
 [[package]]
@@ -7492,6 +7496,14 @@ dependencies = [
  "sleep-plugin",
  "toml 1.2.3+spec-1.1.0",
  "zip",
+]
+
+[[package]]
+name = "sleep-plugin-rnnoise"
+version = "0.1.0"
+dependencies = [
+ "nnnoiseless",
+ "sleep-plugin",
 ]
 
 [[package]]
@@ -7534,6 +7546,7 @@ dependencies = [
  "openh264",
  "sleep-plugin",
  "sleep-plugin-kit",
+ "sleep-video-audio",
 ]
 
 [[package]]
@@ -7545,6 +7558,7 @@ dependencies = [
  "pipewire",
  "sleep-plugin",
  "sleep-plugin-kit",
+ "sleep-video-audio",
 ]
 
 [[package]]
@@ -7554,6 +7568,7 @@ dependencies = [
  "openh264",
  "sleep-plugin",
  "sleep-plugin-kit",
+ "sleep-video-audio",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]
@@ -7644,6 +7659,16 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui-component",
+]
+
+[[package]]
+name = "sleep-video-audio"
+version = "0.1.0"
+dependencies = [
+ "rtrb",
+ "rubato",
+ "sleep-plugin",
+ "sleep-plugin-kit",
 ]
 
 [[package]]

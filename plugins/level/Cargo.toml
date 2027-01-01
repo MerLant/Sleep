@@ -15,4 +15,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+nnnoiseless.workspace = true

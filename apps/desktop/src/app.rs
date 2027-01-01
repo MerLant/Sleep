@@ -310,7 +310,7 @@ impl AppView {
             Update::PluginUi(plugin, action) => self.ui_action(plugin, action, cx),
             Update::Invite(code) => self.session.invite = Some(code),
             Update::Notice(text) => self.notify(text, cx),
-            Update::Meters(meters) => self.nodes.metered(meters),
+            Update::Nodes(nodes) => self.nodes.health = nodes,
             // All there is to it has been done by the client.
             Update::Online(_)
             | Update::VoiceConnected

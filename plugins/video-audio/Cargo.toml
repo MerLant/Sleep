@@ -1,0 +1,12 @@
+[package]
+name = "sleep-video-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rtrb.workspace = true
+rubato.workspace = true
+sleep-plugin.workspace = true
+sleep-plugin-kit.workspace = true

@@ -4,10 +4,13 @@
 //!
 //! The client's own nodes implement [`Node`], too.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::Client;
+use crate::events::{Events, Listener};
 
 /// What a plugin can ask for: see [`Client::sound`].
 pub struct Sound<'a>(pub(crate) &'a Client);
@@ -15,6 +18,7 @@ pub struct Sound<'a>(pub(crate) &'a Client);
 pub enum Action {
     Offer(&'static [Kind]),
     Configure { node: String, param: String, value: f32 },
+    Watch(Events<Arc<Work>>),
 }
 
 impl Sound<'_> {
@@ -28,6 +32,50 @@ impl Sound<'_> {
     pub fn configure(&self, node: impl Into<String>, param: impl Into<String>, value: f32) {
         self.0.ask(Action::Configure { node: node.into(), param: param.into(), value });
     }
+
+    /// Tells what all nodes do, those of other plugins as well, every 10 ms while there is sound
+    /// and until the [`Watching`] is dropped. All sound is copied for that, so do it only while it
+    /// is of use. `tell` runs on the audio thread and must not block.
+    pub fn watch(&self, mut tell: impl FnMut(Arc<Work>) + Send + 'static) -> Watching {
+        // This is compiled into the plugin, and only there its panics can be caught.
+        let listener = Listener::new(move |work| drop(catch_unwind(AssertUnwindSafe(|| tell(work)))));
+        self.0.ask(Action::Watch(listener.events()));
+        Watching(listener)
+    }
+}
+
+/// See [`Sound::watch`].
+#[must_use]
+pub struct Watching(#[allow(dead_code)] Listener<Arc<Work>>);
+
+/// What all nodes have done with 10 ms of sound.
+#[derive(Debug)]
+pub struct Work {
+    /// Those who cannot be heard at the moment are missing.
+    pub voices: Vec<Voice>,
+}
+
+/// One that is heard, with [nodes](Node) of its own.
+#[derive(Debug)]
+pub struct Voice {
+    /// The same as long as it is there, and unlike all others.
+    pub id: u64,
+    pub source: Source,
+    /// Otherwise it is something else that this person sends.
+    pub speaks: bool,
+    /// In the order in which they ran. Those that load or have failed are missing: they let the
+    /// sound pass by.
+    pub nodes: Vec<Ran>,
+}
+
+/// What a node has done.
+#[derive(Debug)]
+pub struct Ran {
+    /// Its id in the graph, as in [`Wire`](crate::state::Wire).
+    pub node: Arc<str>,
+    pub took: Duration,
+    pub inputs: Vec<Samples>,
+    pub outputs: Vec<Samples>,
 }
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -54,8 +102,6 @@ pub struct Block<'a> {
     pub inputs: &'a [Samples],
     /// As many as [`Kind::outputs`]. Silent until the node writes to them.
     pub outputs: &'a mut [Samples],
-    /// Probability that somebody speaks, 0 to 1.
-    pub speech: f32,
     /// How loud the user wants the [`Source`] to be, as a factor; 0 if they do not want to
     /// hear it at all. Only for nodes that play it: nobody else has to care.
     pub volume: f32,

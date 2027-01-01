@@ -2,12 +2,12 @@
 //! been measured into words.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Hsla, SharedString, div, px, relative};
+use gpui::{AnyElement, Hsla, SharedString, div};
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::switch::Switch;
-use sleep_media_audio::graph::{EDGES, Graph, MICROPHONE, Port, ROOM, SPEAKERS, Slot, Wire};
-use sleep_media_audio::{Check, Delay, Health, Lag, Track, extensions};
+use sleep_media_audio::graph::{EDGES, Graph, MICROPHONE, Port, ROOM, Slot, Wire};
+use sleep_media_audio::{Check, Health, extensions};
 use sleep_node_editor::{Card, Kind, Node, NodeEditor};
 use sleep_plugin::ui::{self, Region};
 use sleep_ui::{color, section};
@@ -15,7 +15,6 @@ use sleep_ui::{color, section};
 use super::{AppView, Cx};
 use crate::app::plugin_ui::Owner;
 use crate::app::view::act;
-use crate::figures::{fullness, number};
 
 /// Of a node whose plugin is missing, those that are in use.
 fn shown_ports(graph: &Graph, slot: &Slot) -> (u32, u32) {
@@ -33,25 +32,6 @@ fn port_names(known: &[&'static str], count: u32) -> Vec<SharedString> {
     (0..count as usize).map(|n| known.get(n).copied().unwrap_or("?").into()).collect()
 }
 
-fn delay_text(delay: Delay) -> String {
-    match delay {
-        Delay::Measuring => "ждём речь…".into(),
-        Delay::Ms(ms) if ms < 1.0 => "без задержки".into(),
-        Delay::Ms(ms) => format!("задержка {} мс", ms.round()),
-        Delay::Unknown => "задержку не измерить".into(),
-    }
-}
-
-fn level(peak: f32) -> impl IntoElement {
-    let tone = if peak > 0.99 { color::danger() } else { color::voice() };
-    div()
-        .flex_1()
-        .h(px(3.0))
-        .rounded_full()
-        .bg(color::line())
-        .child(div().h_full().rounded_full().bg(tone).w(relative(fullness(peak))))
-}
-
 fn hint(text: impl Into<SharedString>, tone: Hsla) -> gpui::Div {
     div().text_xs().text_color(tone).child(text.into())
 }
@@ -61,8 +41,9 @@ impl AppView {
         let about = "Потяните за точку на карточке, чтобы провести провод, или перетащите карточку на провод. \
                      Голоса не смешиваются: каждого обрабатывает своя копия нод";
         let changed = cx.listener(|this, change, _, cx| this.change_nodes(change, cx));
+        let [before, after] = self.around(&Region::Graph, cx);
         let editor = NodeEditor::new("nodes", &self.nodes.sheet, changed)
-            .cards(self.cards())
+            .cards(self.cards(cx))
             .wires(self.client.settings().sound.wires.iter().cloned())
             .kinds(self.kinds());
         div()
@@ -71,8 +52,9 @@ impl AppView {
             .gap_2()
             .child(section("Путь звука"))
             .child(self.check_row(cx))
+            .children(before)
             .child(editor)
-            .child(self.totals())
+            .children(after)
             .children(self.selected_node(cx))
             .child(hint(about, color::muted()))
     }
@@ -120,11 +102,11 @@ impl AppView {
         kinds.map(|e| Kind { id: e.id.into(), name: e.name.into(), about: e.about.into() })
     }
 
-    fn cards(&self) -> Vec<Card> {
-        self.client.settings().sound.nodes.iter().filter(|s| s.on).map(|slot| self.card(slot)).collect()
+    fn cards(&self, cx: &mut Cx) -> Vec<Card> {
+        self.client.settings().sound.nodes.iter().filter(|s| s.on).map(|slot| self.card(slot, cx)).collect()
     }
 
-    fn card(&self, slot: &Slot) -> Card {
+    fn card(&self, slot: &Slot, cx: &mut Cx) -> Card {
         let extension = self.client.settings().usable(slot.kind());
         let graph = &self.client.settings().sound;
         let (inputs, outputs) = shown_ports(graph, slot);
@@ -143,11 +125,11 @@ impl AppView {
             title: format!("{}{number}", extension.map_or(slot.kind(), |e| e.name)).into(),
             faded: extension.is_none(),
             selected: self.nodes.selected.as_ref() == Some(&slot.id),
-            body: self.node_body(&slot.id),
+            body: self.node_body(&slot.id, cx),
         }
     }
 
-    fn node_body(&self, id: &str) -> Vec<AnyElement> {
+    fn node_body(&self, id: &str, cx: &mut Cx) -> Vec<AnyElement> {
         let text = |text: &str, tone| vec![hint(text.to_owned(), tone).into_any_element()];
         let graph = &self.client.settings().sound;
         if !graph.slot(id).is_some_and(|s| self.client.settings().usable(s.kind()).is_some()) {
@@ -156,54 +138,11 @@ impl AppView {
         if !graph.wires.iter().any(|w| w.touches(id)) {
             return text("Не подключено. Перетащите на провод", color::moon());
         }
-        let Some(meter) = self.nodes.readings.node(id) else { return vec![] };
-        match meter.health {
-            Health::Loading => return text("Загружается…", color::muted()),
-            Health::Failed => return text("Отключилось из-за ошибки, звук проходит мимо", color::danger()),
-            Health::Running => {}
+        match self.nodes.health.get(id) {
+            Some(Health::Loading) => text("Загружается…", color::muted()),
+            Some(Health::Failed) => text("Отключилось из-за ошибки, звук проходит мимо", color::danger()),
+            _ => self.around(&Region::Card(id.into()), cx).into_iter().flatten().collect(),
         }
-        let timing = format!("{} мс, пик {}", number(meter.timing.mean), number(meter.timing.peak));
-        // Of the 10 ms that all nodes have together.
-        let tone = if meter.timing.peak > 5.0 { color::danger() } else { color::muted() };
-        let levels = div().flex().gap_1().pt_1().child(level(meter.input)).child(level(meter.output));
-        let delay = meter.delay.map(|d| hint(delay_text(d), color::muted()).truncate().into_any_element());
-        std::iter::once(hint(timing, tone).truncate().into_any_element())
-            .chain(delay)
-            .chain([levels.into_any_element()])
-            .collect()
-    }
-
-    fn totals(&self) -> AnyElement {
-        let graph = self.client.settings().running();
-        let mut lines = vec![];
-        for (track, name, end) in
-            [(Track::Microphone, "Ваш голос", ROOM), (Track::People, "Голоса собеседников", SPEAKERS)]
-        {
-            let Some(way) = self.nodes.readings.way(&graph, track, end) else { continue };
-            let late = match way.lag {
-                Lag::Known { longest, .. } => format!("задержка {} мс", longest.round()),
-                Lag::Unknown => "задержка пока не известна".into(),
-                Lag::Nowhere => "никуда не подключено".into(),
-            };
-            let text = format!(
-                "{name}: обработка {} мс из 10, пик {}, из них поиск речи {} · {late}",
-                number(way.total.mean),
-                number(way.total.peak),
-                number(way.detector.mean),
-            );
-            lines.push(hint(text, color::muted()));
-            if let Lag::Known { shortest, longest } = way.lag
-                && longest - shortest > 1.0
-            {
-                let apart = (longest - shortest).round();
-                let text = format!("{name}: разные пути расходятся на {apart} мс, может звучать гулко");
-                lines.push(hint(text, color::moon()));
-            }
-        }
-        if lines.is_empty() {
-            lines.push(hint("Цифры появятся в комнате или когда вы начнёте проверку", color::muted()));
-        }
-        div().flex().flex_col().gap_1().children(lines).into_any_element()
     }
 
     /// The settings of the chosen node, and what its plugin draws there.

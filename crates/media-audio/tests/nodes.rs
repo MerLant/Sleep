@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use sleep_media_audio::graph::{Graph, Slot};
-use sleep_media_audio::{AudioEvent, CLARITY, Health, RNNOISE, Settings};
+use sleep_media_audio::{AudioEvent, Health, Settings};
 use sleep_plugin::sound::CHUNK;
 
 fn voice() -> Vec<f32> {
@@ -52,28 +52,17 @@ fn a_listener_hears_its_place_and_changes_nothing() {
 
 #[test]
 fn what_is_off_or_unknown_lets_through() {
-    for id in ["gone", RNNOISE, MIXER] {
+    for id in ["gone", "half", MIXER] {
         let off = Slot { on: false, ..slot(id) };
         assert_eq!(Studio::new(always(chain(MIC, [off]))).through(&voice()), voice(), "{id}");
     }
     let mut studio = Studio::new(always(chain(MIC, [slot("gone")])));
     assert_eq!(studio.through(&voice()), voice());
-    studio.change(|s| s.graph = chain(MIC, [slot("gone"), slot(RNNOISE)]));
+    studio.change(|s| s.graph = chain(MIC, [slot("gone"), slot("half")]));
     assert_ne!(studio.through(&voice()), voice());
     // Without a wire to it, the end is silent.
-    studio.change(|s| s.graph = Graph { wires: vec![], nodes: vec![slot(RNNOISE)] });
+    studio.change(|s| s.graph = Graph { wires: vec![], nodes: vec![slot("half")] });
     assert_eq!(peak(&studio.through(&voice())), 0.0);
-}
-
-#[test]
-fn clarity_removes_rumble_and_lifts_consonants() {
-    let clarity = Slot { values: [("strength".into(), 100.0)].into(), ..slot(CLARITY) };
-    let mut studio = Studio::new(always(chain(MIC, [clarity])));
-    for (hz, expected) in [(30.0, -17.0), (300.0, -4.0), (3500.0, 5.0)] {
-        let out = studio.through(&tone(hz, 0.1, 50 * CHUNK));
-        let gain = 20.0 * (peak(&out[45 * CHUNK..]) / 0.1).log10();
-        assert!((gain - expected).abs() < 1.0, "{hz} Hz: {gain} dB");
-    }
 }
 
 /// With a beeper of this level that the user hears, too.
@@ -105,7 +94,7 @@ fn changes_do_not_interrupt_a_clip() {
     let mut heard = vec![];
     for n in 0..40 {
         if n == 10 {
-            studio.change(|s| s.graph = audible(10.0, [slot(CLARITY), slot(RNNOISE)]));
+            studio.change(|s| s.graph = audible(10.0, [slot("gain"), slot("half")]));
         }
         studio.devices.record(&SILENCE);
         heard.extend(studio.play_mono());
@@ -115,17 +104,17 @@ fn changes_do_not_interrupt_a_clip() {
 }
 
 /// How often it has failed since, and how it is now.
-fn look(studio: &mut Studio, id: &str) -> (usize, Health) {
+fn look(studio: &mut Studio, id: &str) -> (usize, Option<Health>) {
     studio.devices.record(&[0.0; 10 * CHUNK]);
     let (mut errors, mut health) = (0, None);
     for event in studio.events() {
         match event {
             AudioEvent::NodeError(_) => errors += 1,
-            AudioEvent::Meters(m) if m.track == MIC => health = m.nodes.iter().find(|n| &*n.id == id).map(|n| n.health),
+            AudioEvent::Nodes(nodes) => health = nodes.get(id).copied(),
             _ => {}
         }
     }
-    (errors, health.expect("it is measured"))
+    (errors, health)
 }
 
 #[test]
@@ -133,23 +122,24 @@ fn a_failed_node_reports_once_and_is_passed_by() {
     let (start, wait) = mpsc::channel();
     *SLOW_MAY_START.lock().unwrap() = Some(wait);
     for id in [BROKEN, REFUSED, SLOW] {
-        let mut studio = Studio::new(Settings { metered: true, ..always(chain(MIC, [slot(id)])) });
+        let mut studio = Studio::new(always(chain(MIC, [slot(id)])));
         if id == SLOW {
             // Nobody waits for it.
             assert_eq!(studio.through(&voice()), voice());
-            assert_eq!(look(&mut studio, id), (0, Health::Loading));
+            assert_eq!(look(&mut studio, id), (0, Some(Health::Loading)));
             start.send(()).unwrap();
         }
         let mut errors = 0;
         for _ in 0..1000 {
             let (new, health) = look(&mut studio, id);
             errors += new;
-            if health == Health::Failed {
+            if health == Some(Health::Failed) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(studio.through(&voice()), voice(), "{id}");
-        assert_eq!((errors, look(&mut studio, id)), (1, (0, Health::Failed)), "{id}");
+        assert_eq!(errors, 1, "{id}");
+        assert_eq!(look(&mut studio, id).0, 0);
     }
 }

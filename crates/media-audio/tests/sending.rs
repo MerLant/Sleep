@@ -3,13 +3,13 @@
 mod common;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, ONLY_SPEECH, PEOPLE, ROOM, SPEAKERS, Wire};
+use sleep_media_audio::graph::{Graph, MICROPHONE, PEOPLE, ROOM, SPEAKERS, VOICE, Wire};
 use sleep_media_audio::{Check, Settings};
 use sleep_plugin::sound::CHUNK;
 
 #[test]
 fn a_voice_is_sent_in_packets() {
-    let mut studio = Studio::new(always(Graph::plain()));
+    let mut studio = Studio::new(always(Graph::default()));
     studio.devices.record(&tone(440.0, 0.3, 100 * FRAME));
     let voice = studio.packets();
     assert!(voice.iter().map(|(time, _)| time - voice[0].0).eq((0..100).map(|n| n * FRAME as u64)));
@@ -19,13 +19,12 @@ fn a_voice_is_sent_in_packets() {
 
 #[test]
 fn muting_stops_packets_but_not_the_clock() {
-    let mut studio = Studio::new(always(Graph::plain()));
+    let mut studio = Studio::new(always(Graph::default()));
     studio.devices.record(&[0.1; FRAME]);
     let begin = studio.packets()[0].0;
     studio.change(|s| s.muted = true);
     studio.devices.record(&[0.1; 20 * FRAME]);
-    // With a tail, so that the end is not guessed.
-    assert_eq!(studio.packets().len(), 15);
+    assert!(studio.packets().is_empty());
     studio.change(|s| s.muted = false);
     studio.devices.record(&[0.1; FRAME]);
     let voice = studio.packets();
@@ -36,12 +35,12 @@ fn muting_stops_packets_but_not_the_clock() {
 fn a_voice_without_a_wire_is_not_sent() {
     let mut studio = Studio::new(always(Graph { wires: vec![], nodes: vec![] }));
     studio.devices.record(&[0.1; 10 * CHUNK]);
-    assert!(studio.events().is_empty());
+    assert!(studio.events().iter().all(|e| matches!(e, sleep_media_audio::AudioEvent::Nodes(_))));
 }
 
 #[test]
 fn muting_silences_the_microphone_only() {
-    let mut graph = Graph::plain();
+    let mut graph = Graph::default();
     let (second, pad) = (graph.add(ROOM), graph.add(BEEPER));
     graph.connect(Wire::between(&pad, &second)).unwrap();
     let mut studio = Studio::new(Settings { muted: true, ..always(graph) });
@@ -52,11 +51,10 @@ fn muting_silences_the_microphone_only() {
 
 #[test]
 fn silence_is_not_sent() {
-    let mut studio = Studio::new(always(Graph::plain()));
+    let mut studio = Studio::new(always(Graph::default()));
     studio.devices.record(&[0.1; 10 * CHUNK]);
     studio.devices.record(&[0.0; 100 * CHUNK]);
-    // With a tail, so that the end is not guessed.
-    assert_eq!(studio.packets().len(), 5 + 15);
+    assert_eq!(studio.packets().len(), 5);
 }
 
 #[test]
@@ -80,8 +78,8 @@ fn a_check_is_heard_by_the_user_and_nobody_else() {
     let record = |as_other, hear| {
         let mut settings = always(chain(MIC, [beeper(50.0)]));
         settings.muted = true;
-        let clarity = settings.graph.add("clarity");
-        settings.graph.put_into(&clarity, &Wire::between(PEOPLE, SPEAKERS));
+        let gain = settings.graph.add("gain");
+        settings.graph.put_into(&gain, &Wire::between(PEOPLE, SPEAKERS));
         let mut studio = Studio::new(settings);
         studio.change(|s| (s.check, s.muted) = (Some(Check { as_other, hear }), false));
         let mut heard = vec![];
@@ -91,7 +89,7 @@ fn a_check_is_heard_by_the_user_and_nobody_else() {
             studio.change(|_| {});
             heard.extend(studio.play_mono());
         }
-        assert!(studio.events().is_empty());
+        assert!(studio.events().iter().all(|e| matches!(e, sleep_media_audio::AudioEvent::Nodes(_))));
         // It is over: the others hear the user again.
         studio.change(|s| s.check = None);
         studio.devices.record(&[0.1; 10 * CHUNK]);
@@ -117,7 +115,7 @@ fn levels(studio: &mut Studio, exits: [&str; 2], voice: &[f32]) -> [f32; 2] {
 
 #[test]
 fn every_exit_sends_what_is_wired_to_it() {
-    let mut graph = Graph::plain();
+    let mut graph = Graph::default();
     let (second, pad) = (graph.add(ROOM), graph.add(BEEPER));
     assert_eq!(pad, BEEPER);
     graph.connect(Wire::between(BEEPER, &second)).unwrap();
@@ -137,22 +135,22 @@ fn every_exit_sends_what_is_wired_to_it() {
 }
 
 #[test]
-fn only_speech_is_up_to_every_exit() {
-    let mut settings = always(Graph::plain());
+fn both_voice_and_stereo_send_non_speech() {
+    let mut settings = always(Graph::default());
     let second = settings.graph.add(ROOM);
     settings.graph.connect(Wire::between(MICROPHONE, &second)).unwrap();
     let mut studio = Studio::new(settings);
     // A tone is no speech.
     let voice = tone(3000.0, 0.01, 100 * CHUNK);
     let [always, speech] = levels(&mut studio, [ROOM, &second], &voice);
-    assert!(always > 0.0 && speech == 0.0, "{always} and {speech}");
-    studio.change(|s| _ = s.graph.slot_mut(&second).unwrap().values.insert(ONLY_SPEECH.into(), 0.0));
+    assert!(always > 0.0 && speech > 0.0, "{always} and {speech}");
+    studio.change(|s| _ = s.graph.slot_mut(&second).unwrap().values.insert(VOICE.into(), 0.0));
     assert!(levels(&mut studio, [ROOM, &second], &voice)[1] > 0.0);
 }
 
 #[test]
 fn nobody_is_sent_back() {
-    let mut graph = Graph::plain();
+    let mut graph = Graph::default();
     graph.connect(Wire::between(PEOPLE, ROOM)).unwrap();
     let mut studio = Studio::new(always(graph));
     for (time, data) in spoken(300.0, 0.3, 50) {

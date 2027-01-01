@@ -5,21 +5,15 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use sleep_plugin::sound::{Block, Node, Packet, Samples, Source};
+use sleep_plugin::sound::{Block, Node, Packet, Ran, Samples, Source};
 
 use crate::CHUNK;
-use crate::delay::{BINS, loudness};
 use crate::extension::Extension;
 use crate::graph::{self, Graph, Port, Track, Wire};
-use crate::nodes::RnNoise;
 
 type Created = Result<Box<dyn Node>, String>;
 
 const SILENCE: Samples = [0.0; CHUNK];
-
-pub fn peak(samples: &Samples) -> f32 {
-    samples.iter().fold(0.0, |peak, s| peak.max(s.abs()))
-}
 
 enum State {
     /// Nodes may be slow to create, so that happens on a thread of its own.
@@ -29,22 +23,12 @@ enum State {
     Failed(Option<String>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// From good to bad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Health {
-    Loading,
     Running,
+    Loading,
     Failed,
-}
-
-/// What a node did with the last block.
-#[derive(Clone, Copy, Default)]
-pub struct Probe {
-    pub took: Duration,
-    /// The loudest sample of all inputs, and of all outputs.
-    pub input: f32,
-    pub output: f32,
-    /// Loudness of the first input and the first output, to tell the delay from.
-    pub heard: [[f32; BINS]; 2],
 }
 
 struct Slot {
@@ -56,7 +40,6 @@ struct Slot {
     inputs: Vec<Vec<usize>>,
     /// Where the first of its outputs is.
     first: usize,
-    probe: Probe,
 }
 
 impl Slot {
@@ -64,15 +47,7 @@ impl Slot {
         let (tx, rx) = mpsc::channel();
         // If the thread does not start, `tx` is dropped, which is an error, too.
         let _ = std::thread::Builder::new().name("audio-node".into()).spawn(move || tx.send(extension.create(source)));
-        Self {
-            id: id.into(),
-            extension,
-            values,
-            state: State::Loading(rx),
-            inputs: vec![],
-            first: 0,
-            probe: Probe::default(),
-        }
+        Self { id: id.into(), extension, values, state: State::Loading(rx), inputs: vec![], first: 0 }
     }
 
     fn configure(&mut self, values: Vec<f32>) {
@@ -117,38 +92,20 @@ impl Slot {
 /// The nodes of one source, which are not shared with any other.
 pub struct Pipeline {
     pub track: Track,
-    source: Source,
-    /// Hears the source before any node can change it, and tells all of them
-    /// whether somebody speaks.
-    detector: RnNoise,
+    pub source: Source,
     /// In an order in which every node comes after those it hears. Only those that
     /// can be heard, or that listen.
     slots: Vec<Slot>,
     /// Every output of every node.
     sounds: Vec<Samples>,
-    /// Where the first outputs of the [source](Track::source) are.
-    source_at: Vec<usize>,
-    /// How likely the last block was speech.
-    pub speech: f32,
-    detected: Duration,
-    /// Has run since the probes were last taken.
-    ran: bool,
+    /// What the nodes do is added to this, if anybody wants to know.
+    pub ran: Option<Vec<Ran>>,
 }
 
 impl Pipeline {
     /// Without any nodes yet.
     pub fn new(track: Track, source: Source) -> Self {
-        Self {
-            track,
-            source,
-            detector: RnNoise::new(),
-            slots: vec![],
-            sounds: vec![],
-            source_at: vec![],
-            speech: 0.0,
-            detected: Duration::ZERO,
-            ran: false,
-        }
+        Self { track, source, slots: vec![], sounds: vec![], ran: None }
     }
 
     /// Nodes that stay keep their state, wherever they move.
@@ -183,8 +140,6 @@ impl Pipeline {
             slot.first = *first;
             self.slots.push(slot);
         }
-        let source = self.track.source();
-        self.source_at = self.slots.iter().filter(|s| s.extension.id == source).map(|s| s.first).collect();
         self.sounds.clear();
         self.sounds.resize(size, SILENCE);
     }
@@ -204,15 +159,8 @@ impl Pipeline {
         volume: f32,
         mut failed: impl FnMut(String),
     ) -> Vec<(Arc<str>, Packet)> {
-        // Sources come first, so they are heard before any other node changes that.
-        let (mut heard, mut sent) = (None, vec![]);
+        let mut sent = vec![];
         for slot in &mut self.slots {
-            let is_source = slot.extension.inputs.is_empty();
-            if !is_source && heard.is_none() {
-                let start = Instant::now();
-                self.speech = self.detector.run(&sum(&self.sounds, &self.source_at));
-                heard = Some(start.elapsed());
-            }
             // Nodes hear only those before them.
             let (before, own) = self.sounds.split_at_mut(slot.first);
             let inputs: Vec<_> = slot.inputs.iter().map(|from| sum(before, from)).collect();
@@ -220,11 +168,9 @@ impl Pipeline {
             outputs.fill(SILENCE);
             let is_ours = slot.extension.id == self.track.source();
             let mut packets = if is_ours { packets.to_vec() } else { vec![] };
-            let start = Instant::now();
-            let (outs, speech) = (&mut *outputs, self.speech);
-            let result =
-                slot.process(&mut Block { inputs: &inputs, outputs: outs, speech, volume, packets: &mut packets });
-            let took = start.elapsed();
+            let start = self.ran.as_ref().map(|_| Instant::now());
+            let result = slot.process(&mut Block { inputs: &inputs, outputs, volume, packets: &mut packets });
+            let took = start.map(|time| time.elapsed()).unwrap_or_default();
             if muted && is_ours {
                 outputs.fill(SILENCE);
             }
@@ -234,12 +180,10 @@ impl Pipeline {
             if let Some(e) = result {
                 failed(format!("{}: {e}", slot.extension.name));
             }
-            let loudest = |sounds: &[Samples]| sounds.iter().map(peak).fold(0.0, f32::max);
-            let heard = [inputs.first(), outputs.first()].map(|s| s.map_or([0.0; BINS], loudness));
-            slot.probe = Probe { took, input: loudest(&inputs), output: loudest(outputs), heard };
+            if let Some(ran) = self.ran.as_mut().filter(|_| matches!(slot.state, State::Ready(_))) {
+                ran.push(Ran { node: slot.id.clone(), took, inputs, outputs: outputs.to_vec() });
+            }
         }
-        self.detected = heard.unwrap_or_default();
-        self.ran = true;
         sent
     }
 
@@ -247,26 +191,15 @@ impl Pipeline {
         self.slots.iter().any(|s| matches!(s.state, State::Loading(_)))
     }
 
-    /// Whether it has run since this was asked last.
-    pub fn take_ran(&mut self) -> bool {
-        std::mem::take(&mut self.ran)
-    }
-
-    /// Of the last block, for every node that runs.
-    pub fn probes(&self) -> impl Iterator<Item = (&Arc<str>, &'static Extension, Health, &Probe)> {
+    pub fn health(&self) -> impl Iterator<Item = (&Arc<str>, Health)> {
         self.slots.iter().map(|slot| {
             let health = match slot.state {
                 State::Loading(_) => Health::Loading,
                 State::Ready(_) => Health::Running,
                 State::Failed(_) => Health::Failed,
             };
-            (&slot.id, slot.extension, health, &slot.probe)
+            (&slot.id, health)
         })
-    }
-
-    /// How long the search for speech took in the last block.
-    pub fn detected(&self) -> Duration {
-        self.detected
     }
 }
 

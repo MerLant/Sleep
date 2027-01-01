@@ -1,0 +1,17 @@
+[package]
+name = "sleep-plugin-meter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sleep]
+name = "Измерения"
+about = "Время обработки, уровни и задержка узлов"
+
+[lib]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sleep-plugin.workspace = true

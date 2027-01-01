@@ -18,11 +18,6 @@ use tracing::debug;
 const FRAME: usize = 2 * CHUNK;
 /// Longest Opus packet: 120 ms.
 const MAX_DECODED: usize = 5760;
-/// Probability from which on it is speech.
-const SPEECH: f32 = 0.6;
-/// An exit closes so many blocks late: 300 ms.
-const HOLD: u32 = 30;
-
 /// Linked into the client, so it has no symbol to be found by.
 pub const PLUGIN: Exports = Exports::new(|client| {
     client.sound().offer(NODES);
@@ -59,7 +54,7 @@ pub const NODES: &[Kind] = &[
         about: "Отдельный звук в канал: у остальных для него своя громкость",
         inputs: MONO_OR_STEREO,
         outputs: &[],
-        params: &[switch("only_speech", "Только речь", 1.0), switch("on_request", "Только зрителям", 0.0)],
+        params: &[switch("voice", "Голос", 1.0), switch("on_request", "Только зрителям", 0.0)],
         create: |_, _| Ok(Box::new(Outgoing::new())),
         ..PEOPLE
     },
@@ -67,21 +62,19 @@ pub const NODES: &[Kind] = &[
 
 /// Collects blocks until they fill a packet.
 struct Outgoing {
-    /// In mono while the user speaks. Otherwise in stereo, and while there is a sound.
-    only_speech: bool,
+    /// Encode in mono for voice or stereo for other sounds.
+    voice: bool,
     encoder: Result<Encoder, String>,
     /// Left and right in turn.
     frame: Vec<f32>,
     time: u64,
-    /// For so many blocks it still sends, so that word endings are not clipped.
-    open: u32,
     /// One of the collected blocks is to be sent.
     active: bool,
 }
 
 /// Transparent for speech in mono, or else for nearly everything in stereo.
-fn encoder(only_speech: bool) -> opus::Result<Encoder> {
-    let (application, signal, channels, bitrate) = match only_speech {
+fn encoder(voice: bool) -> opus::Result<Encoder> {
+    let (application, signal, channels, bitrate) = match voice {
         true => (Application::Voip, Signal::Voice, Channels::Mono, 48_000),
         false => (Application::Audio, Signal::Music, Channels::Stereo, 128_000),
     };
@@ -100,11 +93,10 @@ impl Outgoing {
         // An exit that is wired up again goes on where it was: its track is still the same.
         static START: LazyLock<Instant> = LazyLock::new(Instant::now);
         Self {
-            only_speech: false,
+            voice: false,
             encoder: Err("не настроен".into()),
             frame: vec![],
             time: START.elapsed().as_millis() as u64 * u64::from(SAMPLE_RATE / 1000),
-            open: 0,
             active: false,
         }
     }
@@ -112,19 +104,17 @@ impl Outgoing {
 
 impl Node for Outgoing {
     fn configure(&mut self, values: &[f32]) {
-        let only_speech = values[0] != 0.0;
-        if self.encoder.is_err() || self.only_speech != only_speech {
-            self.only_speech = only_speech;
-            self.encoder = encoder(only_speech).map_err(|e| e.to_string());
+        let voice = values[0] != 0.0;
+        if self.encoder.is_err() || self.voice != voice {
+            self.voice = voice;
+            self.encoder = encoder(voice).map_err(|e| e.to_string());
         }
     }
 
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         let [mono, left, right] = block.inputs else { return Err("нет входа".into()) };
         let sounds = block.inputs.as_flattened().iter().any(|s| *s != 0.0);
-        let wanted = sounds && (block.speech >= SPEECH || !self.only_speech);
-        self.open = if wanted { HOLD } else { self.open.saturating_sub(1) };
-        self.active |= self.open > 0;
+        self.active |= sounds;
         self.frame.extend((0..CHUNK).flat_map(|i| [left[i], right[i]].map(|s| mono[i] + s)));
         if self.frame.len() < 2 * FRAME {
             return Ok(());

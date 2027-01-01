@@ -6,6 +6,8 @@
 
 pub mod leveller;
 
+pub mod loudness;
+
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -243,10 +245,9 @@ impl Drop for Denoiser {
 
 /// Loudness normalisation followed by the library's limiter.
 ///
-/// The library has a loudness control too, but it is told of speech only by a detector of
-/// its own. That one costs up to 1 ms per block on Windows, while the client has
-/// searched for speech already. Without it, a quiet voice after a loud one stays quiet.
+/// Detect speech on the signal that actually reaches this node.
 struct Loudness {
+    detector: Box<nnnoiseless::DenoiseState<'static>>,
     leveller: Leveller,
     limiter: Limiter,
     output: VecDeque<f32>,
@@ -255,7 +256,12 @@ struct Loudness {
 impl Loudness {
     pub fn new(directory: &Path) -> Result<Self, String> {
         let limiter = Limiter::new(library(directory)?)?;
-        Ok(Self { leveller: Leveller::default(), limiter, output: VecDeque::new() })
+        Ok(Self {
+            detector: nnnoiseless::DenoiseState::new(),
+            leveller: Leveller::default(),
+            limiter,
+            output: VecDeque::new(),
+        })
     }
 }
 
@@ -266,7 +272,10 @@ impl Node for Loudness {
 
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         let mut samples = block.inputs[0];
-        self.leveller.run(&mut samples, block.speech);
+        // RNNoise expects 16-bit levels. Keep the original samples for the leveller.
+        let input = samples.map(|s| s * 32768.0);
+        let speech = self.detector.process_frame(&mut [0.0; CHUNK], &input);
+        self.leveller.run(&mut samples, speech);
         // SAFETY: the handle is alive, and the size matches the buffer.
         collect(&samples, &mut self.output, |data, len, out, out_len| unsafe {
             (self.limiter.process)(self.limiter.handle, data, len, out, out_len)

@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use opus::{Application, Channels, Decoder, Encoder};
-use sleep_media_audio::graph::{Graph, MICROPHONE, ONLY_SPEECH, ROOM, SPEAKERS};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS, VOICE};
 use sleep_media_audio::{AudioEngine, AudioEvent, SAMPLE_RATE, Settings, add_nodes};
 use sleep_media_core::PreciseTimers;
 use sleep_plugin::sound::chosen;
@@ -32,9 +32,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (plugin, nodes) in [("devices", NODES), ("channel", sleep_plugin_channel::NODES)] {
         add_nodes(plugin, nodes, |kind, source| (kind.create)("".as_ref(), source))?;
     }
-    let mut graph = Graph::plain();
-    let values =
-        [(ROOM, ONLY_SPEECH, 0.0), (MICROPHONE, "device", chosen(input)), (SPEAKERS, "device", chosen(output))];
+    let mut graph = Graph::default();
+    let values = [(ROOM, VOICE, 0.0), (MICROPHONE, "device", chosen(input)), (SPEAKERS, "device", chosen(output))];
     for (node, param, value) in values {
         graph.slot_mut(node).ok_or("no such node")?.values.insert(param.into(), value);
     }

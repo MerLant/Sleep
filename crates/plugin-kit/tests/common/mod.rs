@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{self, Block, CHUNK, Kind, Node, Source};
+use sleep_plugin::sound;
 use sleep_plugin::state::State;
 use sleep_plugin::stream::{self, Codec, Feed, Media, Needs, Sink};
 use sleep_plugin::ui::{self, Part, View, What};
@@ -83,24 +83,6 @@ impl Desk {
 
     pub fn ends(&self, feed: &Feed) -> bool {
         matches!(self.next(), Action::Stream(stream::Action::End(id)) if id == feed.id())
-    }
-}
-
-/// The plugin's node for the sound of programs.
-pub struct Heard(Box<dyn Node>);
-
-impl Heard {
-    pub fn new(kind: &Kind) -> Self {
-        Self((kind.create)("".as_ref(), Source::Microphone).unwrap())
-    }
-
-    /// The next 10 ms: left and right.
-    pub fn next(&mut self) -> [[f32; CHUNK]; 2] {
-        let mut outputs = [[0.0; CHUNK]; 2];
-        self.0
-            .process(&mut Block { inputs: &[], outputs: &mut outputs, speech: 0.0, volume: 1.0, packets: &mut vec![] })
-            .unwrap();
-        outputs
     }
 }
 

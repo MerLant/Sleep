@@ -107,7 +107,9 @@ impl Plugin for Paint {
             (Region::Chat, "Chat"),
             (Region::Field, "Field"),
             (Region::Settings, "Settings"),
-            (Region::Node("rn_noise".into()), "Node"),
+            (Region::Graph, "Graph"),
+            (Region::Node("in".into()), "Node"),
+            (Region::Card("in".into()), "Card"),
         ];
         parts.extend(regions.map(|(region, name)| Part::after(region, row([mark(name)]))));
         parts.extend(app.rooms.iter().map(|r| Part::after(Region::Room(r.id), row([mark("Room")]))));

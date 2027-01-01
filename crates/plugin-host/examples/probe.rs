@@ -131,13 +131,7 @@ fn main() -> Result<(), String> {
         let Some(node) = &mut node else { continue };
         while (heard.len() as u128) < start.elapsed().as_millis() * 96 {
             let mut outputs = [[0.0; CHUNK]; 2];
-            node.process(&mut Block {
-                inputs: &[],
-                outputs: &mut outputs,
-                speech: 0.0,
-                volume: 1.0,
-                packets: &mut vec![],
-            })?;
+            node.process(&mut Block { inputs: &[], outputs: &mut outputs, volume: 1.0, packets: &mut vec![] })?;
             heard.extend((0..CHUNK).flat_map(|i| outputs.map(|side| side[i])));
         }
     }

@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use common::*;
 use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, Track, Wire};
-use sleep_media_audio::{AudioEvent, CLARITY, Check, Player, Settings};
+use sleep_media_audio::{AudioEvent, Check, Player, Settings};
 use sleep_plugin::sound::{CHUNK, Source};
 
 fn plain() -> Settings {
-    Settings { graph: Graph::plain(), ..Settings::default() }
+    Settings { graph: Graph::default(), ..Settings::default() }
 }
 
 /// 20 ms.
@@ -147,7 +147,7 @@ fn who_is_deaf_or_has_removed_somebody_hears_nothing() {
     studio.remove(1);
     assert_eq!(peak(&play_frame(&mut studio)), 0.0);
     // Who checks themself is heard by themself all the same.
-    studio.change(|s| *s = Settings { deafened: true, ..always(Graph::plain()) });
+    studio.change(|s| *s = Settings { deafened: true, ..always(Graph::default()) });
     studio.change(|s| s.check = Some(Check { as_other: false, hear: true }));
     studio.devices.record(&[0.1; 10 * CHUNK]);
     assert!(peak(&play_frame(&mut studio)) > 0.05);
@@ -156,7 +156,7 @@ fn who_is_deaf_or_has_removed_somebody_hears_nothing() {
 #[test]
 fn everybody_goes_through_copies_of_the_nodes_they_reach() {
     const MARK: u32 = 2;
-    let mut graph = chain(MIC, [slot(CLARITY), listener(MARK)]);
+    let mut graph = chain(MIC, [slot("gain"), listener(MARK)]);
     graph.connect(wire("people:0 > listener:0")).unwrap();
     let mut studio = Studio::new(Settings { graph, ..Settings::default() });
     let levels = [(71, 0.1), (72, 0.2)];

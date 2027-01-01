@@ -15,7 +15,6 @@ cpal.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
 tracing.workspace = true
 webrtc-audio-processing = { workspace = true, optional = true }
 

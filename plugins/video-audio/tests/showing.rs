@@ -1,16 +1,20 @@
 //! From the capture to the room.
 
 mod common;
+#[path = "../../../crates/plugin-kit/tests/common/mod.rs"]
+mod desk;
+use common::Heard;
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use common::{Desk, Got, Heard, ROOM, WAIT, until};
+use desk::{Desk, Got, ROOM, WAIT, until};
 use sleep_plugin::stream::{Codec, Needs};
 use sleep_plugin_kit::capture::{Capture, Request, Sink, Start};
 use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
-use sleep_plugin_kit::programs::{Listen, Sound, Sounds, node};
+use sleep_plugin_kit::programs::{Listen, Sound, Sounds};
 use sleep_plugin_kit::showing::Showing;
+use sleep_video_audio::{Sources, node};
 
 fn request(source: &str) -> Request {
     let (source, options) = (source.into(), Default::default());
@@ -148,19 +152,24 @@ impl Drop for Running {
 const LOUD: Sound = Sound {
     node: &node("test"),
     apps: || Ok(vec![]),
-    within: |_| vec![],
-    start: |listen, sink| {
-        if listen == Listen::Everything {
-            return Err("нет доступа".into());
+    listen: |failed| {
+        Sources {
+            within: |_| vec![],
+            start: |listen, sink| {
+                if listen == Listen::Everything {
+                    return Err("нет доступа".into());
+                }
+                let (stop, stopped) = channel::<()>();
+                std::thread::spawn(move || {
+                    while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                        sink.samples(vec![0.1; 960]);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                });
+                Ok(Box::new(stop))
+            },
         }
-        let (stop, stopped) = channel::<()>();
-        std::thread::spawn(move || {
-            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
-                sink.samples(vec![0.1; 960]);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        });
-        Ok(Box::new(stop))
+        .listen(failed)
     },
 };
 

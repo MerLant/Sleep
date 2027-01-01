@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(windows)'.dependencies]
 sleep-plugin.workspace = true
 sleep-plugin-kit.workspace = true
+sleep-video-audio.workspace = true
 # `windows::core::implement` refers to it.
 windows-core.workspace = true
 windows = { workspace = true, features = [

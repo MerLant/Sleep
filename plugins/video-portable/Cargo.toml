@@ -21,3 +21,4 @@ sleep-plugin-kit.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true
+sleep-video-audio.workspace = true

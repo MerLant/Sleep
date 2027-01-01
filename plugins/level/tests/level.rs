@@ -1,36 +1,23 @@
-use std::path::PathBuf;
-use std::sync::mpsc;
+use sleep_plugin::sound::{CHUNK, Node};
+use sleep_plugin_level::Level;
 
-use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{self, Block, CHUNK, Node, Source};
-use sleep_plugin::{Action, Client};
-use sleep_plugin_level::SLEEP_PLUGIN;
-
-/// The node that the plugin offers, with a target in LUFS.
-fn level(target: f32) -> Box<dyn Node> {
-    let (tx, actions) = mpsc::channel();
-    let listener = Listener::new(move |a| drop(tx.send(a)));
-    (SLEEP_PLUGIN.exports.open)(Client::new(listener.events(), PathBuf::new(), PathBuf::new())).unwrap();
-    let Ok(Action::Sound(sound::Action::Offer([kind]))) = actions.try_recv() else { panic!("one node is offered") };
-    assert_eq!(kind.params.iter().map(|p| p.id).collect::<Vec<_>>(), ["target"]);
-    let mut node = (kind.create)(&PathBuf::new(), Source::Microphone).unwrap();
-    node.configure(&[target]);
-    node
+fn level(target: f32) -> Level {
+    let mut level = Level::default();
+    level.configure(&[target]);
+    level
 }
 
-/// Feeds a 997 Hz tone, 0 dB being full scale; returns the last level. A tone has 3 dB more
-/// at its peaks than in LUFS.
-fn tone(node: &mut Box<dyn Node>, level: f32, speech: f32, blocks: usize) -> f32 {
-    let mut last = 0.0;
+/// Feeds blocks of a 997 Hz tone of this level; returns the last level, in dB. A tone has
+/// 3 dB more at its peaks than in LUFS.
+fn tone(leveller: &mut Level, level: f32, speech: f32, blocks: usize) -> f32 {
+    let mut peak = 0.0;
     for b in 0..blocks {
         let turn = |n: usize| ((b * CHUNK + n) as f32 * 997.0 / 48_000.0).fract() * std::f32::consts::TAU;
-        let input = [std::array::from_fn(|n| turn(n).sin() * 10f32.powf(level / 20.0))];
-        let mut output = [[0.0; CHUNK]];
-        node.process(&mut Block { inputs: &input, outputs: &mut output, speech, volume: 1.0, packets: &mut vec![] })
-            .unwrap();
-        last = output[0].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let mut samples = std::array::from_fn(|n| turn(n).sin() * 10f32.powf(level / 20.0));
+        leveller.adjust(&mut samples, speech);
+        peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     }
-    20.0 * last.log10()
+    20.0 * peak.log10()
 }
 
 #[test]

@@ -84,9 +84,7 @@ impl Pad {
 
     fn hear(&mut self) -> Samples {
         let mut output = [SILENCE];
-        self.node
-            .process(&mut Block { inputs: &[], outputs: &mut output, speech: 0.0, volume: 1.0, packets: &mut vec![] })
-            .unwrap();
+        self.node.process(&mut Block { inputs: &[], outputs: &mut output, volume: 1.0, packets: &mut vec![] }).unwrap();
         output[0]
     }
 

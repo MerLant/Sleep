@@ -9,7 +9,7 @@ use sleep_plugin::stream::{Codec, FIRST_BITRATE, Needs, Outgoing};
 
 use crate::attempt;
 use crate::capture::{Capture, Request, Start};
-use crate::programs::{Listen, Listening, Sound, Sounds};
+use crate::programs::{Listen, Sound, Sounds};
 
 /// Shows what the user has chosen, until it is dropped. Never waits for a system that takes
 /// long to start or stop a capture. The user is told if something fails.
@@ -339,9 +339,9 @@ fn hear(line: &Arc<Line>, sound: Sound, wanted: &Receiver<Sounds>) {
             told.client.ui().notify(format!("Звук показа не передаётся ({what}): {e}"));
         }
     };
-    let mut listening = Listening::new(sound, on_failed);
+    let mut listening = (sound.listen)(Arc::new(on_failed));
     while let Ok(sounds) = wanted.recv() {
         // Only the last one counts, if the user was faster.
-        listening.set(&wanted.try_iter().last().unwrap_or(sounds));
+        listening(&wanted.try_iter().last().unwrap_or(sounds));
     }
 }

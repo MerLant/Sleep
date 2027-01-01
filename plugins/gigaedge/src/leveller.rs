@@ -1,9 +1,9 @@
-//! Loudness normalisation that is told of speech by the client.
+//! Loudness normalisation that is told of speech by the plugin.
 
 use std::collections::VecDeque;
 
+use crate::loudness::{Weighting, factor, lufs};
 use sleep_plugin::sound::{CHUNK, Samples};
-use sleep_plugin_kit::loudness::{Weighting, factor, lufs};
 
 /// Finds the gain that brings speech to the target.
 #[derive(Default)]

@@ -7,7 +7,7 @@ use gpui::ScrollHandle;
 #[cfg(debug_assertions)]
 use gpui::{point, px};
 use sleep_media_audio::graph::Wire;
-use sleep_media_audio::{Check, Meters, Readings};
+use sleep_media_audio::{Check, Health};
 use sleep_node_editor::Change;
 
 use super::{AppView, Center, Stage, Tab};
@@ -20,8 +20,9 @@ type Cx<'a> = gpui::Context<'a, AppView>;
 pub struct NodesPage {
     pub check: Option<Check>,
     /// What the engine has been told.
-    told: (bool, Option<Check>),
-    readings: Readings,
+    told: Option<Check>,
+    pub health: std::collections::BTreeMap<std::sync::Arc<str>, Health>,
+    pub visible: bool,
     /// Whose settings are open.
     selected: Option<String>,
     pub scroll: ScrollHandle,
@@ -40,28 +41,20 @@ impl NodesPage {
     pub fn offsets(&self) -> [ScrollHandle; 2] {
         [self.scroll.clone(), self.sheet.clone()]
     }
-
-    pub fn metered(&mut self, meters: Meters) {
-        // One that was on its way when the page was closed.
-        if self.told.0 {
-            self.readings.insert(meters);
-        }
-    }
 }
 
 impl AppView {
-    /// Meters cost a little, so they run only while somebody sees them. A check ends
-    /// with the page, or the user would stay unheard without knowing why.
+    /// Stop the check when the user leaves the page so others can hear them again.
     pub(super) fn look_at_nodes(&mut self) {
         let seen = self.stage == Stage::Main && self.center == Center::Settings && self.tab == Tab::Sound;
         if !seen {
             self.nodes.check = None;
-            self.nodes.readings.clear();
         }
-        let wanted = (seen, self.nodes.check);
+        self.nodes.visible = seen;
+        let wanted = self.nodes.check;
         if self.nodes.told != wanted {
             self.nodes.told = wanted;
-            self.client.send(Command::Look { metered: seen, check: self.nodes.check });
+            self.client.send(Command::Check(wanted));
         }
     }
 

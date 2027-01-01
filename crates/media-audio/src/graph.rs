@@ -11,7 +11,7 @@ use sleep_graph::{Node, Refusal};
 pub use sleep_graph::{Port, Wire};
 use sleep_plugin::sound::{Kind, MAX_PORTS};
 
-use crate::extension::{CLARITY, Extension, RNNOISE, Values};
+use crate::extension::{Extension, Values};
 
 pub const MICROPHONE: &str = "in";
 /// The voices of the others: what leaves the exits that their microphones get to.
@@ -20,8 +20,8 @@ pub const PEOPLE: &str = "people";
 pub const STREAMS: &str = "streams";
 /// An exit: a track of its own for the others.
 pub const ROOM: &str = "out";
-/// Of an exit: it sends only while the user speaks.
-pub const ONLY_SPEECH: &str = "only_speech";
+/// Of an exit: it is for a voice, which needs less than other sounds.
+pub const VOICE: &str = "voice";
 /// Of an exit: only those get it who watch what the user shows.
 pub const ON_REQUEST: &str = "on_request";
 pub const SPEAKERS: &str = "speakers";
@@ -86,26 +86,16 @@ pub struct Graph {
 }
 
 impl Default for Graph {
-    /// Light noise suppression for the user's own voice, and an equaliser for the others.
-    fn default() -> Self {
-        let mut new = Self::plain();
-        for (kind, from, to) in [(RNNOISE, MICROPHONE, ROOM), (CLARITY, PEOPLE, SPEAKERS)] {
-            let node = new.add(kind);
-            new.put_into(&node, &Wire::between(from, to));
-        }
-        new
-    }
-}
-
-impl Graph {
     /// Everything goes straight through.
-    pub fn plain() -> Self {
+    fn default() -> Self {
         let wires = [(MICROPHONE, ROOM), (PEOPLE, SPEAKERS)];
         let mut new = Self { wires: wires.map(|(from, to)| Wire::between(from, to)).into(), nodes: vec![] };
         new.complete();
         new
     }
+}
 
+impl Graph {
     /// The nodes of this kind that are in the graph.
     pub fn all(&self, kind: &str) -> impl Iterator<Item = &Slot> {
         self.nodes.iter().filter(move |s| s.on && s.kind() == kind)
@@ -219,7 +209,7 @@ impl Graph {
         let (node, exit) = (self.add(kind.id), self.add(ROOM));
         let mut ends = vec![exit.clone()];
         if let Some(slot) = self.slot_mut(&exit) {
-            let values = [(ONLY_SPEECH, 0.0), (ON_REQUEST, f32::from(kind.recorded))];
+            let values = [(VOICE, 0.0), (ON_REQUEST, f32::from(kind.recorded))];
             slot.values = values.map(|(switch, on)| (switch.to_owned(), on)).into();
         }
         if !kind.recorded {

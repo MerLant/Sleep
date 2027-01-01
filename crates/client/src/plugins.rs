@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use sleep_media_audio::Extension;
-use sleep_media_audio::graph::MAX_EXITS;
+use sleep_media_audio::graph::{MAX_EXITS, Port, Wire};
 use sleep_plugin::ui::View;
 use sleep_plugin::{Action, sound, state, stream};
 use sleep_plugin_host::host::{Event, Host};
@@ -26,6 +26,8 @@ pub struct Seen {
     pub page: Option<(&'static str, String)>,
     /// No page covers the stage.
     pub stage: bool,
+    /// The nodes and wires.
+    pub graph: bool,
 }
 
 struct Running {
@@ -59,6 +61,11 @@ fn streams(state: &VoiceState) -> Vec<state::Stream> {
     let mut streams: Vec<_> = state.tracks.iter().filter_map(stream).collect();
     streams.sort_by_key(|s| s.number);
     streams
+}
+
+fn wire(wire: &Wire) -> state::Wire {
+    let port = |port: &Port| state::Port { node: port.node.clone(), number: port.number };
+    state::Wire { from: port(&wire.from), to: port(&wire.to) }
 }
 
 /// Whether this user has this stream in the room we are in.
@@ -250,7 +257,7 @@ impl Client {
     }
 
     fn sound_action(&mut self, plugin: &'static Plugin, action: sound::Action) {
-        let own = |node: &str| Extension::find(node).is_some_and(|e| e.plugin == Some(&plugin.folder));
+        let own = |node: &str| Extension::find(node).is_some_and(|e| e.plugin == plugin.folder);
         match action {
             sound::Action::Offer(kinds) => {
                 let create = move |kind, source| nodes::create(plugin, kind, source);
@@ -270,6 +277,7 @@ impl Client {
                     all.iter().for_each(|id| self.set_value(id, &param, value));
                 }
             }
+            sound::Action::Watch(watcher) => self.backend.send(Order::Watch(watcher)),
         }
     }
 
@@ -303,7 +311,7 @@ impl Client {
         let mut nodes = vec![];
         let graph = &self.settings().sound;
         for slot in &graph.nodes {
-            let extension = self.settings().usable(slot.kind()).filter(|e| e.plugin == Some(folder));
+            let extension = self.settings().usable(slot.kind()).filter(|e| e.plugin == folder);
             let Some(extension) = extension else { continue };
             let ids = extension.params.iter().map(|p| p.id.to_owned());
             let values = ids.zip(extension.values(&slot.values)).collect();
@@ -364,6 +372,8 @@ impl Client {
             page: None,
             streaming: false,
             nodes: vec![],
+            wires: self.settings().sound.wires.iter().map(wire).collect(),
+            graph: seen.graph,
         }
     }
 }

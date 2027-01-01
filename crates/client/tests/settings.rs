@@ -21,9 +21,10 @@ fn rows(s: &Settings) -> [Vec<&str>; 2] {
 }
 
 #[test]
-fn new_users_get_the_usual_nodes() {
+fn new_users_get_direct_wires() {
     let s = parse("");
-    assert_eq!(rows(&s), [["rn_noise"], ["clarity"]]);
+    assert!(rows(&s).iter().all(Vec::is_empty));
+    assert!(s.sound.wires.contains(&Wire::between(graph::MICROPHONE, graph::ROOM)));
 }
 
 #[test]
@@ -65,7 +66,7 @@ fn wires_and_values_survive_saving() {
     let another = s.sound.add("clarity");
     let first = s.sound.wires.iter().find(|w| w.from.node == graph::MICROPHONE).unwrap().clone();
     s.sound.put_into(&another, &first);
-    s.sound.remove("rn_noise");
+
     s.sound.nodes[0].values.insert("volume".into(), 70.0);
     s.sound.disconnect(&Wire::between(graph::PEOPLE, graph::SPEAKERS));
     s.sound.add(graph::ROOM);

@@ -1,4 +1,4 @@
-use sleep_dsp::soft_clip;
+use sleep_plugin_devices::soft_clip;
 
 #[test]
 fn soft_clip_is_transparent_then_bounded() {

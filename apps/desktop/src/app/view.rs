@@ -39,8 +39,8 @@ const READABLE: f32 = 860.0;
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        self.prepare_plugins(window, cx);
         self.look_at_nodes();
+        self.prepare_plugins(window, cx);
         // Without a focus nobody hears the keys.
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);

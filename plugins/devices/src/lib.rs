@@ -5,17 +5,17 @@ pub mod channels;
 pub mod device;
 #[cfg(feature = "aec")]
 mod echo;
+pub mod flow;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::flow::{Error, Inlet, fade};
 use device::{Line, Open, Outlet};
 use sleep_plugin::export::Exports;
 use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param};
 use sleep_plugin::ui::Part;
 use sleep_plugin::{Client, Plugin};
-use sleep_plugin_kit::flow::{Error, Inlet, fade};
-use sleep_plugin_kit::soft_clip;
 
 /// Linked into the client, so it has no symbol to be found by.
 pub const PLUGIN: Exports = Exports::new(|client| {
@@ -170,4 +170,15 @@ impl Node for Sound<Outlet> {
         ready.into_iter().for_each(|s| _ = link.ring.push(soft_clip(s)));
         Ok(())
     }
+}
+
+/// Transparent below 0.8, then bends smoothly towards 1.0, so several loud
+/// sounds do not produce hard clipping.
+pub fn soft_clip(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let a = x.abs();
+    if a <= KNEE {
+        return x;
+    }
+    x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
 }

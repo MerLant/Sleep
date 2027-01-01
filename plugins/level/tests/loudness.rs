@@ -1,5 +1,5 @@
 use sleep_plugin::sound::CHUNK;
-use sleep_plugin_kit::loudness::{Weighting, factor, lufs};
+use sleep_plugin_level::loudness::{Weighting, factor, lufs};
 
 /// Loudness of three seconds of a tone at this peak level.
 fn tone(hz: f32, level: f32) -> f32 {

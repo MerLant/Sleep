@@ -62,8 +62,7 @@ fn a_library_is_loaded_and_its_panics_stay_inside() {
     let mut node = nodes::create(plugin, gain, Source::Microphone).unwrap();
     node.configure(&[6.0]);
     let mut output = [[0.0; CHUNK]];
-    let mut block =
-        Block { inputs: &[[0.1; CHUNK]], outputs: &mut output, speech: 0.0, volume: 1.0, packets: &mut vec![] };
+    let mut block = Block { inputs: &[[0.1; CHUNK]], outputs: &mut output, volume: 1.0, packets: &mut vec![] };
     node.process(&mut block).unwrap();
     assert!(block.outputs[0].iter().all(|s| (s - 0.19953).abs() < 1e-4));
 

@@ -146,8 +146,12 @@ pub enum Region {
     /// The field for a new message.
     Field,
     Settings,
-    /// The settings of a node.
+    /// The nodes and wires, in the settings.
+    Graph,
+    /// The settings of a node of this [kind](crate::sound::Kind::id).
     Node(String),
+    /// The card of the node with this id in the graph. There is room for three short lines.
+    Card(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

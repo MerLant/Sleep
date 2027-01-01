@@ -6,9 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-nnnoiseless.workspace = true
 sleep-graph.workspace = true
-sleep-dsp.workspace = true
 sleep-plugin.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -18,6 +18,7 @@ sleep-storage = { path = "crates/storage" }
 sleep-auth = { path = "crates/auth" }
 sleep-plugin = { path = "crates/plugin" }
 sleep-plugin-kit = { path = "crates/plugin-kit" }
+sleep-video-audio = { path = "plugins/video-audio" }
 sleep-plugin-channel = { path = "plugins/channel" }
 sleep-plugin-devices = { path = "plugins/devices" }
 sleep-plugin-host = { path = "crates/plugin-host" }
@@ -25,7 +26,6 @@ sleep-plugin-package = { path = "crates/plugin-package" }
 sleep-media-core = { path = "crates/media-core" }
 sleep-media-sfu = { path = "crates/media-sfu" }
 sleep-media-audio = { path = "crates/media-audio" }
-sleep-dsp = { path = "crates/dsp" }
 sleep-ui = { path = "crates/ui" }
 sleep-server = { path = "apps/server" }
 sleep-graph = { path = "crates/graph" }
