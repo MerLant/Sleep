@@ -11,7 +11,7 @@ use sleep_media_audio::{Check, Meters, Readings};
 use sleep_node_editor::Change;
 
 use super::{AppView, Center, Stage, Tab};
-use crate::backend::Command;
+use sleep_client::Command;
 
 type Cx<'a> = gpui::Context<'a, AppView>;
 
@@ -61,7 +61,7 @@ impl AppView {
         let wanted = (seen, self.nodes.check);
         if self.nodes.told != wanted {
             self.nodes.told = wanted;
-            self.backend.send(Command::Look { metered: seen, check: self.nodes.check });
+            self.client.send(Command::Look { metered: seen, check: self.nodes.check });
         }
     }
 
@@ -79,14 +79,14 @@ impl AppView {
 
     /// Without a wire the user has yet to connect it.
     pub(super) fn add_node(&mut self, kind: &str, wire: Option<&Wire>) {
-        let graph = &mut self.settings.sound;
+        let graph = &mut self.client.settings.sound;
         let id = graph.add(kind);
         match wire {
             Some(wire) => graph.put_into(&id, wire),
             None if graph.slot(&id).and_then(Slot::extension).is_some_and(|e| e.inputs.is_empty()) => graph.bring(&id),
             None => {}
         }
-        self.save_settings();
+        self.client.save_settings();
     }
 
     pub(super) fn select_node(&mut self, id: &str) {
@@ -95,33 +95,25 @@ impl AppView {
     }
 
     pub(super) fn connect(&mut self, wire: Wire, cx: &mut Cx) {
-        match self.settings.sound.connect(wire) {
-            Ok(()) => self.save_settings(),
+        match self.client.settings.sound.connect(wire) {
+            Ok(()) => self.client.save_settings(),
             Err(e) => self.notify(e.into(), cx),
         }
     }
 
     pub(super) fn disconnect(&mut self, wire: &Wire) {
-        self.settings.sound.disconnect(wire);
-        self.save_settings();
+        self.client.settings.sound.disconnect(wire);
+        self.client.save_settings();
     }
 
     pub(super) fn put_node(&mut self, id: &str, wire: &Wire) {
-        self.settings.sound.put_into(id, wire);
-        self.save_settings();
+        self.client.settings.sound.put_into(id, wire);
+        self.client.save_settings();
     }
 
     pub(super) fn remove_node(&mut self, id: &str) {
-        self.settings.sound.remove(id);
+        self.client.settings.sound.remove(id);
         self.nodes.selected.take_if(|s| s == id);
-        self.save_settings();
-    }
-
-    pub(super) fn set_value(&mut self, id: &str, param: &str, value: f32) {
-        let Some(slot) = self.settings.sound.slot_mut(id) else { return };
-        let Some(extension) = slot.extension() else { return };
-        let Some(param) = extension.params.iter().find(|p| p.id == param) else { return };
-        slot.values.insert(param.id.into(), param.repair(Some(value)));
-        self.save_settings();
+        self.client.save_settings();
     }
 }

@@ -1,0 +1,446 @@
+//! The plugins that are switched on: what they are told, and what they want. Everything but
+//! drawing is done here; that is for the program, if it has a window.
+
+use std::sync::Arc;
+
+use sleep_media_audio::Extension;
+use sleep_plugin::{Action, sound, state, stream};
+use sleep_plugin_host::host::{Event, Host};
+use sleep_plugin_host::loader::{Plugin, loaded};
+use sleep_plugin_host::nodes;
+use sleep_plugin_host::viewer::Watcher;
+use sleep_protocol::{ChannelId, ChannelKind, ServerEvent, User, UserId};
+
+use crate::backend::{Command, Update};
+use crate::client::Client;
+
+/// What the user looks at, which only the program knows. A program without a window has
+/// nothing to say here.
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    pub topic: Option<ChannelId>,
+    /// Whose screen.
+    pub watching: Option<UserId>,
+    /// The plugin's folder, and the id of its page.
+    pub page: Option<(&'static str, String)>,
+}
+
+struct Running {
+    plugin: &'static Plugin,
+    host: Host,
+    /// If it can show what others stream.
+    watcher: Option<Watcher>,
+}
+
+#[derive(Default)]
+pub struct Plugins {
+    /// In the order in which they were switched on.
+    running: Vec<Running>,
+    /// The one that shows something to the others, and the id of its stream.
+    streaming: Option<(&'static str, u64)>,
+    /// Those of the open topic, as plugins get them.
+    messages: Option<(ChannelId, Arc<[state::Message]>)>,
+}
+
+impl Plugins {
+    /// By the names of their folders.
+    pub fn hosts(&self) -> impl Iterator<Item = (&'static str, &Host)> {
+        self.running.iter().map(|r| (r.plugin.folder.as_str(), &r.host))
+    }
+
+    pub fn host(&self, folder: &str) -> Option<&Host> {
+        self.hosts().find(|(f, _)| *f == folder).map(|(_, host)| host)
+    }
+
+    /// The plugin that was switched on last, if several can: what the user has just added is
+    /// what they want.
+    pub fn watcher(&self) -> Option<Watcher> {
+        self.running.iter().rev().find_map(|r| r.watcher)
+    }
+
+    /// Whether the others get something from a plugin.
+    pub fn streaming(&self) -> bool {
+        self.streaming.is_some()
+    }
+
+    /// To be called when the window is drawn.
+    pub fn drawn(&mut self) {
+        self.running.iter_mut().for_each(|r| r.host.drawn());
+    }
+
+    /// Drops what an update has made obsolete.
+    pub(crate) fn forget(&mut self, update: &Update) {
+        if matches!(update, Update::Voice(_) | Update::SignedOut(_)) {
+            self.streaming = None;
+        }
+        let anew = matches!(update, Update::SignedOut(_) | Update::Server(ServerEvent::Ready { .. }));
+        self.messages.take_if(|(topic, _)| anew || update.messages_of() == Some(*topic));
+    }
+}
+
+impl Client {
+    /// Starts and stops them as the settings say.
+    pub(crate) fn sync_plugins(&mut self) {
+        let mut old = std::mem::take(&mut self.plugins.running);
+        for plugin in loaded(&self.settings.plugins) {
+            match old.iter().position(|r| r.plugin.folder == plugin.folder) {
+                Some(i) => self.plugins.running.push(old.swap_remove(i)),
+                None => self.start_plugin(plugin),
+            }
+        }
+        self.stop_orphaned_stream();
+    }
+
+    fn start_plugin(&mut self, plugin: &'static Plugin) {
+        match self.storage.plugin_files(&plugin.folder) {
+            Ok(files) => {
+                let host = Host::start(plugin, files, self.backend.on_plugin(&plugin.folder));
+                self.plugins.running.push(Running { plugin, host, watcher: None });
+            }
+            Err(e) => self.backend.notice(format!("Плагин «{}» не запущен: {e}", plugin.folder)),
+        }
+    }
+
+    /// Only the plugin has the button that stops it.
+    fn stop_orphaned_stream(&mut self) {
+        if self.plugins.streaming.is_some_and(|(folder, _)| self.plugins.host(folder).is_none()) {
+            self.stop_streaming();
+        }
+    }
+
+    fn stop_streaming(&mut self) {
+        self.plugins.streaming = None;
+        self.send(Command::Stream(None));
+    }
+
+    pub(crate) fn plugin_event(&mut self, folder: &'static str, event: Event) -> Option<Update> {
+        // Its last words, after it was switched off.
+        let i = self.plugins.running.iter().position(|r| r.plugin.folder == folder)?;
+        match event {
+            Event::Shown(parts) => {
+                self.plugins.running[i].host.show(parts);
+                Some(Update::PluginsShown)
+            }
+            Event::Failed(e) => {
+                self.plugins.running.remove(i);
+                self.stop_orphaned_stream();
+                self.backend.notice(format!("Плагин «{folder}» остановлен: {e}"));
+                Some(Update::PluginsShown)
+            }
+            Event::Action(action) => self.plugin_action(i, action),
+        }
+    }
+
+    /// The only way for a plugin to change something: one function for each of its doors, but
+    /// that to the UI leads to the program.
+    fn plugin_action(&mut self, running: usize, action: Action) -> Option<Update> {
+        let plugin = self.plugins.running[running].plugin;
+        match action {
+            Action::Ui(action) => return Some(Update::PluginUi(&plugin.folder, action)),
+            Action::Sound(action) => self.sound_action(plugin, action),
+            Action::Stream(stream::Action::Watch(watch)) => {
+                self.plugins.running[running].watcher = Some(Watcher::new(plugin, watch));
+            }
+            Action::Stream(stream::Action::Start { room, feed }) => {
+                // The room it was meant for. Otherwise it ends here, as `feed` is dropped.
+                if self.model.room.is_some_and(|r| r.connected && r.channel.0 == room) {
+                    self.plugins.streaming = Some((&plugin.folder, feed.id()));
+                    self.send(Command::Stream(Some(feed)));
+                }
+            }
+            Action::Stream(stream::Action::End(id)) => {
+                if self.plugins.streaming == Some((&plugin.folder, id)) {
+                    self.stop_streaming();
+                }
+            }
+        }
+        None
+    }
+
+    fn sound_action(&mut self, plugin: &'static Plugin, action: sound::Action) {
+        let own = |node: &str| Extension::find(node).is_some_and(|e| e.plugin == Some(&plugin.folder));
+        match action {
+            sound::Action::Offer(kinds) => {
+                let create = move |kind, source| nodes::create(plugin, kind, source);
+                if let Err(e) = sleep_media_audio::add_nodes(&plugin.folder, kinds, create) {
+                    return self.backend.notice(format!("Узлы плагина «{}» не добавлены: {e}", plugin.folder));
+                }
+                // Those without an input are wired up when they are seen for the first time.
+                let before = self.settings.sound.clone();
+                self.settings.sound.complete();
+                if self.settings.sound != before {
+                    self.storage.save_settings(&self.settings);
+                }
+                // Those that are in the graph already can run now.
+                self.apply_settings();
+            }
+            sound::Action::Configure { node, param, value } => {
+                if own(&node) {
+                    let all = self.settings.sound.nodes.iter().filter(|s| s.kind() == node);
+                    let all: Vec<_> = all.map(|s| s.id.clone()).collect();
+                    all.iter().for_each(|id| self.set_value(id, &param, value));
+                }
+            }
+            sound::Action::Message { node, message } => {
+                if own(&node) {
+                    self.send(Command::Message { node, message });
+                }
+            }
+        }
+    }
+
+    /// Of the node with this id in the graph.
+    pub fn set_value(&mut self, id: &str, param: &str, value: f32) {
+        let Some(slot) = self.settings.sound.slot_mut(id) else { return };
+        let Some(extension) = slot.extension() else { return };
+        let Some(param) = extension.params.iter().find(|p| p.id == param) else { return };
+        slot.values.insert(param.id.into(), param.repair(Some(value)));
+        self.save_settings();
+    }
+
+    /// Tells every plugin what the user sees, if that has changed.
+    pub fn tell_plugins(&mut self, seen: &Seen) {
+        if self.plugins.running.is_empty() {
+            return;
+        }
+        let everything = self.what_plugins_know(seen);
+        let mut all = std::mem::take(&mut self.plugins.running);
+        for Running { plugin, host, .. } in &mut all {
+            let page = seen.page.as_ref().filter(|(by, _)| *by == plugin.folder).map(|(_, id)| id.clone());
+            let streaming = self.plugins.streaming.is_some_and(|(by, _)| by == plugin.folder);
+            let nodes = self.own_nodes(&plugin.folder);
+            host.tell(state::State { page, streaming, nodes, ..everything.clone() });
+        }
+        self.plugins.running = all;
+    }
+
+    fn own_nodes(&self, folder: &str) -> Vec<state::Node> {
+        let mut nodes = vec![];
+        for slot in &self.settings.sound.nodes {
+            let extension = self.settings.usable(slot.kind()).filter(|e| e.plugin == Some(folder));
+            let Some(extension) = extension else { continue };
+            let ids = extension.params.iter().map(|p| p.id.to_owned());
+            let values = ids.zip(extension.values(&slot.values)).collect();
+            nodes.push(state::Node { id: slot.kind().to_owned(), on: slot.on, values });
+        }
+        nodes
+    }
+
+    /// The messages of the topic. Made anew only if they, or the topic, have changed.
+    fn messages_for_plugins(&mut self, topic: Option<ChannelId>) -> Arc<[state::Message]> {
+        let Some(topic) = topic else { return Arc::default() };
+        if let Some((_, known)) = self.plugins.messages.as_ref().filter(|(of, _)| *of == topic) {
+            return known.clone();
+        }
+        let messages = self.model.messages(topic).iter();
+        let messages = messages.map(|m| state::Message { id: m.id.0, author: m.author_id.0, text: m.content.clone() });
+        let messages: Arc<[_]> = messages.collect();
+        self.plugins.messages = Some((topic, messages.clone()));
+        messages
+    }
+
+    fn what_plugins_know(&mut self, seen: &Seen) -> state::State {
+        let Some(me) = self.model.me else { return state::State::default() };
+        let messages = self.messages_for_plugins(seen.topic);
+        let model = &self.model;
+        let channels = |kind: ChannelKind| {
+            let channels = model.channels.iter().filter(move |c| c.kind == kind);
+            channels.map(|c| state::Channel { id: c.id.0, name: c.name.clone() }).collect()
+        };
+        let person = |user: &User| state::Person {
+            id: user.id.0,
+            name: user.display_name.clone(),
+            online: model.online.contains(&user.id),
+            voice: model.voice.get(&user.id).map(|v| state::Voice {
+                room: v.channel_id.0,
+                speaking: model.speaking.contains(&user.id),
+                muted: v.muted,
+                deafened: v.deafened,
+                sharing: v.sharing,
+            }),
+        };
+        state::State {
+            me: Some(me.0),
+            people: model.members().into_iter().map(person).collect(),
+            rooms: channels(ChannelKind::Voice),
+            topics: channels(ChannelKind::Text),
+            room: model.room.map(|r| r.channel.0),
+            connected: model.room.is_some_and(|r| r.connected),
+            muted: model.muted,
+            deafened: model.deafened,
+            topic: seen.topic.map(|c| c.0),
+            messages,
+            watching: seen.watching.map(|u| u.0),
+            page: None,
+            streaming: false,
+            nodes: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use sleep_plugin::export::Exports;
+    use sleep_plugin::sound::{Block, Control, Kind, Node, Param};
+    use sleep_plugin::ui::{Input, Part, Region, text};
+    use sleep_plugin::{Client as Api, Open, Plugin as Draws};
+    use sleep_protocol::*;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::settings::Settings;
+    use crate::storage::Fixed;
+
+    struct Nothing;
+    impl Node for Nothing {
+        fn process(&mut self, _: &mut Block<'_>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// With an input: one without would be wired up by itself, in other tests as well.
+    const NODES: &[Kind] = &[Kind {
+        id: "test_pad",
+        name: "",
+        about: "",
+        inputs: sound::MONO,
+        outputs: sound::MONO,
+        params: &[Param {
+            id: "volume",
+            name: "",
+            initial: 50.0,
+            control: Control::Range { min: 0.0, max: 100.0, step: 1.0, unit: "" },
+        }],
+        create: |_, _| Ok(Box::new(Nothing)),
+    }];
+
+    /// Shows what it knows, and does what its input says.
+    struct Test(Api, Option<stream::Outgoing>);
+    impl Draws for Test {
+        fn view(&mut self) -> Vec<Part> {
+            let s = self.0.state();
+            let volume = s.node("test_pad").map(|n| n.values["volume"]);
+            let said = s.messages.last().map(|m| m.text.clone());
+            vec![Part::after(Region::Strip, text(format!("{:?} {volume:?} {said:?} {}", s.me, s.streaming)))]
+        }
+        fn input(&mut self, id: &str, _: Input) {
+            match id {
+                "volume" => self.0.sound().configure("test_pad", "volume", 70.0),
+                "stream" => self.1 = Some(self.0.stream().start(2)),
+                "end" => self.1 = None,
+                "notify" => self.0.ui().notify("привет"),
+                _ => panic!("expected in this test"),
+            }
+        }
+    }
+
+    /// There is no server: the updates are ours, but those of the plugin.
+    fn start(open: Open) -> (Client, UnboundedReceiver<Update>) {
+        let settings = Settings { server: String::new(), plugins: vec!["test".into()], ..Settings::default() };
+        let storage = Fixed { token: String::new(), files: "files".into() };
+        let (mut client, updates) = Client::start(settings, storage).unwrap();
+        client.start_plugin(Plugin::new(Path::new("/plugins/test"), Exports::new(open)).unwrap());
+        (client, updates)
+    }
+
+    async fn until(
+        client: &mut Client,
+        updates: &mut UnboundedReceiver<Update>,
+        seen: &Seen,
+        done: impl Fn(&Client, &Option<Update>) -> bool,
+    ) {
+        let wait = async {
+            loop {
+                client.tell_plugins(seen);
+                let left = client.update(updates.recv().await.unwrap());
+                if done(client, &left) {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait).await.expect("no such update in time");
+    }
+
+    fn label(client: &Client) -> String {
+        let view = client.plugins.host("test").and_then(|h| h.views().next());
+        view.and_then(|v| v.label()).unwrap_or_default().to_owned()
+    }
+
+    #[tokio::test]
+    async fn plugins_work_without_a_window() {
+        let (mut client, mut updates) = start(|client| {
+            client.sound().offer(NODES);
+            Ok(Box::new(Test(client, None)))
+        });
+        let (c, u) = (&mut client, &mut updates);
+        let seen = Seen { topic: Some(ChannelId(1)), ..Seen::default() };
+        // Without a server this comes first, and would undo what we pretend below.
+        until(c, u, &seen, |_, left| matches!(left, Some(Update::SignedOut(_)))).await;
+        let user = User { id: UserId(7), username: "bot".into(), display_name: "Bot".into(), role: Role::Member };
+        let ready = ServerEvent::Ready {
+            protocol: PROTOCOL_VERSION,
+            me: user.id,
+            users: vec![user],
+            channels: vec![],
+            online: vec![],
+            voice: vec![],
+        };
+        c.settings.sound.add("test_pad");
+        c.update(Update::Server(ready));
+        until(c, u, &seen, |c, _| label(c) == "Some(7) Some(50.0) None false").await;
+
+        let input = |c: &Client, id: &str| c.plugins.host("test").unwrap().input(id, Input::Click);
+        input(c, "volume");
+        until(c, u, &seen, |c, _| label(c) == "Some(7) Some(70.0) None false").await;
+
+        // What it is told of messages follows those of the topic.
+        c.model.histories.entry(ChannelId(1)).or_default();
+        for (id, text) in [(1, "one"), (2, "two")] {
+            let (channel_id, author_id) = (ChannelId(1), UserId(7));
+            let message = Message {
+                id: MessageId(id),
+                channel_id,
+                author_id,
+                content: text.into(),
+                created_at: 0,
+                edited_at: None,
+            };
+            c.update(Update::Server(ServerEvent::MessageCreated { message }));
+            until(c, u, &seen, |c, _| label(c).contains(text)).await;
+        }
+
+        // What concerns the UI is left to the program.
+        input(c, "notify");
+        let notified = |left: &Option<Update>| matches!(left, Some(Update::PluginUi("test", sleep_plugin::ui::Action::Notify(t))) if t == "привет");
+        until(c, u, &seen, |_, left| notified(left)).await;
+
+        // Nothing is streamed but in the room it was meant for.
+        input(c, "stream");
+        input(c, "notify");
+        until(c, u, &seen, |_, left| notified(left)).await;
+        assert!(!c.plugins.streaming());
+        c.update(Update::Voice(Some(ChannelId(2))));
+        c.update(Update::VoiceConnected);
+        input(c, "stream");
+        until(c, u, &seen, |c, _| label(c).ends_with("true")).await;
+        input(c, "end");
+        until(c, u, &seen, |c, _| !c.plugins.streaming()).await;
+        input(c, "stream");
+        until(c, u, &seen, |c, _| c.plugins.streaming()).await;
+
+        // It fails: it is gone, and so is its stream.
+        input(c, "panic");
+        until(c, u, &seen, |c, _| c.plugins.host("test").is_none()).await;
+        assert!(!c.plugins.streaming());
+        until(c, u, &seen, |_, left| matches!(left, Some(Update::Notice(t)) if t.contains("остановлен"))).await;
+    }
+
+    #[test]
+    fn a_client_may_move_to_another_thread() {
+        fn sent<T: Send>() {}
+        sent::<Client>();
+    }
+}

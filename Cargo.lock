@@ -7290,6 +7290,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "sleep-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "parking_lot",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sleep-media-audio",
+ "sleep-media-core",
+ "sleep-plugin",
+ "sleep-plugin-host",
+ "sleep-protocol",
+ "sleep-server",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "sleep-desktop"
 version = "0.1.0"
 dependencies = [
@@ -7305,10 +7329,8 @@ dependencies = [
  "keyring",
  "openh264",
  "opus",
- "parking_lot",
- "reqwest 0.13.5",
- "serde",
  "serde_json",
+ "sleep-client",
  "sleep-media-audio",
  "sleep-media-core",
  "sleep-node-editor",

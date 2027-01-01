@@ -18,16 +18,16 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
+use sleep_client::backend::{Credentials, HistoryRequest, Screen};
+use sleep_client::settings::{Heard, Volumes};
+use sleep_client::{Client, Command, Update};
 use sleep_plugin_host::viewer::{Picture, Viewer, Watcher};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use self::nodes::NodesPage;
 use self::plugin_ui::PluginUi;
-use crate::backend::{Backend, Command, Credentials, HistoryRequest, Screen, Update};
-use crate::model::Model;
 use crate::plugins;
-use crate::settings::{Heard, Settings, Volumes};
 
 #[derive(PartialEq)]
 enum Stage {
@@ -90,9 +90,18 @@ struct Fields {
     channel: Entity<InputState>,
 }
 
-struct VoiceUi {
-    channel: ChannelId,
-    connected: bool,
+/// The messages that are listed, as far as it matters for where the list is scrolled to.
+struct Listed {
+    len: usize,
+    first: Option<MessageId>,
+    last: Option<MessageId>,
+}
+
+impl Listed {
+    fn of(messages: &[Message]) -> Self {
+        let id = |m: Option<&Message>| m.map(|m| m.id);
+        Self { len: messages.len(), first: id(messages.first()), last: id(messages.last()) }
+    }
 }
 
 struct Watching {
@@ -110,7 +119,6 @@ enum Surface {
 /// Discarded as a unit when leaving the server.
 #[derive(Default)]
 struct Session {
-    online: bool,
     selected: Option<ChannelId>,
     /// `Some` while the field for the name of a new room or topic is open.
     creating: Option<ChannelKind>,
@@ -120,7 +128,6 @@ struct Session {
     invite: Option<String>,
     typing: HashMap<UserId, (ChannelId, Instant)>,
     typing_sent: Option<Instant>,
-    voice: Option<VoiceUi>,
     /// Whose menu is open.
     tuned: Option<UserId>,
     drafts: HashMap<ChannelId, String>,
@@ -128,8 +135,6 @@ struct Session {
     chat_hidden: bool,
     /// The sliders of volumes, made when they are first shown.
     faders: HashMap<(UserId, Heard), (Entity<SliderState>, Subscription)>,
-    /// The plugin that shows something to the others, and the id of its stream.
-    streaming: Option<(&'static str, u64)>,
     watching: Option<Watching>,
 }
 
@@ -149,9 +154,7 @@ impl Session {
 }
 
 pub struct AppView {
-    backend: Backend,
-    settings: Settings,
-    model: Model,
+    client: Client,
     session: Session,
     stage: Stage,
     fields: Fields,
@@ -168,8 +171,6 @@ pub struct AppView {
 
     /// Of the window, so that it hears Escape.
     focus: gpui::FocusHandle,
-    muted: bool,
-    deafened: bool,
     nodes: NodesPage,
     devices: (Vec<String>, Vec<String>),
     plugin_ui: PluginUi,
@@ -194,9 +195,8 @@ const TYPING_EVERY: Duration = Duration::from_secs(3);
 
 impl AppView {
     pub fn new(
-        settings: Settings,
+        client: Client,
         notices: Vec<String>,
-        backend: Backend,
         mut updates: UnboundedReceiver<Update>,
         mut opened: UnboundedReceiver<Vec<PathBuf>>,
         window: &mut Window,
@@ -204,10 +204,13 @@ impl AppView {
     ) -> Self {
         let fields = Fields {
             server: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("chat.example.org").default_value(settings.server.clone())
+                InputState::new(window, cx)
+                    .placeholder("chat.example.org")
+                    .default_value(client.settings.server.clone())
             }),
-            username: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Логин").default_value(settings.username.clone())),
+            username: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Логин").default_value(client.settings.username.clone())
+            }),
             password: cx.new(|cx| InputState::new(window, cx).placeholder("Пароль").masked(true)),
             invite: cx.new(|cx| InputState::new(window, cx).placeholder("Код приглашения")),
             message: cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение")),
@@ -267,9 +270,7 @@ impl AppView {
         #[cfg(debug_assertions)]
         script::start(window, cx);
         let mut view = Self {
-            backend,
-            settings,
-            model: Model::default(),
+            client,
             session: Session::default(),
             stage: Stage::Starting,
             fields,
@@ -280,8 +281,6 @@ impl AppView {
             notice_task: None,
             list,
             focus: cx.focus_handle(),
-            muted: false,
-            deafened: false,
             nodes: NodesPage::default(),
             devices: (vec![], vec![]),
             plugin_ui: PluginUi::default(),
@@ -297,74 +296,61 @@ impl AppView {
         if !notices.is_empty() {
             view.notify(notices.join("\n"), cx);
         }
-        view.sync_plugins(cx);
+        view.plugins_changed();
         view
     }
 
     // ---- backend → UI ----
 
     fn update(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        // What the list of messages shows may change with the model.
+        let listed = self.session.selected.filter(|c| update.messages_of() == Some(*c));
+        let before = listed.map(|c| Listed::of(self.client.model.messages(c)));
+        let left = self.client.update(update);
+        if let Some(before) = before {
+            self.messages_changed(before);
+        }
+        let Some(update) = left else { return };
         match update {
             Update::SignedIn => self.stage = Stage::Main,
             Update::SignedOut(reason) => {
                 self.stage = Stage::SignedOut(reason);
                 self.clear_viewer(cx);
                 self.session = Session::default();
-                self.model = Model::default();
                 self.center = Center::default();
                 self.tab = Tab::default();
                 self.fields.message.update(cx, |s, cx| s.set_value("", window, cx));
                 self.list.reset(0);
-                self.plugin_ui.messages = None;
             }
-            Update::Online(online) => self.session.online = online,
             Update::Server(event) => self.server_event(event, window, cx),
             Update::Created(channel) => {
                 let id = channel.id;
                 if channel.kind == ChannelKind::Text {
-                    // The WebSocket may have delivered the channel (or a rename) first.
-                    if self.model.channel(id).is_none() {
-                        self.model.apply(ServerEvent::ChannelCreated { channel });
-                    }
                     self.show_topic(Some(id), window, cx);
                 }
             }
-            Update::History(HistoryRequest { id, channel, before }, page) => {
-                self.change_messages(channel, |model| {
-                    if let Some(history) = model.histories.get_mut(&channel) {
-                        history.finish(id, before, page);
-                    }
-                });
-            }
-            Update::Voice(channel) => {
+            Update::Voice(_) => {
                 self.session.tuned = None;
                 if self.session.moving().is_some() {
                     self.session.pending = None;
                 }
-                self.session.voice = channel.map(|channel| VoiceUi { channel, connected: false });
-                self.model.speaking.clear();
-                self.session.streaming = None;
                 self.clear_viewer(cx);
             }
             Update::VoiceConnected => {
-                if let Some(v) = &mut self.session.voice {
-                    v.connected = true;
-                }
                 if let Some(user) = self.session.to_watch.take()
-                    && self.model.voice.get(&user).is_some_and(|v| v.sharing && self.in_room(v.channel_id))
+                    && self
+                        .client
+                        .model
+                        .voice
+                        .get(&user)
+                        .is_some_and(|v| v.sharing && self.client.model.in_room(v.channel_id))
                 {
                     self.watch(user, window, cx);
                 }
             }
-            Update::Speaking { user, speaking } => {
-                if speaking {
-                    self.model.speaking.insert(user);
-                } else {
-                    self.model.speaking.remove(&user);
-                }
-            }
             Update::Devices { inputs, outputs } => self.devices = (inputs, outputs),
-            Update::Plugin(plugin, event) => self.plugin_event(plugin, event, cx),
+            Update::PluginsShown => self.plugins_changed(),
+            Update::PluginUi(plugin, action) => self.ui_action(plugin, action, cx),
             Update::WatchEnded(reason) => {
                 self.clear_viewer(cx);
                 self.notify(format!("Просмотр остановлен: {reason}"), cx);
@@ -391,13 +377,20 @@ impl AppView {
             Update::Invite(code) => self.session.invite = Some(code),
             Update::Notice(text) => self.notify(text, cx),
             Update::Meters(meters) => self.nodes.metered(meters),
+            // All there is to it has been done by the client.
+            Update::Plugin(..)
+            | Update::Online(_)
+            | Update::History(..)
+            | Update::Muted { .. }
+            | Update::Speaking { .. } => {}
         }
     }
 
+    /// The model knows of it already.
     fn server_event(&mut self, event: ServerEvent, window: &mut Window, cx: &mut Context<Self>) {
         match &event {
             ServerEvent::Typing { channel_id, user_id } => {
-                if Some(*user_id) != self.model.me {
+                if Some(*user_id) != self.client.model.me {
                     self.session.typing.insert(*user_id, (*channel_id, Instant::now()));
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(TYPING_SHOWN).await;
@@ -412,33 +405,24 @@ impl AppView {
             | ServerEvent::ChannelDeleted { .. } => {
                 let ready = matches!(event, ServerEvent::Ready { .. });
                 let renamed = matches!(&event, ServerEvent::ChannelUpdated { channel } if Some(channel.id) == self.session.selected);
-                self.model.apply(event);
                 if ready {
-                    self.plugin_ui.messages = None;
                     self.list.reset(0);
                     self.session.typing.clear();
                     self.session.tuned = None;
                 }
-                let selected = self.session.selected.filter(|id| self.model.channel(*id).is_some());
+                let selected = self.session.selected.filter(|id| self.client.model.channel(*id).is_some());
                 if !ready && !renamed && selected.is_some() {
                     return;
                 }
-                let first = || self.model.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id);
+                let first = || self.client.model.channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id);
                 self.show_topic(selected.or_else(first), window, cx);
             }
-            ServerEvent::MessageCreated { message: Message { channel_id, .. } }
-            | ServerEvent::MessageUpdated { message: Message { channel_id, .. } }
-            | ServerEvent::MessageDeleted { channel_id, .. } => {
-                let channel = *channel_id;
-                if let ServerEvent::MessageCreated { message } = &event {
-                    self.session.typing.remove(&message.author_id);
-                }
-                self.change_messages(channel, |model| model.apply(event));
+            ServerEvent::MessageCreated { message } => {
+                self.session.typing.remove(&message.author_id);
             }
             ServerEvent::VoiceLeft { user_id } | ServerEvent::VoiceUpdated { state: VoiceState { user_id, .. } } => {
                 let user = *user_id;
-                self.model.apply(event);
-                let here = self.model.voice.get(&user).filter(|v| self.in_room(v.channel_id));
+                let here = self.client.model.voice.get(&user).filter(|v| self.client.model.in_room(v.channel_id));
                 if self.session.tuned == Some(user) && here.is_none() {
                     self.session.tuned = None;
                 }
@@ -451,7 +435,7 @@ impl AppView {
                     w.paused = *paused;
                 }
             }
-            _ => self.model.apply(event),
+            _ => {}
         }
     }
 
@@ -470,21 +454,16 @@ impl AppView {
 
     fn load_history(&mut self, older: bool) {
         let Some(channel) = self.session.selected else { return };
-        if let Some((id, before)) = self.model.histories.entry(channel).or_default().request(older) {
-            self.backend.send(Command::LoadHistory(HistoryRequest { id, channel, before }));
+        if let Some((id, before)) = self.client.model.histories.entry(channel).or_default().request(older) {
+            self.client.send(Command::LoadHistory(HistoryRequest { id, channel, before }));
         }
     }
 
     /// A page can prepend older rows, a live event can append one. Both preserve scroll.
-    fn change_messages(&mut self, channel: ChannelId, change: impl FnOnce(&mut Model)) {
-        if self.session.selected != Some(channel) {
-            return change(&mut self.model);
-        }
-        let old = self.model.messages(channel);
-        let (len, first, last) = (old.len(), old.first().map(|m| m.id), old.last().map(|m| m.id));
-        change(&mut self.model);
-        self.plugin_ui.messages = None;
-        let now = self.model.messages(channel);
+    fn messages_changed(&mut self, old: Listed) {
+        let Some(channel) = self.session.selected else { return };
+        let now = self.client.model.messages(channel);
+        let Listed { len, first, last } = old;
         let added = now.len().saturating_sub(len);
         if now.len() == len {
             self.list.remeasure();
@@ -502,18 +481,18 @@ impl AppView {
     fn show_topic(&mut self, channel: Option<ChannelId>, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.selected != channel {
             let text = self.fields.message.read(cx).value().to_string();
-            if let Some(old) = self.session.selected.filter(|id| !text.is_empty() && self.model.channel(*id).is_some())
+            if let Some(old) =
+                self.session.selected.filter(|id| !text.is_empty() && self.client.model.channel(*id).is_some())
             {
                 self.session.drafts.insert(old, text);
             }
             self.session.selected = channel;
             self.session.typing_sent = None;
-            self.plugin_ui.messages = None;
-            self.list.reset(channel.map_or(0, |id| self.model.messages(id).len()));
+            self.list.reset(channel.map_or(0, |id| self.client.model.messages(id).len()));
             let draft = channel.and_then(|id| self.session.drafts.remove(&id)).unwrap_or_default();
             self.fields.message.update(cx, |s, cx| s.set_value(draft, window, cx));
         }
-        let topic = channel.and_then(|id| self.model.channel(id));
+        let topic = channel.and_then(|id| self.client.model.channel(id));
         let hint = topic.map_or("Сообщение".into(), |c| format!("Сообщение в «{}»", c.name));
         self.fields.message.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         self.load_history(false);
@@ -529,13 +508,13 @@ impl AppView {
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.fields.message.read(cx).value().trim().to_owned();
         let Some(channel) = self.session.selected.filter(|_| !content.is_empty()) else { return };
-        if !self.session.online {
+        if !self.client.model.reachable {
             return self.notify("Нет связи с сервером, сообщение не отправлено".into(), cx);
         }
         if content.chars().count() > MAX_MESSAGE_CHARS {
             return self.notify(format!("Сообщение длиннее {MAX_MESSAGE_CHARS} символов"), cx);
         }
-        self.backend.send(Command::SendMessage(channel, MessageBody { content }));
+        self.client.send(Command::SendMessage(channel, MessageBody { content }));
         self.fields.message.update(cx, |s, cx| s.set_value("", window, cx));
         self.session.typing_sent = None;
         self.list.scroll_to_end();
@@ -549,7 +528,7 @@ impl AppView {
             && self.session.typing_sent.is_none_or(|t| t.elapsed() > TYPING_EVERY)
         {
             self.session.typing_sent = Some(Instant::now());
-            self.backend.send(Command::Typing(channel));
+            self.client.send(Command::Typing(channel));
         }
     }
 
@@ -570,17 +549,12 @@ impl AppView {
             self.stage = Stage::SignedOut(Some("Введите логин и пароль".into()));
             return cx.notify();
         }
-        self.settings.server = credentials.server.clone();
-        self.settings.username = credentials.username.clone();
-        self.save_settings();
+        self.client.settings.server = credentials.server.clone();
+        self.client.settings.username = credentials.username.clone();
+        self.client.save_settings();
         self.stage = Stage::SigningIn;
-        self.backend.send(Command::SignIn(credentials));
+        self.client.send(Command::SignIn(credentials));
         cx.notify();
-    }
-
-    fn save_settings(&self) {
-        self.settings.save();
-        self.backend.send(Command::Configure(Box::new(self.settings.clone())));
     }
 
     // ---- channels ----
@@ -601,7 +575,7 @@ impl AppView {
             return;
         }
         if let Some(kind) = self.session.creating.take() {
-            self.backend.send(Command::CreateChannel(CreateChannel { name, kind }));
+            self.client.send(Command::CreateChannel(CreateChannel { name, kind }));
         }
         self.fields.channel.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
@@ -612,7 +586,7 @@ impl AppView {
         if clicks > 1 || !self.session.confirmed(Pending::Delete(what)) {
             return;
         }
-        self.backend.send(match what {
+        self.client.send(match what {
             Deleting::Channel(id) => Command::DeleteChannel(id),
             Deleting::Message(id) => Command::DeleteMessage(id),
         });
@@ -631,16 +605,12 @@ impl AppView {
 
     // ---- voice ----
 
-    fn in_room(&self, channel: ChannelId) -> bool {
-        self.session.voice.as_ref().is_some_and(|v| v.channel == channel)
-    }
-
     /// Goes to a room, and there opens somebody's screen.
     fn join_voice(&mut self, channel: ChannelId, watch: Option<UserId>) {
-        if self.in_room(channel) {
+        if self.client.model.in_room(channel) {
             return;
         }
-        if self.session.streaming.is_some() {
+        if self.client.plugins.streaming() {
             self.session.pending = Some(Pending::Move(channel, watch));
             return;
         }
@@ -650,12 +620,12 @@ impl AppView {
     fn move_to(&mut self, channel: ChannelId, watch: Option<UserId>) {
         self.session.pending = None;
         self.session.to_watch = watch;
-        self.backend.send(Command::JoinVoice(channel));
+        self.client.send(Command::JoinVoice(channel));
     }
 
     fn leave_voice(&mut self) {
         self.session.to_watch = None;
-        self.backend.send(Command::LeaveVoice);
+        self.client.send(Command::LeaveVoice);
     }
 
     fn toggle_muted(&mut self) {
@@ -663,40 +633,34 @@ impl AppView {
             return;
         }
         // Unmuting while deafened turns the sound back on as well.
-        if self.deafened {
-            self.deafened = false;
-            self.muted = false;
-        } else {
-            self.muted = !self.muted;
-        }
-        self.backend.send(Command::SetMuted { muted: self.muted, deafened: self.deafened });
+        let muted = !self.client.model.muted && !self.client.model.deafened;
+        self.client.send(Command::SetMuted { muted, deafened: false });
     }
 
     fn toggle_deafened(&mut self) {
-        self.deafened = !self.deafened;
-        self.backend.send(Command::SetMuted { muted: self.muted, deafened: self.deafened });
+        self.client.send(Command::SetMuted { muted: self.client.model.muted, deafened: !self.client.model.deafened });
     }
 
     fn set_volume(&mut self, user: UserId, heard: Heard, percent: u32) {
-        self.settings.set_volume(user, heard, percent);
+        self.client.settings.set_volume(user, heard, percent);
         // The next one starts at the new volume.
         self.session.faders.remove(&(user, heard));
-        self.save_settings();
+        self.client.save_settings();
     }
 
     fn fader(&mut self, user: UserId, heard: Heard, cx: &mut Context<Self>) -> Entity<SliderState> {
         const STEP: f32 = 5.0;
-        let volume = self.settings.volume(user, heard) as f32;
+        let volume = self.client.settings.volume(user, heard) as f32;
         let (slider, _) = self.session.faders.entry((user, heard)).or_insert_with(|| {
             let slider = cx.new(|_| SliderState::new().max(Volumes::MAX as f32).step(STEP).default_value(volume));
             let moved = cx.subscribe(&slider, move |this, _, event, cx| {
                 match event {
                     // Heard at once, but written down only when it is let go.
                     SliderEvent::Change(to) => {
-                        this.settings.set_volume(user, heard, to.end().round() as u32);
-                        this.backend.send(Command::Configure(Box::new(this.settings.clone())));
+                        this.client.settings.set_volume(user, heard, to.end().round() as u32);
+                        this.client.apply_settings();
                     }
-                    SliderEvent::Release(_) => this.settings.save(),
+                    SliderEvent::Release(_) => this.client.save_settings(),
                 }
                 cx.notify();
             });
@@ -707,14 +671,14 @@ impl AppView {
 
     /// Opens somebody's screen, and goes to their room if we are not there.
     fn watch(&mut self, user: UserId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(watcher) = self.watcher() else {
+        let Some(watcher) = self.client.plugins.watcher() else {
             return self.notify(format!("Чтобы смотреть экран, нужен видеоплагин. {}", plugins::INSTALL_VIDEO), cx);
         };
-        let Some(room) = self.model.voice.get(&user).map(|v| v.channel_id) else { return };
-        if !self.in_room(room) {
+        let Some(room) = self.client.model.voice.get(&user).map(|v| v.channel_id) else { return };
+        if !self.client.model.in_room(room) {
             return self.join_voice(room, Some(user));
         }
-        if self.session.voice.as_ref().is_some_and(|v| !v.connected) {
+        if self.client.model.room.is_some_and(|r| !r.connected) {
             self.session.to_watch = Some(user);
             return;
         }
@@ -723,7 +687,7 @@ impl AppView {
             Ok((viewer, surface)) => {
                 self.clear_viewer(cx);
                 self.session.watching = Some(Watching { user, size: None, paused: false, surface });
-                self.backend.send(Command::Watch(Some((user, viewer))));
+                self.client.send(Command::Watch(Some((user, viewer))));
             }
             Err(e) => self.notify(format!("Просмотр не запущен: {e}"), cx),
         }
@@ -740,7 +704,7 @@ impl AppView {
     ) -> Result<(Viewer, Surface), String> {
         // A new one, so that nothing is left in it from the previous viewer.
         let screen = Screen::default();
-        let open = |native| watcher.open(native, self.backend.on_shown(user, screen.clone()));
+        let open = |native| watcher.open(native, self.client.on_shown(user, screen.clone()));
         let viewer = open(true)?;
         let Some(view) = viewer.view() else { return Ok((viewer, Surface::Frames(screen, None))) };
         // SAFETY: we are on the main thread, and the plugin promises a new view
@@ -770,7 +734,7 @@ impl AppView {
 
     fn stop_watching(&mut self, cx: &mut Context<Self>) {
         self.clear_viewer(cx);
-        self.backend.send(Command::Watch(None));
+        self.client.send(Command::Watch(None));
     }
 
     // ---- plugins ----
@@ -786,7 +750,7 @@ impl AppView {
         if !self.session.confirmed(Pending::Plugin(name.to_owned(), Ask::Remove)) {
             return;
         }
-        self.forbid_plugin(name, cx);
+        self.forbid_plugin(name);
         self.updated.retain(|p| p != name);
         if let Err(e) = plugins::uninstall(name) {
             self.notify(format!("Плагин «{name}» не удалился: {e:#}"), cx);
@@ -796,13 +760,9 @@ impl AppView {
 
     /// Only after the user has agreed.
     fn run_plugin(&mut self, name: String, cx: &mut Context<Self>) {
-        match plugins::load(&name) {
-            Ok(()) => {
-                self.settings.plugins.retain(|p| *p != name);
-                self.settings.plugins.push(name);
-                self.save_settings();
-                self.sync_plugins(cx);
-            }
+        let switched = plugins::directory().map_err(|e| e.to_string());
+        match switched.and_then(|all| self.client.switch_on(&all.join(&name))) {
+            Ok(()) => self.plugins_changed(),
             Err(e) => self.notify(format!("Плагин «{name}» не загрузился: {e}"), cx),
         }
     }
@@ -866,9 +826,9 @@ impl AppView {
                     Ok(plugins::Outcome::Ready) => this.run_plugin(manifest.id, cx),
                     Ok(plugins::Outcome::AfterRestart) => {
                         // Switched on, even if the old version was off.
-                        if !this.settings.plugins.contains(&manifest.id) {
-                            this.settings.plugins.push(manifest.id.clone());
-                            this.save_settings();
+                        if !this.client.settings.plugins.contains(&manifest.id) {
+                            this.client.settings.plugins.push(manifest.id.clone());
+                            this.client.save_settings();
                         }
                         this.updated.retain(|p| *p != manifest.id);
                         this.updated.push(manifest.id);
@@ -883,11 +843,9 @@ impl AppView {
         .detach();
     }
 
-    /// Its nodes and its UI stop at once; the library stays in memory until exit.
-    fn forbid_plugin(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.settings.plugins.retain(|p| p != name);
-        self.save_settings();
-        self.sync_plugins(cx);
+    fn forbid_plugin(&mut self, name: &str) {
+        self.client.switch_off(name);
+        self.plugins_changed();
     }
 
     fn open_plugins_folder(&mut self, cx: &mut Context<Self>) {
@@ -902,7 +860,7 @@ impl AppView {
     }
 
     fn open_settings(&mut self) {
-        self.backend.send(Command::ListDevices);
+        self.client.send(Command::ListDevices);
         self.plugins = plugins::list();
         self.session.pending = None;
         self.center = Center::Settings;

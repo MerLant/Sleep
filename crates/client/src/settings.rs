@@ -1,16 +1,11 @@
-//! User preferences (TOML) and the login token (system keychain).
+//! What the user has chosen. Where it is kept is up to the program.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sleep_media_audio::graph::{self, Graph};
 use sleep_media_audio::{Extension, Gains};
 use sleep_protocol::UserId;
-use tracing::warn;
-
-const SERVICE: &str = "sleep-desktop";
 
 /// What we hear of a participant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,16 +71,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// `SLEEP_PROFILE` keeps several accounts apart on one machine.
-    fn profile() -> String {
-        std::env::var("SLEEP_PROFILE").unwrap_or_else(|_| "default".into())
-    }
-
-    pub fn path() -> Result<PathBuf> {
-        let dir = dirs::config_dir().context("no config directory")?;
-        Ok(dir.join("sleep").join(format!("{}.toml", Self::profile())))
-    }
-
     /// In percent.
     pub fn volume(&self, user: UserId, heard: Heard) -> u32 {
         let known = self.volumes.iter().find(|v| v.user == user && v.server == self.server);
@@ -146,54 +131,6 @@ impl Settings {
                 && [graph::VOICE, graph::SOUNDS].iter().any(|end| self.sound.reaches(&s.id, end))
         })
     }
-
-    pub fn load() -> Self {
-        let read = || -> Result<Self> { Ok(toml::from_str(&std::fs::read_to_string(Self::path()?)?)?) };
-        match read() {
-            Ok(s) => s,
-            Err(e) => {
-                if Self::path().is_ok_and(|p| p.exists()) {
-                    warn!("ignoring unreadable settings: {e:#}");
-                }
-                Self::default()
-            }
-        }
-    }
-
-    pub fn save(&self) {
-        let write = || -> Result<()> {
-            let path = Self::path()?;
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            Ok(std::fs::write(path, toml::to_string_pretty(self)?)?)
-        };
-        if let Err(e) = write() {
-            warn!("settings not saved: {e:#}");
-        }
-    }
-}
-
-fn entry(server: &str) -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(SERVICE, &format!("{}@{server}", Settings::profile()))?)
-}
-
-/// `SLEEP_TOKEN` signs in without the keychain (headless machines, testing).
-pub fn load_token(server: &str) -> Option<String> {
-    if let Ok(token) = std::env::var("SLEEP_TOKEN") {
-        return Some(token);
-    }
-    entry(server).and_then(|e| Ok(e.get_password()?)).ok()
-}
-
-pub fn save_token(server: &str, token: &str) {
-    if let Err(e) = entry(server).and_then(|e| Ok(e.set_password(token)?)) {
-        warn!("the login will not be remembered: {e:#}");
-    }
-}
-
-pub fn forget_token(server: &str) {
-    let _ = entry(server).and_then(|e| Ok(e.delete_credential()?));
 }
 
 #[cfg(test)]

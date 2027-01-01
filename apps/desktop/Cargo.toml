@@ -13,16 +13,15 @@ aec = ["sleep-media-audio/aec"]
 chrono.workspace = true
 dirs.workspace = true
 url.workspace = true
+sleep-client.workspace = true
 sleep-protocol.workspace = true
 sleep-ui.workspace = true
 sleep-node-editor.workspace = true
-sleep-media-core.workspace = true
 sleep-media-audio.workspace = true
 sleep-plugin-host.workspace = true
 sleep-plugin.workspace = true
 sleep-plugin-package.workspace = true
 anyhow.workspace = true
-futures-util.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true
@@ -30,18 +29,18 @@ gpui-kit-assets.workspace = true
 # GPUI images are built from `image` frames.
 image = { version = "0.25", default-features = false }
 keyring.workspace = true
-parking_lot.workspace = true
-reqwest.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
-tokio-tungstenite.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 sleep-plugin-kit.workspace = true
+sleep-media-core.workspace = true
+# The example bot speaks to the server by itself.
+futures-util.workspace = true
+serde_json.workspace = true
+tokio-tungstenite.workspace = true
 # The examples encode test pictures.
 openh264.workspace = true
 opus.workspace = true

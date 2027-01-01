@@ -13,11 +13,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use sleep_client::settings::Settings;
 use sleep_plugin::PLUGIN_FILE;
 use sleep_plugin_host::loader;
 use sleep_plugin_package::{Manifest, Package};
-
-use crate::settings::Settings;
 
 /// What to do without a video plugin. Which one works on this system is not for the
 /// client to know.
@@ -28,7 +27,7 @@ pub fn directory() -> Result<PathBuf> {
 }
 
 /// Where a plugin keeps files of its own. Reinstalling it leaves them alone.
-pub fn data(folder: &str) -> Result<PathBuf> {
+pub fn files(folder: &str) -> Result<PathBuf> {
     Ok(dirs::config_dir().context("no config directory")?.join("sleep").join("files").join(folder))
 }
 
@@ -65,7 +64,7 @@ fn list_in(plugins: &Path) -> Vec<Installed> {
     found
 }
 
-pub fn load(name: &str) -> Result<()> {
+fn load(name: &str) -> Result<()> {
     let folder = directory()?.join(name);
     loader::load(&folder).map(drop).map_err(|e| anyhow!(e))
 }
@@ -131,7 +130,7 @@ fn note(plugins: &Path, id: impl AsRef<OsStr>) -> PathBuf {
     plugins.join(INCOMING).join(name)
 }
 
-/// Deletes a plugin that has been switched off. Its [data] stays.
+/// Deletes a plugin that has been switched off. Its [files] stay.
 pub fn uninstall(id: &str) -> Result<()> {
     uninstall_in(&directory()?, id, loader::is_in_memory(id))
 }
@@ -181,14 +180,13 @@ fn finish_installing(plugins: &Path) -> Vec<String> {
 }
 
 /// Loads what the user has agreed to. Returns what they should know.
-pub fn start(settings: &mut Settings) -> Vec<String> {
+pub fn start(settings: &Settings) -> Vec<String> {
     let mut notices = directory().map(|d| finish_installing(&d)).unwrap_or_default();
     for name in &settings.plugins {
         if let Err(e) = load(name) {
             notices.push(format!("Плагин «{name}» не загрузился: {e}"));
         }
     }
-    settings.sound.complete();
     notices
 }
 

@@ -2,25 +2,23 @@
 
 mod app;
 mod assets;
-mod backend;
-mod model;
 mod plugins;
-mod settings;
-mod voice;
+mod storage;
 
 use anyhow::Result;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
 use gpui_component::Root;
+use sleep_client::Client;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,sleep=info,sleep_desktop=info"));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("warn,sleep=info,sleep_client=info,sleep_desktop=info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let mut settings = settings::Settings::load();
-    let notices = plugins::start(&mut settings);
-    let (backend, updates) = backend::Backend::start(settings.clone())?;
+    let settings = storage::load();
+    let notices = plugins::start(&settings);
+    let (client, updates) = Client::start(settings, storage::Disk)?;
 
     let application = gpui_platform::application().with_assets(assets::Assets);
     // Files opened with Sleep in the system's file manager.
@@ -56,7 +54,7 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| app::AppView::new(settings, notices, backend, updates, files, window, cx));
+            let view = cx.new(|cx| app::AppView::new(client, notices, updates, files, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         });
         cx.spawn(async move |cx| {

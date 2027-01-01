@@ -17,8 +17,8 @@ use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
 use super::{AppView, Ask, Center, Deleting, Pending, Stage, TYPING_SHOWN, Tab};
-use crate::backend::Command;
-use crate::settings::{Heard, Volumes};
+use sleep_client::Command;
+use sleep_client::settings::{Heard, Volumes};
 
 type Cx<'a> = Context<'a, AppView>;
 
@@ -178,7 +178,7 @@ impl AppView {
                         ),
                 )
         } else if self.restarting {
-            let about = if self.session.voice.is_some() {
+            let about = if self.client.model.room.is_some() {
                 "Новая версия плагина заработает после перезапуска. Вы выйдете из голосового канала"
             } else {
                 "Новая версия плагина заработает после перезапуска"
@@ -221,7 +221,7 @@ impl AppView {
         let hidden = self.session.chat_hidden && self.session.watching.is_some() && self.center == Center::Content;
         let chat = (!hidden).then(|| {
             if let Some(channel) = self.session.selected {
-                self.model.unread.remove(&channel);
+                self.client.model.unread.remove(&channel);
             }
             let place = div().h_full().min_w_0();
             let place = if beside {
@@ -244,7 +244,7 @@ impl AppView {
             .flex()
             .flex_col()
             .child(self.top_bar(cx))
-            .when(!self.session.online, |d| {
+            .when(!self.client.model.reachable, |d| {
                 d.child(div().px_4().py_1().text_xs().text_color(color::moon()).child("Нет связи, переподключаюсь…"))
             })
             .child(div().flex_1().min_h_0().child(middle))
@@ -259,7 +259,7 @@ impl AppView {
     }
 
     fn top_bar(&self, cx: &mut Cx) -> impl IntoElement {
-        let host = self.settings.server.split("://").last().unwrap_or_default().to_owned();
+        let host = self.client.settings.server.split("://").last().unwrap_or_default().to_owned();
         let handle = |id: &'static str| {
             div().id(id).h(px(48.0)).when(cfg!(target_os = "macos"), |d| {
                 d.on_mouse_down(MouseButton::Left, |event, window, _| {
@@ -379,8 +379,8 @@ impl AppView {
             }
         };
         let title = match size {
-            Some((width, height)) if wide => format!("{} · {width}×{height}", self.model.name(user)),
-            _ => self.model.name(user).to_owned(),
+            Some((width, height)) if wide => format!("{} · {width}×{height}", self.client.model.name(user)),
+            _ => self.client.model.name(user).to_owned(),
         };
         let volume = self.volume(user, Heard::Screen, cx).into_any_element();
         let [before, after] = self.around(&Region::Screen, cx);
@@ -438,14 +438,14 @@ impl AppView {
 
     /// Everybody on the server.
     fn members_view(&self, cx: &mut Cx) -> impl IntoElement {
-        let people = self.model.members();
-        let split = people.partition_point(|u| self.model.online.contains(&u.id));
+        let people = self.client.model.members();
+        let split = people.partition_point(|u| self.client.model.online.contains(&u.id));
         let actions = div()
             .flex_none()
             .flex()
             .items_center()
             .gap_2()
-            .when(self.model.my_role().can_invite(), |d| {
+            .when(self.client.model.my_role().can_invite(), |d| {
                 d.child(
                     Button::new("invite")
                         .small()
@@ -453,7 +453,7 @@ impl AppView {
                         .icon(icon("user-plus"))
                         .label("Пригласить")
                         .disabled(self.session.invite.is_some())
-                        .on_click(act(cx, |this, _| this.backend.send(Command::CreateInvite))),
+                        .on_click(act(cx, |this, _| this.client.send(Command::CreateInvite))),
                 )
             })
             .child(self.close_button(cx));
@@ -486,10 +486,13 @@ impl AppView {
                 Role::Admin => Some("админ"),
                 Role::Member => None,
             };
-            let me = Some(u.id) == self.model.me;
-            let name = if me { format!("{} (вы)", u.display_name) } else { u.display_name.clone() };
-            let room =
-                self.model.voice.get(&u.id).and_then(|v| self.model.channel(v.channel_id)).map(|c| c.name.clone());
+            let room = self
+                .client
+                .model
+                .voice
+                .get(&u.id)
+                .and_then(|v| self.client.model.channel(v.channel_id))
+                .map(|c| c.name.clone());
             let [before, after] = self.around(&Region::Person(u.id.0), cx);
             div()
                 .relative()
@@ -500,7 +503,7 @@ impl AppView {
                 .when(!online, |d| d.opacity(0.45))
                 .children(before)
                 .child(avatar(&u.display_name, u.id.0, 28.0, false))
-                .child(div().min_w_0().child(full_name(("member", u.id.0 as usize), name)))
+                .child(div().min_w_0().child(full_name(("member", u.id.0 as usize), u.display_name.clone())))
                 .children(room.map(|r| div().min_w_0().truncate().text_xs().text_color(color::moon()).child(r)))
                 .children(role.map(|r| div().flex_none().text_xs().text_color(color::faint()).child(r)))
                 .children(after)
@@ -517,8 +520,8 @@ impl AppView {
 
     /// Keep the call controls below both the chat and the native video surface.
     fn strip(&self, cx: &mut Cx) -> impl IntoElement {
-        let room = self.session.voice.as_ref().map(|v| {
-            let name = self.model.channel(v.channel).map(|c| c.name.clone()).unwrap_or_default();
+        let room = self.client.model.room.as_ref().map(|v| {
+            let name = self.client.model.channel(v.channel).map(|c| c.name.clone()).unwrap_or_default();
             if v.connected {
                 (name, color::voice())
             } else {
@@ -542,7 +545,7 @@ impl AppView {
             .child(div().flex_none().flex().gap_1().child(self.sound_switches(cx)).child(self.room_switches(cx)))
             .child(div().flex_none().w(px(1.0)).h_5().bg(color::line()))
             .child(div().flex_1().min_w_0().text_color(tone).child(full_name("shown-room", room)))
-            .when(self.session.voice.is_some(), |d| {
+            .when(self.client.model.room.is_some(), |d| {
                 d.child(
                     icon_button("leave", "phone-off", "Выйти из комнаты")
                         .label("Выйти из комнаты")
@@ -558,7 +561,8 @@ impl AppView {
     /// Always there. Each half scrolls on its own, so that many topics never push the rooms
     /// out of sight.
     fn channels(&self, cx: &mut Cx) -> impl IntoElement {
-        let rooms: Vec<_> = self.model.channels.iter().filter(|c| c.kind == ChannelKind::Voice).cloned().collect();
+        let rooms: Vec<_> =
+            self.client.model.channels.iter().filter(|c| c.kind == ChannelKind::Voice).cloned().collect();
         let half = || div().min_w_0().flex().flex_col().gap_1();
         let [before, after] = self.around(&Region::Channels, cx);
         div()
@@ -597,7 +601,7 @@ impl AppView {
     fn list_heading(&self, kind: ChannelKind, title: &'static str, create: &'static str, cx: &mut Cx) -> Div {
         let open = self.session.creating == Some(kind);
         section(title).flex_none().h_6().flex().items_center().justify_between().pl_2().when(
-            self.model.my_role().can_manage_channels(),
+            self.client.model.my_role().can_manage_channels(),
             |d| {
                 let (symbol, tooltip) = if open { ("x", "Не создавать") } else { ("plus", create) };
                 d.child(icon_button(create, symbol, tooltip).xsmall().on_click(cx.listener(
@@ -618,15 +622,15 @@ impl AppView {
         const MEMBER: f32 = 25.0;
         const MOVE: f32 = 50.0;
         let height = ROOM * rooms.len() as f32
-            + MEMBER * self.model.voice.len() as f32
+            + MEMBER * self.client.model.voice.len() as f32
             + if self.session.moving().is_some() { MOVE } else { 0.0 };
         // Nobody knows how high things of plugins are; only the scrollbar wants to.
         let known = rooms.iter().all(|r| !self.has_parts(&Region::Room(r.id.0)));
         let list = div().id("rooms").min_h_0().when(known, |d| d.h(px(height))).flex().flex_col().children(
             rooms.into_iter().map(|c| {
                 let id = c.id;
-                let mine = self.in_room(id);
-                let people = self.model.participants(id);
+                let mine = self.client.model.in_room(id);
+                let people = self.client.model.participants(id);
                 let count = people.len();
                 let header = div()
                     .id(("voice", id.0 as usize))
@@ -691,9 +695,9 @@ impl AppView {
     /// Somebody in a room.
     fn participant(&self, p: VoiceState, mine: bool, height: f32, cx: &mut Cx) -> AnyElement {
         let user = p.user_id;
-        let me = Some(user) == self.model.me;
-        let name = self.model.name(user).to_owned();
-        let speaking = self.model.speaking.contains(&user);
+        let me = Some(user) == self.client.model.me;
+        let name = self.client.model.name(user).to_owned();
+        let speaking = self.client.model.speaking.contains(&user);
         let [before, after] = self.around(&Region::Person(user.0), cx);
         // Only those we hear have something to set.
         let menu = mine && self.has_menu(p);
@@ -725,7 +729,7 @@ impl AppView {
                     .items_center()
                     .gap_2()
                     .child(avatar(&name, user.0, 20.0, speaking))
-                    .child(div().min_w_0().truncate().child(if me { format!("{name} (вы)") } else { name }))
+                    .child(div().min_w_0().truncate().child(name))
                     // It would cover the menu.
                     .when(self.session.tuned.is_none(), |d| {
                         d.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
@@ -791,10 +795,10 @@ impl AppView {
 
     /// What of somebody can be made louder or quieter. Of our own sounds, we hear the clips.
     fn heard(&self, p: VoiceState) -> Vec<(Heard, &'static str, &'static str)> {
-        let mine = Some(p.user_id) == self.model.me;
+        let mine = Some(p.user_id) == self.client.model.me;
         [
             (Heard::Voice, "volume-2", "Голос", !mine),
-            (Heard::Sounds, "music", "Саундпад", !mine || self.settings.plays_sounds()),
+            (Heard::Sounds, "music", "Саундпад", !mine || self.client.settings.plays_sounds()),
             (Heard::Screen, "monitor-up", "Стрим", !mine && p.sharing),
         ]
         .into_iter()
@@ -804,10 +808,10 @@ impl AppView {
     }
 
     fn participant_menu(&mut self, cx: &mut Cx) -> Option<Div> {
-        let state = *self.model.voice.get(&self.session.tuned?).filter(|v| self.in_room(v.channel_id))?;
+        let state =
+            *self.client.model.voice.get(&self.session.tuned?).filter(|v| self.client.model.in_room(v.channel_id))?;
         let user = state.user_id;
-        let me = Some(user) == self.model.me;
-        let name = self.model.name(user).to_owned();
+        let name = self.client.model.name(user).to_owned();
         let [before, after] = self.around(&Region::PersonMenu(user.0), cx);
         let mut menu = div()
             .relative()
@@ -830,13 +834,9 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(avatar(&name, user.0, 24.0, self.model.speaking.contains(&user)))
+                    .child(avatar(&name, user.0, 24.0, self.client.model.speaking.contains(&user)))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(full_name("tuned-name", if me { format!("{name} (вы)") } else { name })),
+                        div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(full_name("tuned-name", name)),
                     )
                     .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(act(cx, |this, _| {
                         this.session.tuned = None;
@@ -856,7 +856,7 @@ impl AppView {
     /// Always at the same place, so that the microphone is found without looking.
     fn sound_switches(&self, cx: &mut Cx) -> impl IntoElement {
         let checking = self.nodes.check.is_some();
-        let quiet = self.muted || self.deafened || checking;
+        let quiet = self.client.model.muted || self.client.model.deafened || checking;
         let mute = icon_button(
             "mute",
             if quiet { "mic-off" } else { "mic" },
@@ -870,17 +870,17 @@ impl AppView {
         .on_click(act(cx, |this, _| this.toggle_muted()));
         let deafen = icon_button(
             "deafen",
-            if self.deafened { "headphone-off" } else { "headphones" },
-            if self.deafened { "Включить звук" } else { "Выключить звук" },
+            if self.client.model.deafened { "headphone-off" } else { "headphones" },
+            if self.client.model.deafened { "Включить звук" } else { "Выключить звук" },
         )
-        .map(|b| if self.deafened { b.danger() } else { b.outline() })
+        .map(|b| if self.client.model.deafened { b.danger() } else { b.outline() })
         .on_click(act(cx, |this, _| this.toggle_deafened()));
         div().flex_none().flex().gap_1().child(mute).child(deafen)
     }
 
     fn room_switches(&self, cx: &mut Cx) -> impl IntoElement {
         let row = div().flex_none().flex().items_center().gap_1();
-        if self.session.voice.is_none() {
+        if self.client.model.room.is_none() {
             return row;
         }
         let [before, after] = self.around(&Region::Switches, cx);
@@ -919,10 +919,11 @@ impl AppView {
         let id = channel.id;
         let (tooltip, question) = match channel.kind {
             ChannelKind::Text => ("Удалить тему", "Удалить?"),
-            ChannelKind::Voice if self.in_room(id) => ("Удалить комнату", "Удалить и выйти?"),
+            ChannelKind::Voice if self.client.model.in_room(id) => ("Удалить комнату", "Удалить и выйти?"),
             ChannelKind::Voice => ("Удалить комнату", "Удалить?"),
         };
-        self.model
+        self.client
+            .model
             .my_role()
             .can_manage_channels()
             .then(|| self.bin(Deleting::Channel(id), tooltip, question, channel_group(id), cx))
@@ -955,10 +956,10 @@ impl AppView {
     // ---- the conversation in writing ----
 
     fn topics(&self, cx: &mut Cx) -> impl IntoElement {
-        let topics = self.model.channels.iter().filter(|c| c.kind == ChannelKind::Text).map(|c| {
+        let topics = self.client.model.channels.iter().filter(|c| c.kind == ChannelKind::Text).map(|c| {
             let id = c.id;
             let draft = self.session.drafts.contains_key(&id);
-            let unread = self.model.unread.contains(&id);
+            let unread = self.client.model.unread.contains(&id);
             let name = c.name.clone();
             let [before, after] = self.around(&Region::Topic(id.0), cx);
             div()
@@ -996,11 +997,11 @@ impl AppView {
     }
 
     fn chat_view(&self, cx: &mut Cx) -> impl IntoElement {
-        let channel = self.session.selected.and_then(|id| self.model.channel(id));
+        let channel = self.session.selected.and_then(|id| self.client.model.channel(id));
         let Some(channel) = channel else {
             return div().size_full().child(empty("Тем пока нет", "Их создаёт владелец или администратор"));
         };
-        let history = self.model.histories.get(&channel.id);
+        let history = self.client.model.histories.get(&channel.id);
         let messages = if history.is_none_or(|h| h.messages.is_empty()) {
             let (title, hint) = if history.is_some_and(|h| h.loaded()) {
                 ("Пока тихо", "Напишите первое сообщение")
@@ -1019,7 +1020,7 @@ impl AppView {
             .typing
             .iter()
             .filter(|(_, (c, at))| *c == channel.id && at.elapsed() < TYPING_SHOWN)
-            .map(|(user, _)| self.model.name(*user))
+            .map(|(user, _)| self.client.model.name(*user))
             .collect();
         let typing = match typing.as_slice() {
             [] => String::new(),
@@ -1077,15 +1078,15 @@ impl AppView {
     }
 
     fn message_row(&mut self, index: usize, cx: &mut Cx) -> AnyElement {
-        let history = self.session.selected.and_then(|c| self.model.histories.get(&c));
+        let history = self.session.selected.and_then(|c| self.client.model.histories.get(&c));
         let Some((history, m)) = history.and_then(|h| Some((h, h.messages.get(index)?))) else {
             return div().into_any_element();
         };
         let previous = index.checked_sub(1).and_then(|i| history.messages.get(i));
         let grouped = previous.is_some_and(|p| p.author_id == m.author_id && m.created_at - p.created_at < GROUP_MS);
         let (id, author) = (m.id, m.author_id);
-        let deletable = Some(author) == self.model.me || self.model.my_role().can_manage_messages();
-        let name = self.model.name(author).to_owned();
+        let deletable = Some(author) == self.client.model.me || self.client.model.my_role().can_manage_messages();
+        let name = self.client.model.name(author).to_owned();
         let group = SharedString::from(format!("message-{id}"));
         let tint = person(author.0);
         let [before, after] = self.around(&Region::Message(id.0), cx);
@@ -1121,7 +1122,7 @@ impl AppView {
             .child(if grouped {
                 div().w(px(32.0)).flex_none()
             } else {
-                avatar(self.model.name(author), author.0, 32.0, false)
+                avatar(self.client.model.name(author), author.0, 32.0, false)
             })
             .child(body)
             .children(deletable.then(|| self.bin(Deleting::Message(id), "Удалить сообщение", "Удалить?", group, cx)));
@@ -1171,21 +1172,23 @@ impl AppView {
     }
 
     fn account_group(&self, cx: &mut Cx) -> impl IntoElement {
-        let name = self.model.me.map(|me| self.model.name(me).to_owned()).unwrap_or_default();
+        let name = self.client.model.me.map(|me| self.client.model.name(me).to_owned()).unwrap_or_default();
         div()
             .flex()
             .flex_col()
             .items_start()
             .gap_3()
             .child(
-                div().child(name).child(div().text_xs().text_color(color::muted()).child(self.settings.server.clone())),
+                div()
+                    .child(name)
+                    .child(div().text_xs().text_color(color::muted()).child(self.client.settings.server.clone())),
             )
             .child(
                 Button::new("sign-out")
                     .outline()
                     .icon(icon("log-out"))
                     .label("Выйти из аккаунта")
-                    .on_click(cx.listener(|this, _, _, _| this.backend.send(Command::SignOut))),
+                    .on_click(cx.listener(|this, _, _, _| this.client.send(Command::SignOut))),
             )
     }
 
@@ -1196,7 +1199,7 @@ impl AppView {
             .enumerate()
             .map(|(i, plugin)| {
                 let name = &plugin.folder;
-                let allowed = self.settings.plugins.contains(name);
+                let allowed = self.client.settings.plugins.contains(name);
                 let asking = match &self.session.pending {
                     Some(Pending::Plugin(asked, ask)) if asked == name => Some(*ask),
                     _ => None,
@@ -1214,10 +1217,7 @@ impl AppView {
                 let target = name.clone();
                 let button = Button::new(("plugin", i)).small();
                 let button = if allowed {
-                    button
-                        .outline()
-                        .label("Выключить")
-                        .on_click(act(cx, move |this, cx| this.forbid_plugin(&target, cx)))
+                    button.outline().label("Выключить").on_click(act(cx, move |this, _| this.forbid_plugin(&target)))
                 } else {
                     let sure = asking == Some(Ask::Allow);
                     danger(button, sure)
@@ -1292,9 +1292,9 @@ impl AppView {
 
     fn device_group(&self, title: &'static str, input: bool, cx: &mut Cx) -> impl IntoElement {
         let (names, current) = if input {
-            (&self.devices.0, &self.settings.input_device)
+            (&self.devices.0, &self.client.settings.input_device)
         } else {
-            (&self.devices.1, &self.settings.output_device)
+            (&self.devices.1, &self.client.settings.output_device)
         };
         let options = std::iter::once(None).chain(names.iter().cloned().map(Some));
         let rows: Vec<_> = options
@@ -1303,11 +1303,11 @@ impl AppView {
                 let label = name.clone().unwrap_or_else(|| "Как в системе".into());
                 choice((title, i), label, *current == name).on_click(act(cx, move |this, _| {
                     if input {
-                        this.settings.input_device = name.clone();
+                        this.client.settings.input_device = name.clone();
                     } else {
-                        this.settings.output_device = name.clone();
+                        this.client.settings.output_device = name.clone();
                     }
-                    this.save_settings();
+                    this.client.save_settings();
                 }))
             })
             .collect();
@@ -1324,7 +1324,7 @@ impl AppView {
         label: &'static str,
         cx: &mut Cx,
     ) -> impl IntoElement + use<> {
-        let silent = self.settings.volume(user, heard) == 0;
+        let silent = self.client.settings.volume(user, heard) == 0;
         let volume = self.volume(user, heard, cx);
         div()
             .child(
@@ -1340,7 +1340,7 @@ impl AppView {
 
     /// How loud something of a participant is, only for us. A click on the number resets it.
     fn volume(&mut self, user: UserId, heard: Heard, cx: &mut Cx) -> impl IntoElement + use<> {
-        let volume = self.settings.volume(user, heard);
+        let volume = self.client.settings.volume(user, heard);
         let slider = self.fader(user, heard, cx);
         let label = match heard {
             Heard::Voice => "Голос",
@@ -1357,7 +1357,7 @@ impl AppView {
                     Slider::new(&slider)
                         .bg(color::moon())
                         .text_color(color::text())
-                        .accessibility_label(format!("{label}: {}", self.model.name(user))),
+                        .accessibility_label(format!("{label}: {}", self.client.model.name(user))),
                 ),
             )
             .child(

@@ -31,11 +31,13 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // The client. Sound knows what a node is, but not where it comes from.
     ("sleep-media-audio", &["sleep-dsp", "sleep-graph", "sleep-plugin"]),
     ("sleep-node-editor", &["sleep-graph", "sleep-ui"]),
+    // Everything but the window: the base of bots as well.
+    ("sleep-client", &["sleep-media-audio", "sleep-media-core", "sleep-plugin", "sleep-plugin-host", "sleep-protocol"]),
     (
         "sleep-desktop",
         &[
+            "sleep-client",
             "sleep-media-audio",
-            "sleep-media-core",
             "sleep-node-editor",
             "sleep-plugin",
             "sleep-plugin-host",
@@ -49,6 +51,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("sleep-media-sfu", &["sleep-media-core", "sleep-protocol"]),
     ("sleep-server", &["sleep-auth", "sleep-media-core", "sleep-media-sfu", "sleep-protocol", "sleep-storage"]),
 ];
+
+/// Those that draw. Everything else has to run without a window.
+const DRAWS: &[&str] = &["sleep-ui", "sleep-node-editor", "sleep-desktop"];
 
 struct Crate {
     name: String,
@@ -93,6 +98,9 @@ fn every_crate_uses_only_what_it_may() {
         let uses: BTreeSet<_> = uses.iter().map(String::as_str).collect();
         let forbidden = uses.intersection(&ours).filter(|used| !may.contains(used));
         wrong.extend(forbidden.map(|used| format!("{name} must not use {used}")));
+        if uses.iter().any(|used| used.starts_with("gpui")) && !DRAWS.contains(&name.as_str()) {
+            wrong.push(format!("{name} must not use GPUI"));
+        }
         if !is_plugin && uses.contains("libloading") && name != "sleep-plugin-host" {
             wrong.push(format!("{name} must not open libraries: that is for sleep-plugin-host"));
         }

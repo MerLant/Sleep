@@ -1,0 +1,29 @@
+[package]
+name = "sleep-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sleep-media-audio.workspace = true
+sleep-media-core.workspace = true
+sleep-plugin.workspace = true
+sleep-plugin-host.workspace = true
+sleep-protocol.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# The tests run against a real server.
+sleep-server.workspace = true
+tempfile = "3"
+toml.workspace = true

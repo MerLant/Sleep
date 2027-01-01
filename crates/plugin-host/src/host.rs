@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
@@ -49,7 +48,7 @@ pub struct Host {
 
 struct Shown {
     place: Place,
-    view: Rc<View>,
+    view: Arc<View>,
 }
 
 impl Host {
@@ -142,7 +141,7 @@ impl Host {
     }
 
     pub fn show(&mut self, parts: Vec<Part>) {
-        self.parts = parts.into_iter().map(|p| Shown { place: p.place, view: Rc::new(p.view) }).collect();
+        self.parts = parts.into_iter().map(|p| Shown { place: p.place, view: Arc::new(p.view) }).collect();
         self.fresh = true;
     }
 
@@ -154,12 +153,12 @@ impl Host {
     }
 
     /// Everything that is shown, wherever.
-    pub fn views(&self) -> impl Iterator<Item = &Rc<View>> {
+    pub fn views(&self) -> impl Iterator<Item = &Arc<View>> {
         self.parts.iter().map(|p| &p.view)
     }
 
     /// The title and the content of one of its pages.
-    pub fn page(&self, page: &str) -> Option<(&str, &Rc<View>)> {
+    pub fn page(&self, page: &str) -> Option<(&str, &Arc<View>)> {
         self.parts.iter().find_map(|p| match &p.place {
             Place::Page { id, title } if id == page => Some((title.as_str(), &p.view)),
             _ => None,
@@ -181,7 +180,7 @@ pub struct Beside {
     /// Different for everything in one place.
     pub number: usize,
     pub side: Side,
-    pub view: Rc<View>,
+    pub view: Arc<View>,
 }
 
 /// What all plugins show, sorted by where.
@@ -324,7 +323,7 @@ mod tests {
                 plugin: "one",
                 number: *id as usize,
                 side: Side::After,
-                view: Rc::new(text(*t)),
+                view: Arc::new(text(*t)),
             });
             let regions = texts.iter().zip(shown).map(|((id, _), b)| (Region::Message(*id), vec![b])).collect();
             Parts { regions, window: vec![] }

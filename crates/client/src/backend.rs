@@ -1,4 +1,4 @@
-//! Everything that is not UI, on its own tokio runtime. The UI sends
+//! Everything that is not UI, on its own tokio runtime. The program sends
 //! [`Command`]s and receives [`Update`]s; neither side ever waits.
 
 use std::any::Any;
@@ -14,6 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sleep_media_audio::{AudioEngine, Check, Meters};
 use sleep_media_core::{PeerEvent, local_ip_towards};
 use sleep_plugin::stream::Feed;
+use sleep_plugin::ui;
 use sleep_plugin_host::host;
 use sleep_plugin_host::viewer::{Picture, Shown, Viewer};
 use sleep_protocol::*;
@@ -23,7 +24,8 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::settings::{self, Heard, Settings};
+use crate::settings::{Heard, Settings};
+use crate::storage::Storage;
 use crate::voice::{Voice, alone};
 
 pub struct Credentials {
@@ -84,12 +86,20 @@ pub enum Update {
     /// The channel we are in or joining.
     Voice(Option<ChannelId>),
     VoiceConnected,
+    Muted {
+        muted: bool,
+        deafened: bool,
+    },
     Speaking {
         user: UserId,
         speaking: bool,
     },
-    /// What the plugin with this folder draws in the window, or wants.
+    /// From the plugin with this folder. Goes no further than [`Client`](crate::Client).
     Plugin(&'static str, host::Event),
+    /// What plugins draw has changed.
+    PluginsShown,
+    /// What the plugin with this folder wants of the window.
+    PluginUi(&'static str, ui::Action),
     Devices {
         inputs: Vec<String>,
         outputs: Vec<String>,
@@ -106,6 +116,22 @@ pub enum Update {
     Meters(Meters),
 }
 
+impl Update {
+    /// The channel whose messages it changes.
+    pub fn messages_of(&self) -> Option<ChannelId> {
+        match self {
+            Self::History(HistoryRequest { channel, .. }, _) => Some(*channel),
+            Self::Server(
+                ServerEvent::MessageCreated { message: Message { channel_id, .. } }
+                | ServerEvent::MessageUpdated { message: Message { channel_id, .. } }
+                | ServerEvent::MessageDeleted { channel_id, .. }
+                | ServerEvent::ChannelDeleted { channel_id },
+            ) => Some(*channel_id),
+            _ => None,
+        }
+    }
+}
+
 /// The newest picture of a viewer that does not draw by itself. The UI takes it;
 /// older ones are dropped.
 #[derive(Clone, Default)]
@@ -117,26 +143,30 @@ impl Screen {
     }
 }
 
-#[derive(Clone)]
-pub struct Backend {
+pub(crate) struct Backend {
     commands: UnboundedSender<Command>,
     updates: UnboundedSender<Update>,
 }
 
 impl Backend {
-    pub fn start(settings: Settings) -> Result<(Self, UnboundedReceiver<Update>)> {
+    pub fn start(settings: Settings, storage: Arc<dyn Storage>) -> Result<(Self, UnboundedReceiver<Update>)> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (commands, inbox) = unbounded_channel();
         let (updates, update_rx) = unbounded_channel();
         let shared = updates.clone();
         std::thread::Builder::new().name("backend".into()).spawn(move || {
-            runtime.block_on(Actor::new(settings, shared).run(inbox));
+            runtime.block_on(Actor::new(settings, storage, shared).run(inbox));
         })?;
         Ok((Self { commands, updates }, update_rx))
     }
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// For the user, in line with everything else.
+    pub fn notice(&self, text: String) {
+        let _ = self.updates.send(Update::Notice(text));
     }
 
     /// Passes on what the plugin draws, or wants.
@@ -279,6 +309,7 @@ struct Login {
 
 struct Actor {
     settings: Settings,
+    storage: Arc<dyn Storage>,
     muted: bool,
     deafened: bool,
     metered: bool,
@@ -300,11 +331,12 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(settings: Settings, updates: UnboundedSender<Update>) -> Self {
+    fn new(settings: Settings, storage: Arc<dyn Storage>, updates: UnboundedSender<Update>) -> Self {
         let (internal, inbox) = unbounded_channel();
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
         Self {
             settings,
+            storage,
             muted: false,
             deafened: false,
             metered: false,
@@ -325,7 +357,7 @@ impl Actor {
 
     async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
         let server = &self.settings.server;
-        match (parse_server(server), settings::load_token(server)) {
+        match (parse_server(server), self.storage.token(server)) {
             (Ok(base), Some(token)) => self.signed_in(Api { http: self.http.clone(), base, token }),
             _ => self.update(Update::SignedOut(None)),
         }
@@ -384,7 +416,7 @@ impl Actor {
         match command {
             Command::SignIn(c) => self.sign_in(c),
             Command::SignOut => {
-                settings::forget_token(&self.settings.server);
+                self.storage.forget_token(&self.settings.server);
                 self.post(Method::POST, "/auth/logout".into(), None::<()>);
                 self.sign_out(None);
             }
@@ -424,6 +456,7 @@ impl Actor {
             }
             Command::SetMuted { muted, deafened } => {
                 (self.muted, self.deafened) = (muted, deafened);
+                self.update(Update::Muted { muted, deafened });
                 self.apply_audio();
                 self.announce();
             }
@@ -475,6 +508,7 @@ impl Actor {
         };
         let mut api = Api { http: self.http.clone(), base, token: String::new() };
         let internal = self.internal.clone();
+        let storage = self.storage.clone();
         self.settings.server = c.server.clone();
         tokio::spawn(async move {
             let result = match c.register {
@@ -491,7 +525,7 @@ impl Actor {
             };
             let _ = internal.send(match result {
                 Ok(auth) => {
-                    settings::save_token(&c.server, &auth.token);
+                    storage.save_token(&c.server, &auth.token);
                     api.token = auth.token;
                     Internal::SignedIn(api)
                 }
@@ -531,7 +565,7 @@ impl Actor {
             Internal::Reply(update) => self.update(update),
             Internal::Expired => {
                 if self.login.is_some() {
-                    settings::forget_token(&self.settings.server);
+                    self.storage.forget_token(&self.settings.server);
                     self.sign_out(Some("Сессия истекла, войдите снова".into()));
                 }
             }
@@ -839,11 +873,13 @@ async fn socket(api: &Api, internal: &UnboundedSender<Internal>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::Fixed;
 
     #[test]
     fn signing_out_discards_queued_and_late_replies() {
         let (updates, _rx) = unbounded_channel();
-        let mut actor = Actor::new(Settings::default(), updates);
+        let mut actor =
+            Actor::new(Settings::default(), Arc::new(Fixed { token: String::new(), files: "".into() }), updates);
         let old = actor.internal.clone();
         assert!(old.send(Internal::Expired).is_ok());
         actor.sign_out_quietly();

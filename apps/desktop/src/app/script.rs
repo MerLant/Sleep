@@ -9,14 +9,14 @@ use gpui::{
     Context, ExternalPaths, FileDropEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
     ScrollDelta, ScrollEvent, TouchPhase, Window,
 };
+use sleep_client::Command;
+use sleep_client::settings::Heard;
 use sleep_media_audio::Check;
 use sleep_media_audio::graph::Wire;
 use sleep_plugin::ui::{Input, View};
 use sleep_protocol::ChannelKind;
 
 use super::{AppView, Center, Tab};
-use crate::backend::Command;
-use crate::settings::Heard;
 
 pub fn start(window: &Window, cx: &mut Context<AppView>) {
     let Ok(script) = std::env::var("SLEEP_SCRIPT") else { return };
@@ -38,14 +38,15 @@ impl AppView {
     fn step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         match step.split_once(':').unwrap_or((step, "")) {
             ("join", _) => {
-                let voice = self.model.channels.iter().find(|c| c.kind == ChannelKind::Voice).map(|c| c.id);
+                let voice = self.client.model.channels.iter().find(|c| c.kind == ChannelKind::Voice).map(|c| c.id);
                 if let Some(id) = voice {
                     self.join_voice(id, None);
                 }
             }
             ("leave", _) => self.leave_voice(),
             ("watch", _) => {
-                let sharer = self.model.voice.values().find(|v| v.sharing && Some(v.user_id) != self.model.me);
+                let sharer =
+                    self.client.model.voice.values().find(|v| v.sharing && Some(v.user_id) != self.client.model.me);
                 if let Some(user) = sharer.map(|v| v.user_id) {
                     self.watch(user, window, cx);
                 }
@@ -85,11 +86,12 @@ impl AppView {
             }
             // All the volumes of the first of the others.
             ("tune", _) => {
-                self.session.tuned = self.model.voice.keys().copied().filter(|u| Some(*u) != self.model.me).min()
+                self.session.tuned =
+                    self.client.model.voice.keys().copied().filter(|u| Some(*u) != self.client.model.me).min()
             }
             // `topic:1` opens the second one.
             ("topic", i) => {
-                let mut topics = self.model.channels.iter().filter(|c| c.kind == ChannelKind::Text);
+                let mut topics = self.client.model.channels.iter().filter(|c| c.kind == ChannelKind::Text);
                 if let Some(id) = i.parse().ok().and_then(|i| topics.nth(i)).map(|c| c.id) {
                     self.select(id, window, cx);
                 }
@@ -119,14 +121,14 @@ impl AppView {
             // Nodes: `node:rn_noise` adds or removes it, `select:rn_noise` opens
             // its settings, `wire:in:0 > out:0` connects or disconnects, and
             // `put:clarity=in:0 > rn_noise:0` moves it there.
-            ("node", id) => match self.settings.sound.slot(id) {
+            ("node", id) => match self.client.settings.sound.slot(id) {
                 Some(slot) if slot.on => self.remove_node(id),
                 _ => self.add_node(id, None),
             },
             ("select", id) => self.select_node(id),
             ("wire", wire) => {
                 let Ok(wire) = Wire::try_from(wire.to_owned()) else { return };
-                if self.settings.sound.wires.contains(&wire) {
+                if self.client.settings.sound.wires.contains(&wire) {
                     self.disconnect(&wire);
                 } else {
                     self.connect(wire, cx);
@@ -151,11 +153,10 @@ impl AppView {
             // Twice in a row, like the button: the first click shows the warning.
             ("plugin", name) => self.allow_plugin(name.to_owned(), cx),
             ("plugin-remove", name) => self.remove_plugin(name, cx),
-            ("plugin-off", name) => self.forbid_plugin(name, cx),
+            ("plugin-off", name) => self.forbid_plugin(name),
             // For a window that nobody sees: it is not drawn, so a screenshot is no help.
             ("state", _) => {
-                let voice =
-                    self.session.voice.as_ref().map(|v| (v.channel.0, v.connected, self.session.streaming.is_some()));
+                let voice = self.client.model.room.map(|r| (r.channel.0, r.connected, self.client.plugins.streaming()));
                 let watching = self.watched().map(|u| u.0);
                 let moving = self.session.moving().map(|(room, watch)| (room.0, watch.map(|u| u.0)));
                 tracing::info!(?voice, ?watching, ?moving, picture = ?self.session.watching.as_ref().and_then(|w| w.size), "state");
@@ -238,7 +239,7 @@ impl AppView {
             ("quit", _) => cx.quit(),
             ("content", _) => self.center = Center::Content,
             ("mute", _) => self.toggle_muted(),
-            ("invite", _) => self.backend.send(Command::CreateInvite),
+            ("invite", _) => self.client.send(Command::CreateInvite),
             ("send", text) => {
                 self.fields.message.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
                 self.send_message(window, cx);

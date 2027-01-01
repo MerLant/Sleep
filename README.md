@@ -38,7 +38,8 @@ scripts/bundle-macos.sh
 | Крейт | Что делает |
 | --- | --- |
 | `apps/server` | REST, WebSocket, присутствие, метрики |
-| `apps/desktop` | Интерфейс (`app`), сеть (`backend`), голосовая сессия (`voice`) |
+| `apps/desktop` | Окно (`app`), в нём и то, что рисуют плагины, установка плагинов, хранение настроек и входа |
+| `crates/client` | Клиент без окна: сеть (`backend`), голосовая сессия (`voice`), состояние (`model`), включённые плагины (`plugins`), настройки |
 | `crates/protocol` | Общие типы клиента и сервера |
 | `crates/storage` | Весь SQL; схема в `migrations/` |
 | `crates/auth` | Argon2id, токены |
@@ -64,10 +65,11 @@ scripts/bundle-macos.sh
 ### Кто куда может заходить
 
 ```
-клиент ──► plugin-host ──► plugin ◄── plugin-kit ◄── плагины
-   └────► media-audio ──────►┘
+desktop ──► client ──► plugin-host ──► plugin ◄── plugin-kit ◄── плагины
+               └─────► media-audio ──────►┘
 ```
 
+- `client` не знает про окно и GPUI. Программа шлёт ему `Command` и пропускает через `Client` каждый `Update`. Окно — одна из таких программ. Плагины работают и без него: рисование и просьбы к окну остаются программе (`PluginsShown`, `PluginUi`), остальное `client` делает сам.
 - Плагин видит только `plugin` и `plugin-kit`. Ни клиента, ни его крейтов в нём нет.
 - Клиент не видит `plugin-kit` и не знает функций ни одного плагина.
 - Библиотеки плагинов открывает и вызывает только `plugin-host`. `media-audio` получает от клиента готовые узлы и не знает, откуда они.
@@ -255,7 +257,7 @@ sleep_plugin::export!(|client| {
 | `client.sound()` | Предложить узлы, изменить их параметр, отправить узлу сообщение |
 | `client.stream()` | Отдать в комнату видео со звуком, предложить просмотр чужого |
 
-Ещё есть `client.directory()` — папка плагина и `client.data()` — место для его файлов. `Client` можно клонировать и звать из любого потока. В клиенте все просьбы сходятся в одну функцию, `plugin_action` в [`plugin_ui.rs`](apps/desktop/src/app/plugin_ui.rs).
+Ещё есть `client.directory()` — папка плагина и `client.data()` — место для его файлов. `Client` можно клонировать и звать из любого потока. В клиенте все просьбы сходятся в одну функцию, `plugin_action` в [`plugins.rs`](crates/client/src/plugins.rs).
 
 Самый простой пример — [`gain.rs`](crates/plugin/examples/gain.rs), настоящий — [`plugins/soundpad`](plugins/soundpad/src/lib.rs). Библиотеки на других языках подключаются из плагина на Rust, как в [`plugins/gigaedge`](plugins/gigaedge/src/lib.rs). Плагину, который ничего не рисует, хватит `Ok(Box::new(()))`.
 

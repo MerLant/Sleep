@@ -1,8 +1,10 @@
-//! What the UI shows. Pure state: server events in, no I/O.
+//! What is going on, as far as the client knows. Pure state: updates in, no I/O.
 
 use std::collections::{HashMap, HashSet};
 
 use sleep_protocol::*;
+
+use crate::backend::{HistoryRequest, Update};
 
 #[derive(Default)]
 enum Page {
@@ -81,8 +83,22 @@ impl History {
     }
 }
 
+/// The room we are in or joining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub channel: ChannelId,
+    /// Others can hear us.
+    pub connected: bool,
+}
+
 #[derive(Default)]
 pub struct Model {
+    /// There is a connection to the server.
+    pub reachable: bool,
+    pub room: Option<Room>,
+    /// Of ourselves. Stays when we sign out.
+    pub muted: bool,
+    pub deafened: bool,
     pub me: Option<UserId>,
     pub users: HashMap<UserId, User>,
     pub channels: Vec<Channel>,
@@ -130,9 +146,48 @@ impl Model {
         self.channels.sort_by_key(|c| (c.position, c.id));
     }
 
+    pub fn in_room(&self, channel: ChannelId) -> bool {
+        self.room.is_some_and(|r| r.channel == channel)
+    }
+
+    /// Has to see every update, in order.
+    pub fn update(&mut self, update: &Update) {
+        match update {
+            Update::SignedOut(_) => {
+                *self = Self { muted: self.muted, deafened: self.deafened, ..Self::default() };
+            }
+            Update::Online(online) => self.reachable = *online,
+            Update::Server(event) => self.apply(event.clone()),
+            // The WebSocket may have delivered the channel (or a rename) first.
+            Update::Created(channel) if self.channel(channel.id).is_none() => self.put_channel(channel.clone()),
+            Update::History(HistoryRequest { id, channel, before }, page) => {
+                if let Some(history) = self.histories.get_mut(channel) {
+                    history.finish(*id, *before, page.clone());
+                }
+            }
+            Update::Voice(channel) => {
+                self.room = channel.map(|channel| Room { channel, connected: false });
+                self.speaking.clear();
+            }
+            Update::VoiceConnected => {
+                if let Some(room) = &mut self.room {
+                    room.connected = true;
+                }
+            }
+            Update::Muted { muted, deafened } => (self.muted, self.deafened) = (*muted, *deafened),
+            Update::Speaking { user, speaking: true } => {
+                self.speaking.insert(*user);
+            }
+            Update::Speaking { user, speaking: false } => {
+                self.speaking.remove(user);
+            }
+            _ => {}
+        }
+    }
+
     /// Every event may arrive twice (snapshot plus queued changes), so all
     /// updates are idempotent.
-    pub fn apply(&mut self, event: ServerEvent) {
+    fn apply(&mut self, event: ServerEvent) {
         match event {
             ServerEvent::Ready { me, users, channels, online, voice, .. } => {
                 self.me = Some(me);
@@ -253,6 +308,23 @@ mod tests {
         assert_eq!(before, Some(MessageId(1)));
         h.finish(id, before, None);
         assert_eq!(h.request(true).unwrap().1, before);
+    }
+
+    #[test]
+    fn signing_out_forgets_all_but_the_switches() {
+        let mut m = Model::default();
+        m.update(&Update::Online(true));
+        m.update(&Update::Muted { muted: true, deafened: false });
+        m.update(&Update::Voice(Some(ChannelId(1))));
+        assert!(m.in_room(ChannelId(1)) && !m.room.unwrap().connected);
+        m.update(&Update::VoiceConnected);
+        m.update(&Update::Speaking { user: UserId(2), speaking: true });
+        assert!(m.room.unwrap().connected && m.speaking.contains(&UserId(2)));
+        // Another room is a new connection.
+        m.update(&Update::Voice(Some(ChannelId(2))));
+        assert!(!m.room.unwrap().connected && m.speaking.is_empty());
+        m.update(&Update::SignedOut(None));
+        assert!(m.muted && !m.reachable && m.room.is_none());
     }
 
     #[test]

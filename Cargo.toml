@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 sleep-protocol = { path = "crates/protocol" }
+sleep-client = { path = "crates/client" }
 sleep-storage = { path = "crates/storage" }
 sleep-auth = { path = "crates/auth" }
 sleep-plugin = { path = "crates/plugin" }
@@ -24,6 +25,7 @@ sleep-media-sfu = { path = "crates/media-sfu" }
 sleep-media-audio = { path = "crates/media-audio" }
 sleep-dsp = { path = "crates/dsp" }
 sleep-ui = { path = "crates/ui" }
+sleep-server = { path = "apps/server" }
 sleep-graph = { path = "crates/graph" }
 sleep-node-editor = { path = "crates/node-editor" }
 

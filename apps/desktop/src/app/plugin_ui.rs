@@ -1,5 +1,5 @@
-//! Draws what plugins describe as [`View`]s, tells them what there is, and does what they
-//! ask for. Everything a plugin can do passes through [`AppView::plugin_action`].
+//! Draws what plugins describe as [`View`]s, and passes on what the user does with it. The
+//! rest of a plugin's life is up to `sleep-client`.
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -18,19 +18,13 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
-use sleep_media_audio::{Control, Extension};
+use sleep_client::Seen;
+use sleep_media_audio::Control;
 use sleep_plugin::ui::{self, Align, Color, Image, Input, Look, Pointer, Region, Shape, Side, Style, View, What};
-use sleep_plugin::{Action, sound, state, stream};
-use sleep_plugin_host::host::{Beside, Event, Host, Parts};
-use sleep_plugin_host::loader::{Plugin, loaded};
-use sleep_plugin_host::nodes;
-use sleep_plugin_host::viewer::Watcher;
-use sleep_protocol::ChannelKind;
+use sleep_plugin_host::host::{Beside, Parts};
 use sleep_ui::{color, icon};
 
 use super::{AppView, Center, Stage};
-use crate::backend::Command;
-use crate::plugins;
 
 type Cx<'a> = gpui::Context<'a, AppView>;
 
@@ -94,19 +88,9 @@ enum Widget {
 
 type WidgetId = (Owner, String);
 
-/// A plugin that is switched on.
-struct Running {
-    plugin: &'static Plugin,
-    host: Host,
-    /// If it can show what others stream.
-    watcher: Option<Watcher>,
-}
-
 /// Everything [`AppView`] keeps for plugins.
 #[derive(Default)]
 pub struct PluginUi {
-    /// In the order in which the plugins were switched on.
-    running: Vec<Running>,
     parts: Parts,
     widgets: HashMap<WidgetId, Widget>,
     /// Textures by the address of their pixels, which are kept so that no others get it.
@@ -115,115 +99,24 @@ pub struct PluginUi {
     stale: bool,
     /// The canvas the mouse button went down on.
     pressed: Option<WidgetId>,
-    pub(super) messages: Option<Arc<[state::Message]>>,
 }
 
 impl AppView {
     // ---- the plugins ----
 
-    /// Starts and stops them as the settings say.
-    pub fn sync_plugins(&mut self, cx: &mut Cx) {
-        let mut old = std::mem::take(&mut self.plugin_ui.running);
-        for plugin in loaded(&self.settings.plugins) {
-            let running = match old.iter().position(|r| r.plugin.folder == plugin.folder) {
-                Some(i) => old.swap_remove(i),
-                None => {
-                    let data = match plugins::data(&plugin.folder) {
-                        Ok(data) => data,
-                        Err(e) => {
-                            self.notify(format!("Плагин «{}» не запущен: {e}", plugin.folder), cx);
-                            continue;
-                        }
-                    };
-                    let host = Host::start(plugin, data, self.backend.on_plugin(&plugin.folder));
-                    Running { plugin, host, watcher: None }
-                }
-            };
-            self.plugin_ui.running.push(running);
-        }
+    /// What they draw is not the same any more, or some were switched on or off.
+    pub fn plugins_changed(&mut self) {
         if let Center::Page(folder, _) = &self.center
-            && self.host(folder).is_none()
+            && self.client.plugins.host(folder).is_none()
         {
             self.center = Center::Content;
         }
-        self.stop_orphaned_stream();
-        self.collect_parts();
-        cx.notify();
-    }
-
-    /// Only the plugin has the button that stops it.
-    fn stop_orphaned_stream(&mut self) {
-        if self.session.streaming.is_some_and(|(folder, _)| self.host(folder).is_none()) {
-            self.stop_streaming();
-        }
-    }
-
-    fn stop_streaming(&mut self) {
-        self.session.streaming = None;
-        self.backend.send(Command::Stream(None));
-    }
-
-    fn host(&self, folder: &str) -> Option<&Host> {
-        self.plugin_ui.running.iter().find(|r| r.plugin.folder == folder).map(|r| &r.host)
-    }
-
-    /// The plugin that was switched on last, if several can: what the user has just added is
-    /// what they want.
-    pub(super) fn watcher(&self) -> Option<Watcher> {
-        self.plugin_ui.running.iter().rev().find_map(|r| r.watcher)
-    }
-
-    fn collect_parts(&mut self) {
-        let parts = Parts::collect(self.plugin_ui.running.iter().map(|r| (r.plugin.folder.as_str(), &r.host)));
+        let parts = Parts::collect(self.client.plugins.hosts());
         if !parts.same_messages(&self.plugin_ui.parts) {
             self.list.remeasure();
         }
         self.plugin_ui.parts = parts;
         self.plugin_ui.stale = true;
-    }
-
-    pub fn plugin_event(&mut self, folder: &'static str, event: Event, cx: &mut Cx) {
-        // Its last words, after it was switched off.
-        let running = &mut self.plugin_ui.running;
-        let Some(i) = running.iter().position(|r| r.plugin.folder == folder) else { return };
-        match event {
-            Event::Shown(parts) => {
-                running[i].host.show(parts);
-                self.collect_parts();
-            }
-            Event::Failed(e) => {
-                running.remove(i);
-                self.stop_orphaned_stream();
-                self.collect_parts();
-                self.close_page(folder);
-                self.notify(format!("Плагин «{folder}» остановлен: {e}"), cx);
-            }
-            Event::Action(action) => self.plugin_action(i, action, cx),
-        }
-    }
-
-    /// The only way for a plugin to change something: one function for each of its doors.
-    fn plugin_action(&mut self, running: usize, action: Action, cx: &mut Cx) {
-        let plugin = self.plugin_ui.running[running].plugin;
-        match action {
-            Action::Ui(action) => self.ui_action(&plugin.folder, action, cx),
-            Action::Sound(action) => self.sound_action(plugin, action, cx),
-            Action::Stream(stream::Action::Watch(watch)) => {
-                self.plugin_ui.running[running].watcher = Some(Watcher::new(plugin, watch));
-            }
-            Action::Stream(stream::Action::Start { room, feed }) => {
-                // The room it was meant for. Otherwise it ends here, as `feed` is dropped.
-                if self.session.voice.as_ref().is_some_and(|v| v.connected && v.channel.0 == room) {
-                    self.session.streaming = Some((&plugin.folder, feed.id()));
-                    self.backend.send(Command::Stream(Some(feed)));
-                }
-            }
-            Action::Stream(stream::Action::End(id)) => {
-                if self.session.streaming == Some((&plugin.folder, id)) {
-                    self.stop_streaming();
-                }
-            }
-        }
     }
 
     fn close_page(&mut self, folder: &str) {
@@ -232,39 +125,8 @@ impl AppView {
         }
     }
 
-    fn sound_action(&mut self, plugin: &'static Plugin, action: sound::Action, cx: &mut Cx) {
-        let own = |node: &str| Extension::find(node).is_some_and(|e| e.plugin == Some(&plugin.folder));
-        match action {
-            sound::Action::Offer(kinds) => {
-                let create = move |kind, source| nodes::create(plugin, kind, source);
-                if let Err(e) = sleep_media_audio::add_nodes(&plugin.folder, kinds, create) {
-                    return self.notify(format!("Узлы плагина «{}» не добавлены: {e}", plugin.folder), cx);
-                }
-                // Those without an input are wired up when they are seen for the first time.
-                let before = self.settings.sound.clone();
-                self.settings.sound.complete();
-                if self.settings.sound != before {
-                    self.settings.save();
-                }
-                // Those that are in the graph already can run now.
-                self.backend.send(Command::Configure(Box::new(self.settings.clone())));
-            }
-            sound::Action::Configure { node, param, value } => {
-                if own(&node) {
-                    let all = self.settings.sound.nodes.iter().filter(|s| s.kind() == node);
-                    let all: Vec<_> = all.map(|s| s.id.clone()).collect();
-                    all.iter().for_each(|id| self.set_value(id, &param, value));
-                }
-            }
-            sound::Action::Message { node, message } => {
-                if own(&node) {
-                    self.backend.send(Command::Message { node, message });
-                }
-            }
-        }
-    }
-
-    fn ui_action(&mut self, folder: &'static str, action: ui::Action, cx: &mut Cx) {
+    /// The door of plugins to the window. The others lead into the client.
+    pub fn ui_action(&mut self, folder: &'static str, action: ui::Action, cx: &mut Cx) {
         match action {
             // Has never left its thread.
             ui::Action::Redraw => {}
@@ -285,7 +147,7 @@ impl AppView {
                 cx.spawn(async move |this, cx| {
                     if let Ok(Ok(Some(files))) = chosen.await {
                         let _ = this.update(cx, |this, _| {
-                            if let Some(host) = this.host(folder) {
+                            if let Some(host) = this.client.plugins.host(folder) {
                                 host.input(&id, Input::Files(files));
                             }
                         });
@@ -296,102 +158,18 @@ impl AppView {
         }
     }
 
-    /// Tells every plugin what the user sees, if that has changed.
-    fn tell_plugins(&mut self) {
-        if self.plugin_ui.running.is_empty() {
-            return;
-        }
-        let everything = self.what_plugins_know();
-        let mut all = std::mem::take(&mut self.plugin_ui.running);
-        for Running { plugin, host, .. } in &mut all {
-            let page = match &self.center {
-                Center::Page(by, id) if *by == plugin.folder => Some(id.clone()),
-                _ => None,
-            };
-            let streaming = self.session.streaming.is_some_and(|(by, _)| by == plugin.folder);
-            let nodes = self.own_nodes(&plugin.folder);
-            host.tell(state::State { page, streaming, nodes, ..everything.clone() });
-        }
-        self.plugin_ui.running = all;
-    }
-
-    fn own_nodes(&self, folder: &str) -> Vec<state::Node> {
-        let mut nodes = vec![];
-        for slot in &self.settings.sound.nodes {
-            let extension = self.settings.usable(slot.kind()).filter(|e| e.plugin == Some(folder));
-            let Some(extension) = extension else { continue };
-            let ids = extension.params.iter().map(|p| p.id.to_owned());
-            let values = ids.zip(extension.values(&slot.values)).collect();
-            nodes.push(state::Node { id: slot.kind().to_owned(), on: slot.on, values });
-        }
-        nodes
-    }
-
-    fn what_plugins_know(&mut self) -> state::State {
-        if self.stage != Stage::Main {
-            self.plugin_ui.messages = None;
-            return state::State::default();
-        }
-        let model = &self.model;
-        let messages = self
-            .plugin_ui
-            .messages
-            .get_or_insert_with(|| {
-                self.session
-                    .selected
-                    .and_then(|c| model.histories.get(&c))
-                    .into_iter()
-                    .flat_map(|h| &h.messages)
-                    .map(|m| state::Message { id: m.id.0, author: m.author_id.0, text: m.content.clone() })
-                    .collect()
-            })
-            .clone();
-        let channels = |kind: ChannelKind| {
-            let channels = model.channels.iter().filter(move |c| c.kind == kind);
-            channels.map(|c| state::Channel { id: c.id.0, name: c.name.clone() }).collect()
-        };
-        let person = |user: &sleep_protocol::User| state::Person {
-            id: user.id.0,
-            name: user.display_name.clone(),
-            online: model.online.contains(&user.id),
-            voice: model.voice.get(&user.id).map(|v| state::Voice {
-                room: v.channel_id.0,
-                speaking: model.speaking.contains(&user.id),
-                muted: v.muted,
-                deafened: v.deafened,
-                sharing: v.sharing,
-            }),
-        };
-        state::State {
-            me: model.me.map(|u| u.0),
-            people: model.members().into_iter().map(person).collect(),
-            rooms: channels(ChannelKind::Voice),
-            topics: channels(ChannelKind::Text),
-            room: self.session.voice.as_ref().map(|v| v.channel.0),
-            connected: self.session.voice.as_ref().is_some_and(|v| v.connected),
-            muted: self.muted,
-            deafened: self.deafened,
-            topic: self.session.selected.map(|c| c.0),
-            messages,
-            watching: self.watched().map(|u| u.0),
-            page: None,
-            streaming: false,
-            nodes: vec![],
-        }
-    }
-
     // ---- what the user does ----
 
     pub fn view_input(&mut self, owner: &Owner, id: &str, input: Input) {
         match owner {
             Owner::Plugin(folder) => {
-                if let Some(host) = self.host(folder) {
+                if let Some(host) = self.client.plugins.host(folder) {
                     host.input(id, input);
                 }
             }
             Owner::Node(node) => {
                 if let Input::Value(value) = input {
-                    self.set_value(node, id, value);
+                    self.client.set_value(node, id, value);
                 }
             }
         }
@@ -400,9 +178,9 @@ impl AppView {
     // ---- what is kept between two pictures ----
 
     /// Everything of plugins that is or could be shown now.
-    pub fn plugin_views(&self) -> Vec<(Owner, Rc<View>)> {
-        let plugins = self.plugin_ui.running.iter().flat_map(|Running { plugin, host, .. }| {
-            let owner = Owner::Plugin(&plugin.folder);
+    pub fn plugin_views(&self) -> Vec<(Owner, Arc<View>)> {
+        let plugins = self.client.plugins.hosts().flat_map(|(folder, host)| {
+            let owner = Owner::Plugin(folder);
             host.views().map(move |view| (owner.clone(), view.clone()))
         });
         plugins.collect()
@@ -410,8 +188,13 @@ impl AppView {
 
     /// Before anything is drawn.
     pub fn prepare_plugins(&mut self, window: &mut Window, cx: &mut Cx) {
-        self.tell_plugins();
-        self.plugin_ui.running.iter_mut().for_each(|r| r.host.drawn());
+        let page = match &self.center {
+            Center::Page(by, id) => Some((*by, id.clone())),
+            _ => None,
+        };
+        let seen = Seen { topic: self.session.selected, watching: self.watched(), page };
+        self.client.tell_plugins(&seen);
+        self.client.plugins.drawn();
         if !std::mem::take(&mut self.plugin_ui.stale) {
             return;
         }
@@ -498,7 +281,7 @@ impl AppView {
     }
 
     pub fn page_view(&self, folder: &'static str, page: &str, cx: &mut Cx) -> AnyElement {
-        let shown = self.host(folder).and_then(|h| h.page(page));
+        let shown = self.client.plugins.host(folder).and_then(|h| h.page(page));
         let body = match shown {
             Some((_, view)) => self.draw(Owner::Plugin(folder), &format!("{folder}-page-{page}"), view, false, cx),
             None => sleep_ui::empty("", "Загрузка…").into_any_element(),
