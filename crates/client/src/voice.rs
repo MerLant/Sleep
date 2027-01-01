@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
-use sleep_media_audio::graph::{Graph, ROOM};
-use sleep_media_audio::{AudioEngine, ON_REQUEST, Player};
+use sleep_media_audio::graph::{Graph, ON_REQUEST, ROOM};
+use sleep_media_audio::{AudioEngine, Player};
 use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
 use sleep_plugin::stream::{FIRST_BITRATE, Feed, Media, Picture, Received, Sink};
 use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
@@ -29,8 +29,6 @@ pub struct Voice {
     tracks: HashMap<Mid, Track>,
     /// What leaves the sound graph: a track for every exit, named after its node.
     exits: Vec<TrackSpec>,
-    /// What all of them take together, in bits per second.
-    sound: u64,
     streams: Vec<Streaming>,
     demand: Demand,
     /// What our connection takes, once that is known, while there are streams.
@@ -40,6 +38,9 @@ pub struct Voice {
     /// What the others send and is no picture.
     players: HashMap<Mid, Player>,
 }
+
+/// Kept free of pictures for every exit, in bits per second: enough for good music.
+const EXIT: u64 = 128_000;
 
 /// On which track something travels, as soon as the server has made room for it.
 type Lane = Arc<Mutex<Option<Mid>>>;
@@ -92,7 +93,7 @@ struct Receiving {
 
 /// The track of an exit. Streams have nothing but a number for a name.
 fn exit(graph: &Graph, id: &str) -> TrackSpec {
-    let on_request = graph.slot(id).is_some_and(|slot| slot.is_set(&ON_REQUEST));
+    let on_request = graph.slot(id).is_some_and(|slot| slot.values.get(ON_REQUEST).is_some_and(|on| *on != 0.0));
     TrackSpec { name: id.into(), codec: Codec::Opus, on_request, note: graph.note(id) }
 }
 
@@ -108,7 +109,6 @@ impl Voice {
             me,
             tracks: HashMap::new(),
             exits: vec![],
-            sound: 0,
             streams: vec![],
             demand,
             uplink: None,
@@ -161,7 +161,7 @@ impl Voice {
             for (mid, t) in tracks.iter().filter(|(_, t)| t.user_id != self.me) {
                 if !self.players.contains_key(mid) && self.received(t.user_id, &t.name).is_none() {
                     let player = audio.player(t.user_id.0, infos[mid].note.clone());
-                    self.players.extend(player.ok().map(|p| (*mid, p)));
+                    self.players.insert(*mid, player);
                 }
             }
         }
@@ -203,7 +203,7 @@ impl Voice {
         self.receiving.iter().find(|r| (r.user, r.name.as_str()) == (user, name))
     }
 
-    /// An Opus packet from one of our exits.
+    /// A packet from one of our exits.
     pub fn send(&self, exit: &str, time: u64, data: Arc<[u8]>) {
         if let Some(mid) = self.mid(self.me, exit) {
             let _ = self.peer.send(PeerCommand::Send(mid, Rtc::Opus, EncodedFrame { time, data }));
@@ -213,7 +213,6 @@ impl Voice {
     /// Returns whether we [publish](Self::published) something else now.
     pub fn set_exits(&mut self, graph: &Graph) -> bool {
         let new: Vec<_> = graph.exits().map(|slot| exit(graph, &slot.id)).collect();
-        self.sound = graph.exits().map(|slot| u64::from(slot.bitrate())).sum();
         new != std::mem::replace(&mut self.exits, new.clone())
     }
 
@@ -306,7 +305,7 @@ impl Voice {
         let count = self.streams.len() as u64;
         let share = |bps: u64| {
             // Leave room for the exits, retransmissions and packet headers.
-            let others = 80_000 + self.sound;
+            let others = 80_000 + EXIT * self.exits.len() as u64;
             u32::try_from((bps * 85 / 100).saturating_sub(others) / count.max(1)).unwrap_or(u32::MAX)
         };
         for s in &self.streams {

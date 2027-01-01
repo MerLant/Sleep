@@ -97,7 +97,9 @@ impl Heard {
     /// The next 10 ms: left and right.
     pub fn next(&mut self) -> [[f32; CHUNK]; 2] {
         let mut outputs = [[0.0; CHUNK]; 2];
-        self.0.process(&mut Block { inputs: &[], outputs: &mut outputs, speech: 0.0, volume: 1.0 }).unwrap();
+        self.0
+            .process(&mut Block { inputs: &[], outputs: &mut outputs, speech: 0.0, volume: 1.0, packets: &mut vec![] })
+            .unwrap();
         outputs
     }
 }

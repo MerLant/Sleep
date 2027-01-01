@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use opus::{Channels, Decoder};
-use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, SPEAKERS, Slot, Track, Wire};
-use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Meters, ONLY_SPEECH, Player, Settings, add_nodes};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ONLY_SPEECH, Port, ROOM, SPEAKERS, Slot, Track, Wire};
+use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Meters, Player, Settings, add_nodes};
 use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param, Source};
 
 /// 20 ms: one packet.
@@ -214,7 +214,9 @@ static NODES: &[Kind] = &[
 pub fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        add_nodes("test", NODES, |kind, source| (kind.create)(Path::new("/test"), source)).unwrap();
+        for (plugin, nodes) in [("test", NODES), ("channel", sleep_plugin_channel::NODES)] {
+            add_nodes(plugin, nodes, |kind, source| (kind.create)(Path::new("/test"), source)).unwrap();
+        }
     });
 }
 
@@ -305,7 +307,7 @@ pub struct Studio {
 /// Everything is sent, speech or not.
 pub fn always(mut graph: Graph) -> Settings {
     for exit in graph.nodes.iter_mut().filter(|s| s.kind() == ROOM) {
-        exit.values.insert(ONLY_SPEECH.id.into(), 0.0);
+        exit.values.insert(ONLY_SPEECH.into(), 0.0);
     }
     Settings { graph, ..Settings::default() }
 }
@@ -351,7 +353,7 @@ impl Studio {
     }
 
     pub fn add(&mut self, person: i64, note: &str) -> Player {
-        let player = self.engine.player(person, note.into()).unwrap();
+        let player = self.engine.player(person, note.into());
         self.devices.wait();
         player
     }

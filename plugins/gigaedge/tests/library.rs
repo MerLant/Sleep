@@ -42,7 +42,7 @@ fn run(node: &mut Box<dyn Node>, seconds: usize, signal: impl Fn(usize) -> f32) 
     for c in 0..chunks {
         let input = [std::array::from_fn(|i| signal(c * CHUNK + i))];
         let mut output = [[0.0; CHUNK]];
-        let mut block = Block { inputs: &input, outputs: &mut output, speech: 1.0, volume: 1.0 };
+        let mut block = Block { inputs: &input, outputs: &mut output, speech: 1.0, volume: 1.0, packets: &mut vec![] };
         let start = Instant::now();
         node.process(&mut block).unwrap();
         let took = start.elapsed();

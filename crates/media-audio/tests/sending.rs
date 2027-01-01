@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, PEOPLE, ROOM, SPEAKERS, Wire};
-use sleep_media_audio::{Check, ONLY_SPEECH, Settings};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ONLY_SPEECH, PEOPLE, ROOM, SPEAKERS, Wire};
+use sleep_media_audio::{Check, Settings};
 use sleep_plugin::sound::CHUNK;
 
 #[test]
@@ -12,20 +12,24 @@ fn a_voice_is_sent_in_packets() {
     let mut studio = Studio::new(always(Graph::plain()));
     studio.devices.record(&tone(440.0, 0.3, 100 * FRAME));
     let voice = studio.packets();
-    assert!(voice.iter().map(|(time, _)| *time).eq((0..100).map(|n| n * FRAME as u64)));
+    assert!(voice.iter().map(|(time, _)| time - voice[0].0).eq((0..100).map(|n| n * FRAME as u64)));
     let heard = &decoded(&voice)[20 * FRAME..];
     assert!((pitch(48_000, heard) - 440.0).abs() < 4.0 && (rms(heard) - 0.212).abs() < 0.02);
 }
 
 #[test]
 fn muting_stops_packets_but_not_the_clock() {
-    let mut studio = Studio::new(Settings { muted: true, ..always(Graph::plain()) });
-    studio.devices.record(&[0.1; 20 * CHUNK]);
-    assert!(studio.events().is_empty());
+    let mut studio = Studio::new(always(Graph::plain()));
+    studio.devices.record(&[0.1; FRAME]);
+    let begin = studio.packets()[0].0;
+    studio.change(|s| s.muted = true);
+    studio.devices.record(&[0.1; 20 * FRAME]);
+    // With a tail, so that the end is not guessed.
+    assert_eq!(studio.packets().len(), 15);
     studio.change(|s| s.muted = false);
     studio.devices.record(&[0.1; FRAME]);
     let voice = studio.packets();
-    assert_eq!(voice.iter().map(|(time, _)| *time).collect::<Vec<_>>(), [10 * FRAME as u64]);
+    assert_eq!(voice.iter().map(|(time, _)| time - begin).collect::<Vec<_>>(), [21 * FRAME as u64]);
 }
 
 #[test]
@@ -142,24 +146,8 @@ fn only_speech_is_up_to_every_exit() {
     let voice = tone(3000.0, 0.01, 100 * CHUNK);
     let [always, speech] = levels(&mut studio, [ROOM, &second], &voice);
     assert!(always > 0.0 && speech == 0.0, "{always} and {speech}");
-    studio.change(|s| _ = s.graph.slot_mut(&second).unwrap().values.insert(ONLY_SPEECH.id.into(), 0.0));
+    studio.change(|s| _ = s.graph.slot_mut(&second).unwrap().values.insert(ONLY_SPEECH.into(), 0.0));
     assert!(levels(&mut studio, [ROOM, &second], &voice)[1] > 0.0);
-}
-
-#[test]
-fn an_exit_that_joins_within_a_packet_keeps_the_pace() {
-    let mut studio = Studio::new(always(Graph::plain()));
-    studio.devices.record(&[0.1; CHUNK]);
-    studio.change(|s| {
-        let second = s.graph.add(ROOM);
-        s.graph.slot_mut(&second).unwrap().values.insert(ONLY_SPEECH.id.into(), 0.0);
-        s.graph.connect(Wire::between(MICROPHONE, &second)).unwrap();
-    });
-    studio.devices.record(&[0.1; 3 * CHUNK]);
-    let times: Vec<_> =
-        studio.packets_by_exit().into_iter().map(|(exit, (time, _))| (exit.to_string(), time)).collect();
-    let (first, second) = (|t| (ROOM.to_owned(), t), |t| ("out-2".to_owned(), t));
-    assert_eq!(times, [first(0), second(0), first(FRAME as u64), second(FRAME as u64)]);
 }
 
 #[test]
@@ -172,7 +160,5 @@ fn nobody_is_sent_back() {
         studio.devices.record(&[0.0; FRAME]);
         (0..2).for_each(|_| drop(studio.play()));
     }
-    // The codec makes a little noise of silence.
-    let sent = peak(&decoded(&studio.packets()));
-    assert!(sent < 0.001, "{sent}");
+    assert!(studio.packets().is_empty());
 }

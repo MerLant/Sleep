@@ -18,6 +18,7 @@ fn bad_values_are_repaired() {
 
 #[test]
 fn an_id_is_taken_once() {
+    install();
     const KIND: Kind = Kind {
         id: "taken",
         name: "",

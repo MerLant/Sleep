@@ -3,8 +3,9 @@
 mod common;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MAX_EXITS, MICROPHONE, PEOPLE, ROOM, SPEAKERS, STREAMS, Wire};
-use sleep_media_audio::{ON_REQUEST, ONLY_SPEECH};
+use sleep_media_audio::graph::{
+    Graph, MAX_EXITS, MICROPHONE, ON_REQUEST, ONLY_SPEECH, PEOPLE, ROOM, SPEAKERS, STREAMS, Wire,
+};
 use sleep_plugin::sound::{Kind, MONO, Ports, STEREO};
 
 /// Without those that go straight through.
@@ -134,12 +135,13 @@ fn what_a_plugin_brings_is_wired_up_once() {
     let mut g = Graph::plain();
     g.introduce(&source(BEEPER, MONO, false));
     assert_eq!(wires(&g), ["beeper:0 > out-2:0", "beeper:0 > speakers:0"]);
-    let values = |g: &Graph, id: &str| [ONLY_SPEECH, ON_REQUEST].map(|switch| g.slot(id).unwrap().is_set(&switch));
-    assert_eq!((values(&g, ROOM), values(&g, "out-2")), ([true, false], [false, false]));
+    let values =
+        |g: &Graph, id: &str| [ONLY_SPEECH, ON_REQUEST].map(|switch| g.slot(id).unwrap().values.get(switch).copied());
+    assert_eq!((values(&g, ROOM), values(&g, "out-2")), ([None, None], [Some(0.0), Some(0.0)]));
     // The user hears a recording anyway.
     g.introduce(&source("film", STEREO, true));
     assert!(wires(&g).ends_with(&["film:0 > out-3:1".into(), "film:1 > out-3:2".into()]) && wires(&g).len() == 4);
-    assert_eq!(values(&g, "out-3"), [false, true]);
+    assert_eq!(values(&g, "out-3"), [Some(0.0), Some(1.0)]);
     // Whoever does not want that is not asked again.
     g.remove(BEEPER);
     let before = g.clone();

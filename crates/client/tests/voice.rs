@@ -4,8 +4,8 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use sleep_client::voice::Voice;
-use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS};
-use sleep_media_audio::{AudioEngine, Manual, ON_REQUEST, Settings, add_nodes};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ON_REQUEST, ROOM, SPEAKERS};
+use sleep_media_audio::{AudioEngine, Manual, Settings, add_nodes};
 use sleep_media_core::{EncodedFrame, PeerCommand};
 use sleep_plugin::Client;
 use sleep_plugin::events::Listener;
@@ -58,7 +58,9 @@ const NODES: &[Kind] = &[
 ];
 
 fn engine() -> (AudioEngine, Manual) {
-    add_nodes("test", NODES, |kind, source| (kind.create)("".as_ref(), source)).unwrap();
+    for (plugin, nodes) in [("test", NODES), ("channel", sleep_plugin_channel::NODES)] {
+        add_nodes(plugin, nodes, |kind, source| (kind.create)("".as_ref(), source)).unwrap();
+    }
     AudioEngine::manual(Settings::default(), |_| {})
 }
 
@@ -121,9 +123,9 @@ fn streams_go_out_until_they_are_stopped() {
     first.picture(7, &[1]);
     assert_eq!(sent(), ["offer", "a H264 at 7"]);
     voice.bandwidth(1_000_000);
-    assert_eq!(first.bitrate(), 722_000);
+    assert_eq!(first.bitrate(), 642_000);
     voice.viewer_limit("x".into(), 1);
-    assert_eq!(first.bitrate(), 722_000);
+    assert_eq!(first.bitrate(), 642_000);
     voice.viewer_limit("a".into(), 500_000);
     assert_eq!(first.bitrate(), 500_000);
     // Not too little, for the sake of the others.
@@ -141,7 +143,7 @@ fn streams_go_out_until_they_are_stopped() {
     assert_eq!(sent(), ["wants 1000000", "offer", "c Av1 at 1", "a H264 at 10"]);
     voice.viewer_limit("a".into(), 9_000_000);
     voice.bandwidth(2_000_000);
-    assert_eq!((first.bitrate(), second.bitrate()), (786_000, 786_000));
+    assert_eq!((first.bitrate(), second.bitrate()), (746_000, 746_000));
     first.wants_keyframe();
     second.wants_keyframe();
     voice.keyframe_requested("c".into());
@@ -150,7 +152,7 @@ fn streams_go_out_until_they_are_stopped() {
     voice.stop_streaming("1");
     first.picture(11, &[4]);
     assert!(first.is_over() && !second.is_over());
-    assert_eq!((second.bitrate(), sent()), (1_572_000, vec!["wants 0".to_owned()]));
+    assert_eq!((second.bitrate(), sent()), (1_492_000, vec!["wants 0".to_owned()]));
     voice.stop_streaming("3");
     assert_eq!((voice.published().len(), sent()), (1, vec!["wants 0".to_owned()]));
 }
@@ -230,7 +232,7 @@ fn every_exit_is_a_track_for_all_or_for_those_who_watch() {
     // The server hears only of what has changed for it.
     graph.add(SPEAKERS);
     assert!(!voice.set_exits(&graph));
-    graph.slot_mut("out-2").unwrap().values.insert(ON_REQUEST.id.into(), 0.0);
+    graph.slot_mut("out-2").unwrap().values.insert(ON_REQUEST.into(), 0.0);
     assert!(voice.set_exits(&graph) && !voice.published()[1].on_request);
     graph.remove("out-2");
     assert!(voice.set_exits(&graph));

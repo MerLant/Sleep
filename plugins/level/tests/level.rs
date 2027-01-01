@@ -26,7 +26,8 @@ fn tone(node: &mut Box<dyn Node>, level: f32, speech: f32, blocks: usize) -> f32
         let turn = |n: usize| ((b * CHUNK + n) as f32 * 997.0 / 48_000.0).fract() * std::f32::consts::TAU;
         let input = [std::array::from_fn(|n| turn(n).sin() * 10f32.powf(level / 20.0))];
         let mut output = [[0.0; CHUNK]];
-        node.process(&mut Block { inputs: &input, outputs: &mut output, speech, volume: 1.0 }).unwrap();
+        node.process(&mut Block { inputs: &input, outputs: &mut output, speech, volume: 1.0, packets: &mut vec![] })
+            .unwrap();
         last = output[0].iter().fold(0.0f32, |m, s| m.max(s.abs()));
     }
     20.0 * last.log10()

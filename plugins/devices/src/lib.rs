@@ -10,13 +10,15 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use device::{Line, Open, Outlet};
+use sleep_plugin::export::Exports;
 use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param};
 use sleep_plugin::ui::Part;
 use sleep_plugin::{Client, Plugin};
 use sleep_plugin_kit::flow::{Error, Inlet, fade};
 use sleep_plugin_kit::soft_clip;
 
-sleep_plugin::export!(|client| {
+/// Linked into the client, so it has no symbol to be found by.
+pub const PLUGIN: Exports = Exports::new(|client| {
     client.sound().offer(NODES);
     *lock(&CLIENT) = Some(client);
     Ok(Box::new(Lists))

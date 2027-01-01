@@ -24,3 +24,4 @@ webrtc-audio-processing = { workspace = true, optional = true }
 opus.workspace = true
 sleep-media-audio.workspace = true
 sleep-media-core.workspace = true
+sleep-plugin-channel.workspace = true

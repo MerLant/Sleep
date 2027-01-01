@@ -7303,6 +7303,7 @@ dependencies = [
  "sleep-media-audio",
  "sleep-media-core",
  "sleep-plugin",
+ "sleep-plugin-channel",
  "sleep-plugin-host",
  "sleep-protocol",
  "sleep-server",
@@ -7336,6 +7337,7 @@ dependencies = [
  "sleep-media-core",
  "sleep-node-editor",
  "sleep-plugin",
+ "sleep-plugin-channel",
  "sleep-plugin-devices",
  "sleep-plugin-host",
  "sleep-plugin-kit",
@@ -7371,8 +7373,8 @@ dependencies = [
  "sleep-dsp",
  "sleep-graph",
  "sleep-plugin",
+ "sleep-plugin-channel",
  "thiserror 2.0.27",
- "tracing",
 ]
 
 [[package]]
@@ -7418,6 +7420,15 @@ name = "sleep-plugin"
 version = "0.1.0"
 
 [[package]]
+name = "sleep-plugin-channel"
+version = "0.1.0"
+dependencies = [
+ "opus",
+ "sleep-plugin",
+ "tracing",
+]
+
+[[package]]
 name = "sleep-plugin-devices"
 version = "0.1.0"
 dependencies = [
@@ -7428,6 +7439,7 @@ dependencies = [
  "sleep-media-audio",
  "sleep-media-core",
  "sleep-plugin",
+ "sleep-plugin-channel",
  "sleep-plugin-kit",
  "tracing",
  "webrtc-audio-processing",

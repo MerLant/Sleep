@@ -5,6 +5,7 @@
 //! The client's own nodes implement [`Node`], too.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::Client;
 
@@ -58,6 +59,17 @@ pub struct Block<'a> {
     /// How loud the user wants the [`Source`] to be, as a factor; 0 if they do not want to
     /// hear it at all. Only for nodes that play it: nobody else has to care.
     pub volume: f32,
+    /// For the nodes at the ends of the room: what has come from the [`Source`], or what is to
+    /// be sent. Everybody else finds nothing in here, and leaves nothing.
+    pub packets: &'a mut Vec<Packet>,
+}
+
+/// Encoded sound on its way through the room. Nobody but the nodes at its ends looks into it.
+#[derive(Debug, Clone)]
+pub struct Packet {
+    /// On a clock of 48 kHz.
+    pub time: u64,
+    pub data: Arc<[u8]>,
 }
 
 impl Block<'_> {

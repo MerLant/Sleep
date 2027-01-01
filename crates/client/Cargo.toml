@@ -24,6 +24,7 @@ url.workspace = true
 
 [dev-dependencies]
 opus.workspace = true
+sleep-plugin-channel.workspace = true
 # The tests run against a real server.
 sleep-server.workspace = true
 tempfile = "3"

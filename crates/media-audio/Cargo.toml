@@ -7,10 +7,13 @@ publish.workspace = true
 
 [dependencies]
 nnnoiseless.workspace = true
-opus.workspace = true
 sleep-graph.workspace = true
 sleep-dsp.workspace = true
 sleep-plugin.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
+
+[dev-dependencies]
+opus.workspace = true
+# What is sent is what the nodes of the room make of it.
+sleep-plugin-channel.workspace = true

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use sleep_plugin::sound::{Block, MAX_PORTS, Node, Samples, Source};
+use sleep_plugin::sound::{Block, Node, Packet, Samples, Source};
 
 use crate::CHUNK;
 use crate::delay::{BINS, loudness};
@@ -19,19 +19,6 @@ const SILENCE: Samples = [0.0; CHUNK];
 
 pub fn peak(samples: &Samples) -> f32 {
     samples.iter().fold(0.0, |peak, s| peak.max(s.abs()))
-}
-
-/// Opens at once and closes 300 ms late, so that word endings are not clipped.
-#[derive(Default)]
-pub struct Hold(u32);
-
-impl Hold {
-    pub const BLOCKS: u32 = 30;
-
-    pub fn open(&mut self, now: bool) -> bool {
-        self.0 = if now { Self::BLOCKS } else { self.0.saturating_sub(1) };
-        self.0 > 0
-    }
 }
 
 enum State {
@@ -69,8 +56,6 @@ struct Slot {
     inputs: Vec<Vec<usize>>,
     /// Where the first of its outputs is.
     first: usize,
-    /// The last block at each of its inputs.
-    taken: [Samples; MAX_PORTS],
     probe: Probe,
 }
 
@@ -86,7 +71,6 @@ impl Slot {
             state: State::Loading(rx),
             inputs: vec![],
             first: 0,
-            taken: [SILENCE; MAX_PORTS],
             probe: Probe::default(),
         }
     }
@@ -210,19 +194,18 @@ impl Pipeline {
         self.slots.iter_mut().for_each(|s| s.wait(patience));
     }
 
-    /// The last block at this exit, left and right in turn. Silence if nothing is wired to it.
-    pub fn exit(&self, id: &str) -> [f32; 2 * CHUNK] {
-        let [mono, left, right] =
-            self.slots.iter().find(|s| *s.id == *id).map_or([SILENCE; 3], |s| std::array::from_fn(|n| s.taken[n]));
-        std::array::from_fn(|i| mono[i / 2] + [left, right][i % 2][i / 2])
-    }
-
-    /// `sound` is what the source brings, one for each of its outputs, if that is not up to
-    /// its node; nothing of that gets further if it is `muted`. `volume` is that of the [`Block`]s.
-    /// `failed` is called once for every node that stops working.
-    pub fn process(&mut self, sound: &[Samples], muted: bool, volume: f32, mut failed: impl FnMut(String)) {
+    /// Returns what the exits send. `packets` are for the source; nothing of that gets further if
+    /// it is `muted`. `volume` is that of the [`Block`]s. `failed` is called once for every node
+    /// that stops working.
+    pub fn process(
+        &mut self,
+        packets: &[Packet],
+        muted: bool,
+        volume: f32,
+        mut failed: impl FnMut(String),
+    ) -> Vec<(Arc<str>, Packet)> {
         // Sources come first, so they are heard before any other node changes that.
-        let mut heard = None;
+        let (mut heard, mut sent) = (None, vec![]);
         for slot in &mut self.slots {
             let is_source = slot.extension.inputs.is_empty();
             if !is_source && heard.is_none() {
@@ -232,30 +215,32 @@ impl Pipeline {
             }
             // Nodes hear only those before them.
             let (before, own) = self.sounds.split_at_mut(slot.first);
-            slot.taken = [SILENCE; MAX_PORTS];
-            slot.taken.iter_mut().zip(&slot.inputs).for_each(|(input, from)| *input = sum(before, from));
-            let taken = slot.taken;
-            let inputs = &taken[..slot.inputs.len()];
+            let inputs: Vec<_> = slot.inputs.iter().map(|from| sum(before, from)).collect();
             let outputs = &mut own[..slot.extension.outputs.len()];
             outputs.fill(SILENCE);
-            if slot.extension.id == self.track.source() {
-                outputs.iter_mut().zip(sound).for_each(|(o, s)| *o = *s);
-            }
+            let is_ours = slot.extension.id == self.track.source();
+            let mut packets = if is_ours { packets.to_vec() } else { vec![] };
             let start = Instant::now();
-            let result = slot.process(&mut Block { inputs, outputs: &mut *outputs, speech: self.speech, volume });
+            let (outs, speech) = (&mut *outputs, self.speech);
+            let result =
+                slot.process(&mut Block { inputs: &inputs, outputs: outs, speech, volume, packets: &mut packets });
             let took = start.elapsed();
-            if muted && slot.extension.id == self.track.source() {
+            if muted && is_ours {
                 outputs.fill(SILENCE);
+            }
+            if slot.extension.id == graph::ROOM {
+                sent.extend(packets.into_iter().map(|p| (slot.id.clone(), p)));
             }
             if let Some(e) = result {
                 failed(format!("{}: {e}", slot.extension.name));
             }
             let loudest = |sounds: &[Samples]| sounds.iter().map(peak).fold(0.0, f32::max);
             let heard = [inputs.first(), outputs.first()].map(|s| s.map_or([0.0; BINS], loudness));
-            slot.probe = Probe { took, input: loudest(inputs), output: loudest(outputs), heard };
+            slot.probe = Probe { took, input: loudest(&inputs), output: loudest(outputs), heard };
         }
         self.detected = heard.unwrap_or_default();
         self.ran = true;
+        sent
     }
 
     pub fn is_loading(&self) -> bool {
@@ -312,7 +297,9 @@ impl<'a> Plan<'a> {
         let wires = graph.wires.iter().filter(|w| live.contains(&w.from.node.as_str())).collect();
         let mut new = Self { graph, wires, order: vec![] };
         for slot in &graph.nodes {
-            let listens = new.running(&slot.id).is_some_and(|e| e.outputs.is_empty());
+            // Nobody is sent back.
+            let may = track == Track::Microphone || slot.kind() != graph::ROOM;
+            let listens = may && new.running(&slot.id).is_some_and(|e| e.outputs.is_empty());
             if listens && new.wires.iter().any(|w| w.to.node == slot.id) {
                 new.visit(&slot.id);
             }

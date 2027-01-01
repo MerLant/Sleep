@@ -5,10 +5,9 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock, RwLock};
 
-use sleep_plugin::sound::{Control, Kind, MAX_PORTS, MONO, MONO_OR_STEREO, Node, Param, STEREO, Source};
+use sleep_plugin::sound::{Control, Kind, MAX_PORTS, MONO, Node, Param, Source};
 
-use crate::graph::{PEOPLE, ROOM, STREAMS};
-use crate::nodes::{Clarity, Edge, RnNoise};
+use crate::nodes::{Clarity, RnNoise};
 
 /// Parameter values by id. Missing ones take their defaults; a switch is 0 or 1.
 pub type Values = BTreeMap<String, f32>;
@@ -32,44 +31,7 @@ impl Deref for Extension {
 
 pub const RNNOISE: &str = "rn_noise";
 pub const CLARITY: &str = "clarity";
-/// Of a [`ROOM`] node: it sends in mono while the user speaks. Otherwise in stereo, and whenever
-/// there is a sound.
-pub const ONLY_SPEECH: Param =
-    Param { id: "only_speech", name: "Только речь", initial: 1.0, control: Control::Switch };
-
-/// Of a [`ROOM`] node: only those get it who watch what the user shows.
-pub const ON_REQUEST: Param =
-    Param { id: "on_request", name: "Только зрителям", initial: 0.0, control: Control::Switch };
-
-/// Where sound comes into the graph or leaves it.
-const EDGE: Kind = Kind {
-    id: "",
-    name: "",
-    about: "",
-    inputs: &[],
-    outputs: &[],
-    params: &[],
-    recorded: false,
-    create: |_, _| Ok(Box::new(Edge)),
-};
-
 static BUILT_IN: &[Kind] = &[
-    Kind { id: PEOPLE, name: "Собеседники", about: "Каждый отдельно", outputs: MONO, ..EDGE },
-    Kind {
-        id: STREAMS,
-        name: "Стримы",
-        about: "Всё, что не голос: звук экрана, саундпад. Каждый отдельно",
-        outputs: STEREO,
-        ..EDGE
-    },
-    Kind {
-        id: ROOM,
-        name: "Выход",
-        about: "Отдельный звук в канал: у остальных для него своя громкость",
-        inputs: MONO_OR_STEREO,
-        params: &[ONLY_SPEECH, ON_REQUEST],
-        ..EDGE
-    },
     Kind {
         id: RNNOISE,
         name: "RNNoise",

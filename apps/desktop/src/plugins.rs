@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use sleep_client::settings::Settings;
+use sleep_plugin::export::Exports;
 use sleep_plugin_host::loader;
 use sleep_plugin_package::Package;
 
@@ -59,14 +60,17 @@ fn load(name: &str) -> Result<()> {
     loader::load(&folder).map(drop).map_err(|e| anyhow!(e))
 }
 
-/// The microphone and the speakers. Comes with the client.
-const DEVICES: &str = "devices";
+/// Come with the client: the microphone and the speakers, and what goes through the room.
+const OURS: [(&str, Exports); 2] =
+    [("devices", sleep_plugin_devices::PLUGIN), ("channel", sleep_plugin_channel::PLUGIN)];
 
 /// Loads what the user has agreed to. Returns what they should know.
 pub fn start(settings: &mut Settings) -> Vec<String> {
-    loader::add(DEVICES, sleep_plugin_devices::SLEEP_PLUGIN.exports);
-    settings.plugins.retain(|p| p != DEVICES);
-    settings.plugins.insert(0, DEVICES.into());
+    for (name, plugin) in OURS {
+        loader::add(name, plugin);
+        settings.plugins.retain(|p| p != name);
+        settings.plugins.insert(0, name.into());
+    }
     let mut notices = store().map(|s| s.finish()).unwrap_or_default();
     for name in &settings.plugins {
         if let Err(e) = load(name) {

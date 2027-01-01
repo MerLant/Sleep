@@ -1,6 +1,6 @@
-//! What the nodes of a [graph](sleep_graph) are when it carries sound. The microphone, the
-//! speakers, which a plugin brings, and the exits to the room are nodes like any other, and there may be several of
-//! a kind.
+//! What the nodes of a [graph](sleep_graph) are when it carries sound. The
+//! microphone, the speakers and both ends of the room come from plugins. They are nodes like any
+//! other, and there may be several of a kind.
 //!
 //! Voices are not mixed on the way: what comes from different [`Track`]s, and from
 //! different people, goes through copies of the nodes of its own.
@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use sleep_graph::{Node, Refusal};
 pub use sleep_graph::{Port, Wire};
-use sleep_plugin::sound::{Kind, MAX_PORTS, Param};
+use sleep_plugin::sound::{Kind, MAX_PORTS};
 
-use crate::extension::{CLARITY, Extension, ON_REQUEST, ONLY_SPEECH, RNNOISE, Values};
+use crate::extension::{CLARITY, Extension, RNNOISE, Values};
 
 pub const MICROPHONE: &str = "in";
 /// The voices of the others: what leaves the exits that their microphones get to.
@@ -20,6 +20,10 @@ pub const PEOPLE: &str = "people";
 pub const STREAMS: &str = "streams";
 /// An exit: a track of its own for the others.
 pub const ROOM: &str = "out";
+/// Of an exit: it sends only while the user speaks.
+pub const ONLY_SPEECH: &str = "only_speech";
+/// Of an exit: only those get it who watch what the user shows.
+pub const ON_REQUEST: &str = "on_request";
 pub const SPEAKERS: &str = "speakers";
 pub const EDGES: [&str; 5] = [MICROPHONE, PEOPLE, STREAMS, ROOM, SPEAKERS];
 /// More are not sent: the server limits the tracks of a person.
@@ -70,17 +74,6 @@ impl Slot {
 
     pub fn extension(&self) -> Option<&'static Extension> {
         Extension::find(self.kind())
-    }
-
-    /// Of one of the switches of an exit.
-    pub fn is_set(&self, switch: &Param) -> bool {
-        switch.repair(self.values.get(switch.id).copied()) != 0.0
-    }
-
-    /// Of an exit, in bits per second. Transparent for speech in mono, or else for nearly
-    /// everything in stereo.
-    pub fn bitrate(&self) -> u32 {
-        if self.is_set(&ONLY_SPEECH) { 48_000 } else { 128_000 }
     }
 }
 
@@ -226,8 +219,8 @@ impl Graph {
         let (node, exit) = (self.add(kind.id), self.add(ROOM));
         let mut ends = vec![exit.clone()];
         if let Some(slot) = self.slot_mut(&exit) {
-            let values = [(ONLY_SPEECH, false), (ON_REQUEST, kind.recorded)];
-            slot.values = values.map(|(switch, on)| (switch.id.to_owned(), f32::from(on))).into();
+            let values = [(ONLY_SPEECH, 0.0), (ON_REQUEST, f32::from(kind.recorded))];
+            slot.values = values.map(|(switch, on)| (switch.to_owned(), on)).into();
         }
         if !kind.recorded {
             ends.extend(self.all(SPEAKERS).next().map(|s| s.id.clone()));

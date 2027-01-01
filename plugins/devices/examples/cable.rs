@@ -9,8 +9,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use opus::{Application, Channels, Decoder, Encoder};
-use sleep_media_audio::graph::{Graph, MICROPHONE, ROOM, SPEAKERS};
-use sleep_media_audio::{AudioEngine, AudioEvent, ONLY_SPEECH, SAMPLE_RATE, Settings, add_nodes};
+use sleep_media_audio::graph::{Graph, MICROPHONE, ONLY_SPEECH, ROOM, SPEAKERS};
+use sleep_media_audio::{AudioEngine, AudioEvent, SAMPLE_RATE, Settings, add_nodes};
 use sleep_media_core::PreciseTimers;
 use sleep_plugin::sound::chosen;
 use sleep_plugin_devices::{NODES, device};
@@ -29,10 +29,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seconds: usize = rest.first().map_or(Ok(20), |s| s.parse())?;
 
     let _timers = PreciseTimers::new();
-    add_nodes("devices", NODES, |kind, source| (kind.create)("".as_ref(), source))?;
+    for (plugin, nodes) in [("devices", NODES), ("channel", sleep_plugin_channel::NODES)] {
+        add_nodes(plugin, nodes, |kind, source| (kind.create)("".as_ref(), source))?;
+    }
     let mut graph = Graph::plain();
     let values =
-        [(ROOM, ONLY_SPEECH.id, 0.0), (MICROPHONE, "device", chosen(input)), (SPEAKERS, "device", chosen(output))];
+        [(ROOM, ONLY_SPEECH, 0.0), (MICROPHONE, "device", chosen(input)), (SPEAKERS, "device", chosen(output))];
     for (node, param, value) in values {
         graph.slot_mut(node).ok_or("no such node")?.values.insert(param.into(), value);
     }
@@ -41,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = AudioEngine::start(settings, move |e| drop(tx.send((Instant::now(), e))))?;
     std::thread::sleep(Duration::from_secs(2));
 
-    let player = engine.player(1, String::new())?;
+    let player = engine.player(1, String::new());
     let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Audio)?;
     let start = Instant::now();
     for n in 0..seconds * 50 {

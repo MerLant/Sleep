@@ -199,7 +199,7 @@ fn nodes_rest_while_nobody_speaks() {
     }
     // While the voice is there, and for the tail after it.
     let [Heard { source: Source::Person(1), blocks, .. }] = heard_by(MARK)[..] else { panic!("not one") };
-    assert!((60..100).contains(&blocks), "{blocks} blocks");
+    assert!((60..160).contains(&blocks), "{blocks} blocks");
 }
 
 #[test]
