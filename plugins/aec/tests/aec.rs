@@ -1,5 +1,3 @@
-#![cfg(feature = "bundled")]
-
 use sleep_plugin::sound::{Block, CHUNK, SAMPLE_RATE, Source};
 use sleep_plugin_aec::NODES;
 
@@ -19,8 +17,9 @@ fn echo_is_reduced() {
             ((t * 300.0 * std::f32::consts::TAU).sin() + 0.5 * (t * 730.0 * std::f32::consts::TAU).sin()) * 0.2 * env
         });
         let mic = played.map(|s| s * 0.5);
+        let input = [mic];
         let mut out = [[0.0; CHUNK]];
-        let mut block = Block::new(&[mic], &mut out);
+        let mut block = Block::new(&input, &mut out);
         block.played = played;
         node.process(&mut block).unwrap();
         assert!(out[0].iter().all(|s| s.is_finite()));

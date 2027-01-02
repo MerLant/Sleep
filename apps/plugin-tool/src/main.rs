@@ -27,8 +27,6 @@ fn main() -> Result<()> {
         ("build", names) => names.iter().try_for_each(|name| {
             let source = Source::read(&folder_of(name))?;
             ensure!(source.fits(), "{name} не собирается для {}, только для {:?}", platform(), source.meta.platforms);
-            let missing = source.missing_tools();
-            ensure!(missing.is_empty(), "{name}: для сборки нужны {}", missing.join(", "));
             source.build()
         }),
         ("merge", files @ [_, _, ..]) => merge(files),
@@ -52,15 +50,9 @@ fn build_all() -> Result<()> {
     folders.sort();
     for folder in folders {
         let source = Source::read(&folder)?;
-        if !source.fits() {
-            continue;
+        if source.fits() {
+            source.build()?;
         }
-        let missing = source.missing_tools();
-        if !missing.is_empty() {
-            eprintln!("Пропускаю {}: для сборки нужны {}", source.manifest.id, missing.join(", "));
-            continue;
-        }
-        source.build()?;
     }
     Ok(())
 }
@@ -102,12 +94,6 @@ struct Meta {
     /// `macos` or `macos-aarch64`; empty for all.
     #[serde(default)]
     platforms: Vec<String>,
-    /// Cargo features to enable when compiling this plugin.
-    #[serde(default)]
-    features: Vec<String>,
-    /// External tools needed on `PATH`; skipped in `build` all when absent.
-    #[serde(default)]
-    requires: Vec<String>,
     #[serde(default)]
     files: Vec<Download>,
 }
@@ -176,14 +162,6 @@ fn cargo() -> Command {
     Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
-fn has_tool(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path).any(|dir| {
-        let bin = dir.join(name);
-        bin.is_file() || (cfg!(windows) && bin.with_extension("exe").is_file())
-    })
-}
-
 impl Source {
     fn read(folder: &Path) -> Result<Self> {
         let cargo_toml = folder.join("Cargo.toml");
@@ -226,10 +204,6 @@ impl Source {
         platforms.is_empty() || platforms.iter().any(|p| *p == platform() || p == std::env::consts::OS)
     }
 
-    fn missing_tools(&self) -> Vec<&str> {
-        self.meta.requires.iter().map(String::as_str).filter(|t| !has_tool(t)).collect()
-    }
-
     fn build(&self) -> Result<()> {
         let id = &self.manifest.id;
         let library = self.compile().with_context(|| id.clone())?;
@@ -255,13 +229,15 @@ impl Source {
     fn compile(&self) -> Result<PathBuf> {
         // Plugins that are tested from outside are an `rlib` as well. Nobody needs that here,
         // and it would do without link-time optimisation.
-        let mut cmd = cargo();
-        cmd.args(["rustc", "--lib", "--crate-type=cdylib", "--release"]);
-        if !self.meta.features.is_empty() {
-            cmd.args(["--features", &self.meta.features.join(",")]);
-        }
-        let output = cmd
-            .args(["--message-format=json-render-diagnostics", "--manifest-path"])
+        let output = cargo()
+            .args([
+                "rustc",
+                "--lib",
+                "--crate-type=cdylib",
+                "--release",
+                "--message-format=json-render-diagnostics",
+                "--manifest-path",
+            ])
             .arg(&self.cargo_toml)
             .stderr(Stdio::inherit())
             .output()?;
