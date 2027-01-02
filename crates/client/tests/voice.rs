@@ -28,7 +28,7 @@ thread_local! {
 
 fn speakers(block: &mut Block<'_>) -> Result<(), String> {
     let sides = PLAYED.get();
-    let side = |n: usize, i: usize| sides[n][i] + block.volume * (block.inputs[0][i] + block.inputs[n + 1][i]);
+    let side = |n: usize, i: usize| sides[n][i] + block.inputs[0][i] + block.inputs[n + 1][i];
     PLAYED.set(std::array::from_fn(|n| std::array::from_fn(|i| side(n, i))));
     Ok(())
 }
@@ -58,7 +58,7 @@ const TRANSPORT: &[Kind] = &[
     Kind {
         id: ROOM,
         params: &[BASE[2].params[0], ACCESS],
-        role: Role::Exit(&Exit { codec: AudioCodec::Opus, on_request: Some(ACCESS), media: &[] }),
+        role: Role::Exit(&Exit { codec: AudioCodec::Opus, bitrate: 128_000, on_request: Some(ACCESS), media: &[] }),
         ..BASE[2]
     },
 ];
@@ -276,7 +276,7 @@ fn what_leaves_an_exit_travels_on_its_track() {
 }
 
 #[test]
-fn exits_of_others_have_volumes_of_their_own() {
+fn exits_of_others_are_played_and_stopped() {
     let (peer, _sent) = unbounded_channel();
     let mut voice = Voice::new(ChannelId(1), ME, peer);
     let (engine, mut devices) = engine();
@@ -285,10 +285,7 @@ fn exits_of_others_have_volumes_of_their_own() {
     let named = |mid: &str, name: &str, note: &str| TrackInfo { note: note.into(), ..info(mid, other, name) };
     let both = vec![named("a", ROOM, ""), named("b", "publish-2", "Музыка")];
     voice.offered(String::new(), both.clone());
-    let gains = |voice: f32, music: f32| {
-        let gains = [((other.0, String::new()), voice), ((other.0, "Музыка".to_owned()), music)].into();
-        Settings { graph: direct(), gains, ..Settings::default() }
-    };
+    set(&voice, Settings { graph: direct(), ..Settings::default() });
     let mut time = 0;
     let mut loudest = |voice: &Voice, mid: &str| {
         let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
@@ -300,15 +297,11 @@ fn exits_of_others_have_volumes_of_their_own() {
             time += 960;
             loudest = (0..2).map(|_| play(&mut devices)).fold(loudest, f32::max);
         }
-        // What is left of it.
         (0..50).for_each(|_| _ = play(&mut devices));
         loudest
     };
-    set(&voice, gains(0.0, 1.0));
-    assert!(loudest(&voice, "a") == 0.0 && loudest(&voice, "b") > 0.1);
-    set(&voice, gains(1.0, 0.0));
-    assert!(loudest(&voice, "a") > 0.1 && loudest(&voice, "b") == 0.0);
+    assert!(loudest(&voice, "a") > 0.1 && loudest(&voice, "b") > 0.1);
     // One of them is gone.
     voice.offered(String::new(), both[1..].to_vec());
-    assert_eq!(loudest(&voice, "a"), 0.0);
+    assert!(loudest(&voice, "a") == 0.0 && loudest(&voice, "b") > 0.1);
 }

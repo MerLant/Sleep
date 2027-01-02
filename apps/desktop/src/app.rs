@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, Entity, ListAlignment, ListState, PathPromptOptions, Subscription, Task, Window, px};
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::slider::{SliderEvent, SliderState};
 use sleep_client::backend::{Credentials, HistoryRequest};
-use sleep_client::settings::Volumes;
 use sleep_client::{Client, Command, Incoming, Update};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -115,8 +113,6 @@ struct Session {
     drafts: HashMap<ChannelId, String>,
     /// The stage takes the place of messages, too. Kept for the next one.
     chat_hidden: bool,
-    /// The sliders of volumes, made when they are first shown.
-    faders: HashMap<(UserId, String), (Entity<SliderState>, Subscription)>,
 }
 
 impl Session {
@@ -549,29 +545,6 @@ impl AppView {
 
     fn toggle_deafened(&mut self) {
         self.client.send(Command::SetMuted { muted: self.client.model.muted, deafened: !self.client.model.deafened });
-    }
-
-    fn set_volume(&mut self, user: UserId, note: &str, percent: u32) {
-        self.client.set_volume(user, note, percent);
-        // The next one starts at the new volume.
-        self.session.faders.remove(&(user, note.to_owned()));
-    }
-
-    fn fader(&mut self, user: UserId, note: &str, cx: &mut Context<Self>) -> Entity<SliderState> {
-        const STEP: f32 = 5.0;
-        let volume = self.client.settings().volume(user, note) as f32;
-        let (slider, _) = self.session.faders.entry((user, note.to_owned())).or_insert_with(|| {
-            let slider = cx.new(|_| SliderState::new().max(Volumes::MAX as f32).step(STEP).default_value(volume));
-            let note = note.to_owned();
-            let moved = cx.subscribe(&slider, move |this, _, event, cx| {
-                if let SliderEvent::Change(to) = event {
-                    this.client.set_volume(user, &note, to.end().round() as u32);
-                }
-                cx.notify();
-            });
-            (slider, moved)
-        });
-        slider.clone()
     }
 
     // ---- plugins ----

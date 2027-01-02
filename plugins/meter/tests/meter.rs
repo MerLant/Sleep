@@ -29,7 +29,8 @@ fn watches_only_while_visible_and_draws_the_right_card() {
     panel.view();
     let Action::Sound(sound::Action::Watch(watch)) = rx.try_recv().unwrap() else { panic!() };
     let input = sound::Role::Input(sound::Track::Microphone, sound::Route::Send(0));
-    let output = sound::Role::Exit(&sound::Exit { codec: sound::Codec::Opus, on_request: None, media: &[] });
+    let output =
+        sound::Role::Exit(&sound::Exit { codec: sound::Codec::Opus, bitrate: 128_000, on_request: None, media: &[] });
     let ran = |node: &str, role, took, outputs| Ran { node: node.into(), role, took, inputs: vec![], outputs };
     let nodes = vec![
         ran("in", input, Duration::from_micros(20), vec![[0.4; CHUNK]]),

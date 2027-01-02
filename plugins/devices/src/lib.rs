@@ -135,8 +135,7 @@ impl Node for Sound<Outlet> {
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         let [mono, left, right] = block.inputs else { return Err("нет входа".into()) };
         let mut sound: Vec<_> = (0..CHUNK).flat_map(|i| [left[i], right[i]].map(|s| mono[i] + s)).collect();
-        let volume = self.volume * block.volume;
-        fade(&mut sound, std::mem::replace(&mut self.now, volume), volume);
+        fade(&mut sound, std::mem::replace(&mut self.now, self.volume), self.volume);
         let Some(link) = self.line.as_mut().and_then(Line::get) else { return Ok(()) };
         if link.ring.slots() == link.ring.buffer().capacity() {
             (0..link.flow.target).for_each(|_| _ = link.ring.push(0.0));

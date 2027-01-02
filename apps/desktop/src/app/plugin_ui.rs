@@ -470,7 +470,7 @@ impl AppView {
                 let mut options = vec![(none.to_owned(), 0.0)];
                 options.extend(names().into_iter().map(|name| (chosen(&name), name)).map(|(v, name)| (name, v)));
                 if options.iter().all(|(_, v)| *v != value) {
-                    options.push(("Не подключено".into(), value));
+                    options.push(("Недоступно".into(), value));
                 }
                 let buttons = options.into_iter().enumerate().map(|(i, (name, to))| {
                     let (owner, id) = (owner.clone(), id.clone());

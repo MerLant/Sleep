@@ -120,20 +120,6 @@ fn a_restarted_sender_is_followed() {
 }
 
 #[test]
-fn everybody_has_their_own_volume() {
-    let packets = spoken(1000.0, 0.1, 50);
-    for (gain, expected) in [(1.0, 0.1), (2.0, 0.2), (0.0, 0.0)] {
-        let mut studio = Studio::new(Settings { gains: [((1, String::new()), gain)].into(), ..plain() });
-        let player = studio.add(1, "");
-        studio.players.insert(1, player);
-        let heard = hear(&mut studio, &packets.iter().map(|p| vec![p.clone()]).collect::<Vec<_>>());
-        let level = rms(&heard[heard.len() / 2..]) * std::f32::consts::SQRT_2;
-        assert!((level - expected).abs() < 0.02, "{gain}: {level}");
-        assert_eq!(speaking(&studio), [(1, true)]);
-    }
-}
-
-#[test]
 fn who_is_deaf_or_has_removed_somebody_hears_nothing() {
     let mut studio = Studio::new(plain());
     let mut level = |change: fn(&mut Studio)| {
@@ -246,16 +232,15 @@ fn sides(studio: &mut Studio, players: &[(&Player, &[Packet])]) -> [f32; 2] {
 }
 
 #[test]
-fn music_stays_stereo_and_everybody_has_a_volume_for_it() {
+fn music_stays_stereo() {
     let [left, right] = [0, 1].map(music);
-    let gains = [((1, "b".to_owned()), 0.5)].into();
-    let mut studio = Studio::new(Settings { gains, ..plain() });
+    let mut studio = Studio::new(plain());
     let [first, second] = [studio.add(1, "a"), studio.add(1, "b")];
     let [l, r] = sides(&mut studio, &[(&first, &left), (&second, &right)]);
-    assert!((l - 0.212).abs() < 0.03 && (r - 0.106).abs() < 0.03, "{l} and {r}");
+    assert!((l - 0.212).abs() < 0.03 && (r - 0.212).abs() < 0.03, "{l} and {r}");
     // That is no voice.
     assert!(speaking(&studio).is_empty());
     drop(first);
     let [l, r] = sides(&mut studio, &[(&second, &right[50..])]);
-    assert!(l < 0.01 && (r - 0.106).abs() < 0.03, "{l} and {r}");
+    assert!(l < 0.01 && (r - 0.212).abs() < 0.03, "{l} and {r}");
 }

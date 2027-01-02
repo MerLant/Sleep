@@ -134,14 +134,16 @@ impl Pipeline {
     }
 
     /// Returns what the exits send. `packets` are for the source; nothing of that gets further if
-    /// it is `muted`. `volume` is that of the [`Block`]s. `played` is what all playback nodes
-    /// sent to devices in the previous tick; anything played by playback nodes in this tick is
-    /// added into `next_played`. `failed` is called once for every node that stops working.
+    /// it is `muted`. When `deafened`, playback nodes receive silence. `played` is what all
+    /// playback nodes sent to devices in the previous tick; anything played by playback nodes in
+    /// this tick is added into `next_played`. `failed` is called once for every node that stops
+    /// working.
     pub fn process(
         &mut self,
         packets: &[Packet],
         muted: bool,
-        volume: f32,
+        deafened: bool,
+        note: &str,
         played: &Samples,
         next_played: &mut Samples,
         mut failed: impl FnMut(String),
@@ -150,15 +152,18 @@ impl Pipeline {
         for slot in &mut self.slots {
             // Nodes hear only those before them.
             let (before, own) = self.sounds.split_at_mut(slot.first);
-            let inputs: Vec<_> = slot.inputs.iter().map(|from| sum(before, from)).collect();
+            let is_playback = matches!(slot.extension.role, Role::Playback);
+            let mut inputs: Vec<_> = slot.inputs.iter().map(|from| sum(before, from)).collect();
+            if deafened && is_playback {
+                inputs.fill(SILENCE);
+            }
             let outputs = &mut own[..slot.extension.outputs.len()];
             outputs.fill(SILENCE);
             let is_ours = matches!(slot.extension.role, Role::Input(t,_) if t==self.track);
-            let is_playback = matches!(slot.extension.role, Role::Playback);
             let packets = if is_ours { packets.to_vec() } else { vec![] };
             let start = self.ran.as_ref().map(|_| Instant::now());
             let mut block = Block {
-                volume,
+                note,
                 packets,
                 played: if is_playback { SILENCE } else { *played },
                 ..Block::new(&inputs, outputs)

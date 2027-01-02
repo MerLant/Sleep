@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use sleep_media_audio::graph::Graph;
 use sleep_plugin_host::loader;
-use sleep_protocol::{ChannelId, MAX_MESSAGE_CHARS, MessageBody, UserId};
+use sleep_protocol::{ChannelId, MAX_MESSAGE_CHARS, MessageBody};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::backend::{Backend, Command, Credentials, Event, Incoming, Order, Update};
@@ -134,11 +134,6 @@ impl Client {
     /// The nodes, and the wires between them.
     pub fn change_sound<T>(&mut self, change: impl FnOnce(&mut Graph) -> T) -> T {
         self.change(|s| change(&mut s.sound))
-    }
-
-    /// In percent, for what they send to everybody with this note. The voice has none.
-    pub fn set_volume(&mut self, user: UserId, note: &str, percent: u32) {
-        self.change(|s| s.set_volume(user, note, percent));
     }
 
     // ---- which plugins run ----

@@ -155,8 +155,6 @@ async fn settings_are_stored_by_whatever_changes_them() {
     let initial = Settings { plugins: vec!["channel".into()], ..Settings::default() };
     let (mut client, mut updates) = Client::start(initial, kept.clone()).unwrap();
     let stored = || kept.1.lock().unwrap().take();
-    let user = UserId(1);
-    let volume = |s: &Settings| s.volume(user, "");
 
     while client.settings().running().exits().next().is_none() {
         let event = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await.unwrap().unwrap();
@@ -166,12 +164,6 @@ async fn settings_are_stored_by_whatever_changes_them() {
     assert!(stored().is_some_and(|s| s.sound.slot(ROOM).unwrap().values[VOICE] == 0.0));
     client.set_value(ROOM, VOICE, 0.0);
     assert!(stored().is_none());
-
-    // A slider tells of every move of the mouse, also of those that change nothing.
-    client.set_volume(user, "", 50);
-    assert!(stored().is_some_and(|s| volume(&s) == 50));
-    client.set_volume(user, "", 50);
-    assert!(stored().is_none() && volume(client.settings()) == 50);
 
     client.switch_off("channel");
     let disabled = stored().unwrap();

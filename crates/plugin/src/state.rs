@@ -74,6 +74,8 @@ pub struct Voice {
     pub deafened: bool,
     /// The oldest first. Others in the room can [get](crate::stream::Stream::receive) them.
     pub streams: Vec<Stream>,
+    /// Notes of audio tracks they send (`""` for voice).
+    pub audio: Vec<String>,
 }
 
 /// Pictures that somebody sends to the room.

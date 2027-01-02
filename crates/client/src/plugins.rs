@@ -363,6 +363,14 @@ impl Client {
                 muted: v.muted,
                 deafened: v.deafened,
                 streams: streams(v),
+                audio: v
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.codec.is_video())
+                    .map(|t| t.note.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
             }),
         };
         state::State {

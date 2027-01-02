@@ -22,8 +22,6 @@ const OWN: u64 = 0;
 pub struct Settings {
     /// What happens to all sound.
     pub graph: Graph,
-    /// How loud the tracks of people are, by their [notes](Graph::note). What is missing stays as it is.
-    pub gains: HashMap<(i64, String), f32>,
     /// The microphone brings nothing. Whatever else the user sends goes on.
     pub muted: bool,
     pub deafened: bool,
@@ -186,25 +184,20 @@ impl Voice {
         next_played: &mut Samples,
         emit: &mut dyn FnMut(AudioEvent),
     ) {
-        let Settings { gains, muted, deafened, .. } = settings;
+        let Settings { muted, deafened, .. } = settings;
         self.pipeline.speaking = false;
         self.quiet = if self.packets.is_empty() { self.quiet.saturating_add(1) } else { 0 };
         let packets = std::mem::take(&mut self.packets);
-        let hears = f32::from(!deafened);
         let mut failed = |e| emit(AudioEvent::NodeError(e));
         match self.pipeline.source {
             Source::Microphone => {
-                let sent = self.pipeline.process(&[], *muted, hears, played, next_played, &mut failed);
+                let sent = self.pipeline.process(&[], *muted, *deafened, "", played, next_played, &mut failed);
                 for (exit, Packet { time, data }) in sent {
                     emit(AudioEvent::Packet { exit, time, data });
                 }
             }
-            Source::Person(person) if self.quiet <= Self::TAIL || self.pipeline.is_loading() => {
-                let gain = gains.get(&(person, self.note.clone())).unwrap_or(&1.0);
-                self.pipeline.process(&packets, false, hears * gain, played, next_played, failed);
-            }
-            Source::Local if self.quiet <= Self::TAIL || self.pipeline.is_loading() => {
-                self.pipeline.process(&packets, false, hears, played, next_played, failed);
+            Source::Person(_) | Source::Local if self.quiet <= Self::TAIL || self.pipeline.is_loading() => {
+                self.pipeline.process(&packets, false, *deafened, &self.note, played, next_played, failed);
             }
             _ => {}
         }

@@ -1,7 +1,5 @@
 //! Layout only: every handler calls a method of [`AppView`].
 
-use std::collections::BTreeSet;
-
 use chrono::{DateTime, Local};
 use gpui::prelude::*;
 use gpui::{
@@ -11,7 +9,6 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::slider::Slider;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
 use sleep_plugin::ui::Region;
@@ -20,7 +17,6 @@ use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
 
 use super::{AppView, Ask, Center, Deleting, Pending, Stage, TYPING_SHOWN, Tab};
 use sleep_client::Command;
-use sleep_client::settings::Volumes;
 
 type Cx<'a> = Context<'a, AppView>;
 
@@ -633,9 +629,8 @@ impl AppView {
         let speaking = self.client.model.speaking.contains(&user);
         let [before, after] = self.around(&Region::Person(user.0), cx);
         let [left, right] = self.around(&Region::Participant(user.0), cx);
-        // Only those we hear have something to set.
-        let menu = mine && self.has_menu(p);
-        let tooltip = if menu { format!("{name} · Громкость") } else { name.clone() };
+        let menu = mine && self.has_parts(&Region::PersonMenu(user.0));
+        let tooltip = name.clone();
         div()
             .relative()
             .id(("person", user.0 as usize))
@@ -685,10 +680,6 @@ impl AppView {
             .into_any_element()
     }
 
-    fn has_menu(&self, p: &VoiceState) -> bool {
-        Some(p.user_id) != self.client.model.me || self.has_parts(&Region::PersonMenu(p.user_id.0))
-    }
-
     fn participant_menu(&mut self, cx: &mut Cx) -> Option<Div> {
         let state = self
             .client
@@ -700,45 +691,43 @@ impl AppView {
         let user = state.user_id;
         let name = self.client.model.name(user).to_owned();
         let [before, after] = self.around(&Region::PersonMenu(user.0), cx);
-        let mut menu = div()
-            .relative()
-            .w(px(LIST_WIDTH - 12.0))
-            .occlude()
-            .bg(color::panel())
-            .border_1()
-            .border_color(color::line())
-            .shadow_lg()
-            .rounded_lg()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .on_mouse_down_out(act(cx, |this, _| {
-                this.session.tuned = None;
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(avatar(&name, user.0, 24.0, self.client.model.speaking.contains(&user)))
-                    .child(
-                        div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(full_name("tuned-name", name)),
-                    )
-                    .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(act(cx, |this, _| {
-                        this.session.tuned = None;
-                    }))),
-            )
-            .children(before);
-        if Some(user) != self.client.model.me {
-            menu = menu.child(section("Громкость у вас"));
-            let notes: BTreeSet<_> = state.tracks.iter().filter(|t| !t.codec.is_video()).map(|t| &t.note).collect();
-            for note in notes {
-                let label = if note.is_empty() { "Голос" } else { note }.to_owned();
-                menu = menu.child(div().truncate().text_xs().child(label)).child(self.volume(user, note, cx));
-            }
-        }
-        Some(menu.children(after))
+        Some(
+            div()
+                .relative()
+                .w(px(LIST_WIDTH - 12.0))
+                .occlude()
+                .bg(color::panel())
+                .border_1()
+                .border_color(color::line())
+                .shadow_lg()
+                .rounded_lg()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_mouse_down_out(act(cx, |this, _| {
+                    this.session.tuned = None;
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(avatar(&name, user.0, 24.0, self.client.model.speaking.contains(&user)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(full_name("tuned-name", name)),
+                        )
+                        .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(act(cx, |this, _| {
+                            this.session.tuned = None;
+                        }))),
+                )
+                .children(before)
+                .children(after),
+        )
     }
 
     /// Always at the same place, so that the microphone is found without looking.
@@ -1167,38 +1156,6 @@ impl AppView {
                             .label("Открыть папку плагинов")
                             .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
                     ),
-            )
-    }
-
-    // ---- volumes ----
-
-    /// How loud something of a participant is, only for us. A click on the number resets it.
-    fn volume(&mut self, user: UserId, note: &str, cx: &mut Cx) -> impl IntoElement + use<> {
-        let volume = self.client.settings().volume(user, note);
-        let slider = self.fader(user, note, cx);
-        let note = note.to_owned();
-        div()
-            .h_7()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div().flex_1().min_w_0().px_2().child(
-                    Slider::new(&slider)
-                        .bg(color::moon())
-                        .text_color(color::text())
-                        .accessibility_label(format!("Громкость {note}: {}", self.client.model.name(user))),
-                ),
-            )
-            .child(
-                div().w(px(48.0)).flex_none().flex().justify_end().child(
-                    Button::new(SharedString::from(format!("fader-reset-{}-{note}", user.0)))
-                        .ghost()
-                        .xsmall()
-                        .label(format!("{volume} %"))
-                        .tooltip("Вернуть 100 %")
-                        .on_click(act(cx, move |this, _| this.set_volume(user, &note, Volumes::NORMAL))),
-                ),
             )
     }
 }

@@ -3,6 +3,8 @@
 
 mod jitter;
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Instant;
 
@@ -10,7 +12,7 @@ use jitter::{JitterBuffer, Playout};
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
 use sleep_plugin::sound::{
     Block, CHUNK, Codec, Control, Exit, Kind, MONO, MONO_OR_STEREO, Node, Packet, Param, Role, Route, SAMPLE_RATE,
-    STEREO, Track,
+    STEREO, Source, Track,
 };
 use sleep_plugin::{Client, Plugin, ui};
 use tracing::debug;
@@ -19,15 +21,51 @@ use tracing::debug;
 const FRAME: usize = 2 * CHUNK;
 /// Longest Opus packet: 120 ms.
 const MAX_DECODED: usize = 5760;
+const NORMAL: u32 = 100;
+const MAX_VOLUME: u32 = 200;
 
 /// When set, `Outgoing` loops encoded packets into this local player instead of the room.
 static LOOPBACK: Mutex<Option<mpsc::Sender<Packet>>> = Mutex::new(None);
+/// Current server and per-server, per-participant track volumes in percent (0..=200; missing = 100).
+static VOLUMES: Mutex<(String, BTreeMap<(String, i64, String), u32>)> = Mutex::new((String::new(), BTreeMap::new()));
 
-fn loopback() -> MutexGuard<'static, Option<mpsc::Sender<Packet>>> {
-    LOOPBACK.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn load_volumes(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let map = &mut lock(&VOLUMES).1;
+    map.clear();
+    for line in text.lines() {
+        let mut p = line.split('\t');
+        if let (Some(s), Some(Ok(u)), Some(n), Some(Ok(v))) =
+            (p.next(), p.next().map(str::parse), p.next(), p.next().map(str::parse::<u32>))
+            && v != NORMAL
+        {
+            map.insert((s.into(), u, n.into()), v.min(MAX_VOLUME));
+        }
+    }
+}
+
+fn save_volumes(path: &Path, map: &BTreeMap<(String, i64, String), u32>) {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let c = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let body: String = map.iter().map(|((s, u, n), v)| format!("{}\t{u}\t{}\t{v}\n", c(s), c(n))).collect();
+        let _ = std::fs::write(path, body);
+    }
+}
+
+fn gain(user: i64, note: &str) -> f32 {
+    let (server, map) = &*lock(&VOLUMES);
+    let percent = map.get(&(server.clone(), user, note.to_owned())).copied().unwrap_or(NORMAL);
+    (percent as f32 / NORMAL as f32).powi(2)
 }
 
 pub fn open(client: Client) -> Result<Box<dyn Plugin>, String> {
+    load_volumes(&client.data().join("volumes.txt"));
     client.sound().offer(NODES);
     Ok(Box::new(Monitor(client)))
 }
@@ -38,33 +76,69 @@ struct Monitor(Client);
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        *loopback() = None;
+        *lock(&LOOPBACK) = None;
     }
 }
 
 impl Plugin for Monitor {
     fn view(&mut self) -> Vec<ui::Part> {
-        if !self.0.state().graph {
-            *loopback() = None;
-            return vec![];
+        let state = self.0.state();
+        let mut parts = vec![];
+        if state.graph {
+            let active = lock(&LOOPBACK).is_some();
+            let title = if active { "Закончить проверку" } else { "Проверить на себе" };
+            let mut row = vec![ui::button("check", title).small()];
+            if active {
+                row.push(
+                    ui::text("Вас не слышно в канале. Наденьте наушники, чтобы избежать обратной связи.")
+                        .text_size(12.0),
+                );
+            }
+            parts.push(ui::Part::before(ui::Region::Graph, ui::wrap(row).gap(8.0)));
+        } else {
+            *lock(&LOOPBACK) = None;
         }
-        let active = loopback().is_some();
-        let title = if active { "Закончить проверку" } else { "Проверить на себе" };
-        let mut row = vec![ui::button("check", title).small()];
-        if active {
-            row.push(
-                ui::text("Вас не слышно в канале. Наденьте наушники, чтобы избежать обратной связи.").text_size(12.0),
-            );
+        let mut volumes = lock(&VOLUMES);
+        volumes.0.clone_from(&state.server);
+        let Some(room) = state.room else { return parts };
+        for person in &state.people {
+            let Some(v) = person.voice.as_ref().filter(|v| v.room == room && Some(person.id) != state.me && !v.audio.is_empty()) else {
+                continue;
+            };
+            let rows = v.audio.iter().flat_map(|note| {
+                let p = volumes.1.get(&(state.server.clone(), person.id, note.clone())).copied().unwrap_or(NORMAL);
+                [
+                    ui::text(if note.is_empty() { "Голос" } else { note }).text_size(12.0).cut(),
+                    ui::row([
+                        ui::slider(format!("vol:{}:{note}", person.id), p as f32, (0.0, MAX_VOLUME as f32), 5.0).grow(),
+                        ui::button(format!("rst:{}:{note}", person.id), format!("{p} %"))
+                            .small()
+                            .look(ui::Look::Plain)
+                            .tooltip("Вернуть 100 %"),
+                    ]),
+                ]
+            });
+            parts.push(ui::Part::after(ui::Region::PersonMenu(person.id), ui::section("Громкость у вас", rows)));
         }
-        vec![ui::Part::before(ui::Region::Graph, ui::wrap(row).gap(8.0))]
+        parts
     }
 
     fn input(&mut self, id: &str, input: ui::Input) {
-        if id != "check" || input != ui::Input::Click {
+        if id == "check" && input == ui::Input::Click {
+            let mut guard = lock(&LOOPBACK);
+            *guard = if guard.is_some() { None } else { Some(self.0.sound().player("")) };
             return;
         }
-        let mut guard = loopback();
-        *guard = if guard.is_some() { None } else { Some(self.0.sound().player("")) };
+        let (rest, percent) = match (id.strip_prefix("vol:"), id.strip_prefix("rst:"), input) {
+            (Some(r), _, ui::Input::Value(v)) => (r, v.round().clamp(0.0, MAX_VOLUME as f32) as u32),
+            (_, Some(r), ui::Input::Click) => (r, NORMAL),
+            _ => return,
+        };
+        let Some((Ok(user), note)) = rest.split_once(':').map(|(u, n)| (u.parse(), n)) else { return };
+        let key = (self.0.state().server.clone(), user, note.to_owned());
+        let mut volumes = lock(&VOLUMES);
+        if percent == NORMAL { volumes.1.remove(&key); } else { volumes.1.insert(key, percent); }
+        save_volumes(&self.0.data().join("volumes.txt"), &volumes.1);
     }
 }
 
@@ -81,7 +155,7 @@ const PEOPLE: Kind = Kind {
     outputs: MONO,
     params: &[],
     role: Role::Input(Track::People, Route::Play(0)),
-    create: |_, _| Ok(Box::new(Incoming::new()?)),
+    create: |_, source| Ok(Box::new(Incoming::new(source)?)),
 };
 
 pub const NODES: &[Kind] = &[
@@ -96,7 +170,12 @@ pub const NODES: &[Kind] = &[
     },
     Kind {
         id: "out",
-        role: Role::Exit(&Exit { codec: Codec::Opus, on_request: Some(VIEWERS), media: &[("voice", 0.0)] }),
+        role: Role::Exit(&Exit {
+            codec: Codec::Opus,
+            bitrate: 128_000,
+            on_request: Some(VIEWERS),
+            media: &[("voice", 0.0)],
+        }),
         name: "Выход",
         about: "Отдельный звук в канал: у остальных для него своя громкость",
         inputs: MONO_OR_STEREO,
@@ -174,7 +253,7 @@ impl Node for Outgoing {
         let sounds = block.inputs.as_flattened().iter().any(|s| *s != 0.0);
         self.active |= sounds;
         self.frame.extend((0..CHUNK).flat_map(|i| [left[i], right[i]].map(|s| mono[i] + s)));
-        let loop_to = loopback().clone();
+        let loop_to = lock(&LOOPBACK).clone();
         block.speaking = loop_to.is_none() && self.activity.tick(self.frame.len() >= 2 * FRAME && self.active);
         if self.frame.len() < 2 * FRAME {
             return Ok(());
@@ -185,7 +264,7 @@ impl Node for Outgoing {
             match loop_to {
                 Some(player) => {
                     if player.send(packet).is_err() {
-                        *loopback() = None;
+                        *lock(&LOOPBACK) = None;
                     }
                 }
                 None => block.packets.push(packet),
@@ -200,6 +279,7 @@ impl Node for Outgoing {
 
 /// One track of somebody.
 struct Incoming {
+    source: Source,
     activity: Activity,
     jitter: JitterBuffer,
     decoder: Decoder,
@@ -208,9 +288,9 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn new() -> Result<Self, String> {
+    fn new(source: Source) -> Result<Self, String> {
         let decoder = Decoder::new(SAMPLE_RATE, Channels::Stereo).map_err(|e| e.to_string())?;
-        Ok(Self { activity: Activity::default(), jitter: JitterBuffer::default(), decoder, pcm: vec![] })
+        Ok(Self { source, activity: Activity::default(), jitter: JitterBuffer::default(), decoder, pcm: vec![] })
     }
 }
 
@@ -234,8 +314,12 @@ impl Node for Incoming {
             // Others may send packets that are no whole blocks.
             self.pcm.extend(&buf[..frames.next_multiple_of(CHUNK) * 2]);
         }
+        let scale = match self.source {
+            Source::Person(id) => gain(id, block.note),
+            _ => 1.0,
+        };
         for (i, both) in self.pcm.drain(..2 * CHUNK).as_slice().chunks(2).enumerate() {
-            block.outputs.iter_mut().zip(both).for_each(|(side, s)| side[i] = *s);
+            block.outputs.iter_mut().zip(both).for_each(|(side, s)| side[i] = *s * scale);
         }
         Ok(())
     }

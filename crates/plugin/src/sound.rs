@@ -112,9 +112,8 @@ pub struct Block<'a> {
     /// mix they sent to their device here; other nodes read the sum of all of them, for echo
     /// cancellation and the like.
     pub played: Samples,
-    /// How loud the user wants the [`Source`] to be, as a factor; 0 if they do not want to
-    /// hear it at all. Only for nodes that play it: nobody else has to care.
-    pub volume: f32,
+    /// Track label from the sender (`""` for voice).
+    pub note: &'a str,
     /// A node may signal activity for the speaker indicator. Reset each tick.
     pub speaking: bool,
     /// For the nodes at the ends of the room: what has come from the [`Source`], or what is to
@@ -132,7 +131,7 @@ pub struct Packet {
 
 impl<'a> Block<'a> {
     pub fn new(inputs: &'a [Samples], outputs: &'a mut [Samples]) -> Self {
-        Self { inputs, outputs, played: [0.0; CHUNK], volume: 1.0, speaking: false, packets: vec![] }
+        Self { inputs, outputs, played: [0.0; CHUNK], note: "", speaking: false, packets: vec![] }
     }
 
     /// Copies the first input to the first output, for nodes that change it in place.
@@ -258,6 +257,8 @@ pub enum Codec {
 #[derive(Debug)]
 pub struct Exit {
     pub codec: Codec,
+    /// Reserved bandwidth for this exit, in bits per second.
+    pub bitrate: u64,
     pub on_request: Option<Param>,
     pub media: &'static [(&'static str, f32)],
 }

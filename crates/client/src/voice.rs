@@ -28,8 +28,8 @@ pub struct Voice {
     me: UserId,
     /// Ours and those of the others.
     tracks: HashMap<Mid, Track>,
-    /// What leaves the sound graph: a track for every exit, named after its node.
-    exits: Vec<TrackSpec>,
+    /// What leaves the sound graph: a track for every exit, named after its node, with its bitrate.
+    exits: Vec<(TrackSpec, u64)>,
     streams: Vec<Streaming>,
     demand: Demand,
     /// What our connection takes, once that is known, while there are streams.
@@ -39,9 +39,6 @@ pub struct Voice {
     /// What the others send and is no picture.
     players: HashMap<Mid, Player>,
 }
-
-/// Kept free of pictures for every exit, in bits per second: enough for good music.
-const EXIT: u64 = 128_000;
 
 /// On which track something travels, as soon as the server has made room for it.
 type Lane = Arc<Mutex<Option<Mid>>>;
@@ -134,7 +131,7 @@ impl Voice {
         let mut new = Self::new(channel, me, peer_tx);
         new.set_exits(graph);
         let mut tracks = BTreeMap::new();
-        if let Some(first) = new.exits.first() {
+        if let Some((first, _)) = new.exits.first() {
             new.tracks.insert(own, Track { user_id: me, name: first.name.clone() });
             tracks.insert(own.to_string(), first.clone());
         }
@@ -202,7 +199,7 @@ impl Voice {
 
     /// A packet from one of our exits.
     pub fn send(&self, exit: &str, time: u64, data: Arc<[u8]>) {
-        if let Some(spec) = self.exits.iter().find(|s| s.name == exit)
+        if let Some((spec, _)) = self.exits.iter().find(|(s, _)| s.name == exit)
             && let Some(mid) = self.mid(self.me, exit)
         {
             let _ = self.peer.send(PeerCommand::Send(mid, codecs::for_rtc(spec.codec), EncodedFrame { time, data }));
@@ -217,7 +214,7 @@ impl Voice {
             let on_request = out.on_request.is_some_and(|p| p.repair(slot.values.get(p.id).copied()) != 0.);
             let mut sources = graph.sources(name).filter(|e| matches!(e.role, Role::Source(_)));
             let group = sources.next().filter(|_| on_request && sources.next().is_none()).map(|e| e.id.to_owned());
-            TrackSpec { note: graph.note(name), name: name.clone(), codec, on_request, group }
+            (TrackSpec { note: graph.note(name), name: name.clone(), codec, on_request, group }, out.bitrate)
         };
         let new: Vec<_> = graph.exits().map(spec).collect();
         if self.exits == new {
@@ -284,7 +281,7 @@ impl Voice {
 
     /// All that the others can get from us.
     pub fn published(&self) -> Vec<TrackSpec> {
-        self.exits.iter().chain(self.streams.iter().map(|s| &s.spec)).cloned().collect()
+        self.exits.iter().map(|(s, _)| s).chain(self.streams.iter().map(|s| &s.spec)).cloned().collect()
     }
 
     fn stream_on(&mut self, mid: Mid) -> Option<&mut Streaming> {
@@ -317,7 +314,7 @@ impl Voice {
         let count = self.streams.len() as u64;
         let share = |bps: u64| {
             // Leave room for the exits, retransmissions and packet headers.
-            let others = 80_000 + EXIT * self.exits.len() as u64;
+            let others = 80_000 + self.exits.iter().map(|(_, bps)| *bps).sum::<u64>();
             u32::try_from((bps * 85 / 100).saturating_sub(others) / count.max(1)).unwrap_or(u32::MAX)
         };
         for s in &self.streams {

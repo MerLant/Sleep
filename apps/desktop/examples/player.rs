@@ -109,6 +109,7 @@ fn watch(folder: &Path) -> Result<(Surface, Sink)> {
         muted: false,
         deafened: false,
         streams: vec![Stream { number: STREAM, codec: Codec::H264, note: String::new() }],
+        audio: vec![],
     };
     let sharer = Person { id: SHARER, name: "Тест".into(), online: true, voice: Some(voice) };
     let state = State { people: vec![sharer], room: Some(ROOM), connected: true, stage: true, ..State::default() };

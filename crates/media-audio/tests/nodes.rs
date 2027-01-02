@@ -150,7 +150,7 @@ fn nodes_receive_what_all_speakers_played() {
     let pad = graph.add(BEEPER);
     graph.slot_mut(&pad).unwrap().values.insert("level".into(), 20.0);
     graph.connect(wire("beeper:0 > speakers:0")).unwrap();
-    let mut studio = Studio::new(Settings { gains: [((1, String::new()), 0.5)].into(), ..always(graph) });
+    let mut studio = Studio::new(always(graph));
     // Remote speaker (1) plays a constant tone via Opus; local beeper adds 0.2 DC on speakers.
     let remote = spoken(440.0, 0.4, 40);
     beep("0-100");

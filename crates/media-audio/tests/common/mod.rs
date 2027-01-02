@@ -163,11 +163,11 @@ fn speakers(block: &mut Block<'_>) -> Result<(), String> {
     let [mono, left, right] = block.inputs else { panic!("three inputs") };
     PLAYED.with_borrow_mut(|sides| {
         for (side, own) in sides.iter_mut().zip([left, right]) {
-            side.iter_mut().zip(own.iter().zip(mono)).for_each(|(s, (o, m))| *s += (o + m) * block.volume);
+            side.iter_mut().zip(own.iter().zip(mono)).for_each(|(s, (o, m))| *s += o + m);
         }
     });
     for i in 0..CHUNK {
-        block.played[i] = (mono[i] + f32::midpoint(left[i], right[i])) * block.volume;
+        block.played[i] = mono[i] + f32::midpoint(left[i], right[i]);
     }
     Ok(())
 }

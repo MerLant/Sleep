@@ -1,7 +1,5 @@
 use sleep_client::settings::Settings;
-use sleep_client::{Client, Fixed};
 use sleep_media_audio::graph::Wire;
-use sleep_protocol::UserId;
 
 fn parse(text: &str) -> Settings {
     let mut s: Settings = toml::from_str(text).unwrap();
@@ -31,31 +29,6 @@ fn a_plugin_that_is_not_allowed_does_not_run() {
 }
 
 #[test]
-fn volumes_belong_to_a_person_on_a_server() {
-    let storage = Fixed { token: String::new(), files: "".into() };
-    let settings = Settings { server: "a".into(), ..Settings::default() };
-    let (mut client, _updates) = Client::start(settings, storage).unwrap();
-    let (one, two) = (UserId(1), UserId(2));
-    client.set_volume(one, "", 50);
-    client.set_volume(one, "pad", 0);
-    client.set_volume(one, "pad", 100);
-    client.set_volume(two, "pad", 900);
-    let mut s = parse(&toml::to_string_pretty(client.settings()).unwrap());
-    let volumes = |s: &Settings, user| ["", "pad"].map(|note| s.volume(user, note));
-    assert_eq!((volumes(&s, one), volumes(&s, two)), ([50, 100], [100, 200]));
-    assert_eq!(
-        s.audible().gains,
-        [((1, ""), 0.25), ((1, "pad"), 1.0), ((2, "pad"), 4.0)]
-            .map(|((id, note), gain)| ((id, note.to_owned()), gain))
-            .into()
-    );
-    // Somebody else has the same number there.
-    s.server = "b".into();
-    assert_eq!(volumes(&s, one), [100; 2]);
-    assert!(s.audible().gains.is_empty());
-}
-
-#[test]
 fn wires_and_values_survive_saving() {
     let mut s = parse("plugins = [\"gigaedge\"]");
     s.sound.wires = vec![Wire::between("in", "out"), Wire::between("people", "speakers")];
@@ -68,10 +41,4 @@ fn wires_and_values_survive_saving() {
     s.sound.disconnect(&Wire::between("people", "speakers"));
     s.sound.add("out");
     assert_eq!(parse(&toml::to_string_pretty(&s).unwrap()), s);
-}
-
-#[test]
-fn volumes_of_older_versions_are_those_of_voices() {
-    let s = parse("server = \"a\"\n[[volumes]]\nserver = \"a\"\nuser = 1\nvoice = 50\nsounds = 20");
-    assert_eq!((s.volume(UserId(1), ""), s.volume(UserId(1), "pad")), (50, 100));
 }

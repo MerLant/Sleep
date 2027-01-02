@@ -52,7 +52,14 @@ fn desk(name: &str) -> Desk {
 fn sharing(state: &mut State, who: &[(i64, i64)]) {
     (state.me, state.server, state.stage) = (Some(1), "a b".into(), true);
     let voice =
-        |room| Voice { room, speaking: false, muted: false, deafened: false, streams: vec![stream(3, Codec::H264)] };
+        |room| Voice {
+            room,
+            speaking: false,
+            muted: false,
+            deafened: false,
+            streams: vec![stream(3, Codec::H264)],
+            audio: vec![],
+        };
     let person =
         |(id, room): &(i64, i64)| Person {
             id: *id, name: "Кто-то".into(), online: true, voice: Some(voice(*room))
