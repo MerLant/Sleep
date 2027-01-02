@@ -17,32 +17,21 @@ macro_rules! icons {
     };
 }
 icons!(
-    "app-window",
-    "arrow-down",
     "arrow-up",
     "hash",
     "headphone-off",
     "headphones",
-    "link",
     "log-out",
     "mic",
     "mic-off",
-    "monitor",
-    "monitor-off",
-    "monitor-up",
     "moon",
-    "mouse-right",
-    "music",
     "phone-off",
     "plus",
     "settings",
-    "sliders-vertical",
-    "square",
     "trash",
     "user-plus",
     "users",
     "volume-2",
-    "volume-x",
     "x"
 );
 

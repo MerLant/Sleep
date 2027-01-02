@@ -13,6 +13,9 @@ use crate::{ID, Message, PARAMS, clip, files, tell};
 
 const PAGE: &str = "sounds";
 
+const MUSIC: &str = include_str!("../assets/icons/music.svg");
+const SQUARE: &str = include_str!("../assets/icons/square.svg");
+
 pub struct Page {
     client: Client,
     folder: PathBuf,
@@ -55,7 +58,7 @@ impl Page {
         let value = |id| node.and_then(|n| n.values.get(id)).copied().unwrap_or_default();
         let actions = row([
             button("add", "Добавить файлы").with_icon("plus"),
-            button("stop", "Остановить всё").with_icon("square").enabled(playable),
+            button("stop", "Остановить всё").with_icon(SQUARE).enabled(playable),
         ]);
         let below = PARAMS.iter().map(|p| param(p, value(p.id))).chain([actions]);
         let hint = hint.map(|h| note(h).color(Color::Moon).paddings(20.0, 8.0));
@@ -99,7 +102,7 @@ impl Plugin for Page {
     fn view(&mut self) -> Vec<Part> {
         let state = self.client.state();
         let open = state.page.as_deref() == Some(PAGE);
-        let switch = icon_button("open", "music", "Саундпад").chosen(open);
+        let switch = icon_button("open", MUSIC, "Саундпад").chosen(open);
         vec![Part::page(PAGE, "Саундпад", self.page(&state)), Part::after(Region::Switches, switch)]
     }
 

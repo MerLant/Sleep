@@ -92,7 +92,7 @@ fn mark(name: &str) -> View {
 impl Plugin for Paint {
     fn view(&mut self) -> Vec<Part> {
         let app = self.client.state();
-        let open = icon_button("open", "sliders-vertical", "Рисовать").small().chosen(app.page.is_some());
+        let open = icon_button("open", "settings", "Рисовать").small().chosen(app.page.is_some());
         let mut parts = vec![Part::page("paint", "Рисование", self.page()), Part::before(Region::TopBar, open)];
         if !self.marks {
             return parts;

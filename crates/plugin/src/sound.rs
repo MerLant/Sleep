@@ -167,6 +167,8 @@ pub enum Source {
     Microphone,
     /// Somebody else.
     Person(i64),
+    /// Local packet playback, not tied to a room participant.
+    Local,
 }
 
 /// Two that are alike may seem to differ, but never the other way round.

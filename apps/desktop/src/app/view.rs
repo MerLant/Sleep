@@ -594,7 +594,7 @@ impl AppView {
                         .pl_8()
                         .text_xs()
                         .text_color(color::danger())
-                        .child("Ваш показ остановится")
+                        .child("Ваша трансляция остановится")
                         .on_mouse_down_out(act(cx, |this, _| _ = this.session.pending.cancel()))
                         .child(
                             div()

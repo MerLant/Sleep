@@ -21,6 +21,13 @@ use crate::showing::Showing;
 /// The id of the page.
 pub const PAGE: &str = "share";
 
+const APP_WINDOW: &str = include_str!("../assets/icons/app-window.svg");
+const LINK: &str = include_str!("../assets/icons/link.svg");
+const MONITOR: &str = include_str!("../assets/icons/monitor.svg");
+const MONITOR_OFF: &str = include_str!("../assets/icons/monitor-off.svg");
+const MONITOR_UP: &str = include_str!("../assets/icons/monitor-up.svg");
+const VOLUME_X: &str = include_str!("../assets/icons/volume-x.svg");
+
 /// What the page remembers, by name.
 type Values = BTreeMap<String, String>;
 
@@ -76,11 +83,11 @@ impl Plugin for SharePage {
         } else {
             "Показать экран"
         };
-        let switch = icon_button("open", "monitor-up", tooltip).chosen(open).enabled(state.connected);
+        let switch = icon_button("open", MONITOR_UP, tooltip).chosen(open).enabled(state.connected);
         let switch = if shown.is_some() { switch.look(Look::Danger) } else { switch };
         let mut parts = vec![Part::before(Region::Switches, switch)];
         if let Some(me) = state.me.filter(|_| state.streaming) {
-            let mark = icon("monitor-up").text_size(14.0).color(Color::Moon).tooltip("Вы показываете экран");
+            let mark = icon(MONITOR_UP).text_size(14.0).color(Color::Moon).tooltip("Вы показываете экран");
             parts.push(Part::after(Region::Participant(me), mark));
         }
         if !open {
@@ -101,7 +108,7 @@ impl Plugin for SharePage {
         } else {
             shown.is_some().then(|| note("Качество и звук меняются сразу, другое окно — по кнопке"))
         };
-        let stop = shown.is_some().then(|| button("stop", "Остановить").with_icon("monitor-off").look(Look::Danger));
+        let stop = shown.is_some().then(|| button("stop", "Остановить").with_icon(MONITOR_OFF).look(Look::Danger));
         let buttons = row(stop.into_iter().chain([start])).justify(Align::End);
         let bottom = column(hint.into_iter().chain([buttons])).padding(16.0);
         let line = row([]).height(1.0).background(Color::Line);
@@ -318,13 +325,13 @@ impl Basics {
             Listen::Everything => "Звук общий для всех экранов".to_owned(),
             Listen::App(_) => format!("Звук общий для всех окон {name}"),
         };
-        (same.count() > 1).then(|| icon("link").text_size(12.0).color(Color::Muted).tooltip(text))
+        (same.count() > 1).then(|| icon(LINK).text_size(12.0).color(Color::Muted).tooltip(text))
     }
 
     /// How loud something is, to be changed.
     fn fader(&self, place: &str, sound: &Listen, name: &str) -> View {
         let Level { volume, heard } = self.level(sound);
-        let (symbol, verb) = if heard { ("volume-2", "Выключить") } else { ("volume-x", "Включить") };
+        let (symbol, verb) = if heard { ("volume-2", "Выключить") } else { (VOLUME_X, "Включить") };
         let switch = icon_button(format!("mute:{place}"), symbol, format!("{verb} звук {name}")).small();
         let level = slider(format!("volume:{place}"), volume as f32, (0.0, FULL as f32), 5.0).enabled(heard);
         let number =
@@ -367,7 +374,7 @@ impl Basics {
         let picture = match &source.picture {
             Some(picture) => image(picture.clone()),
             None => {
-                let symbol = if source.kind == Kind::Screen { "monitor" } else { "app-window" };
+                let symbol = if source.kind == Kind::Screen { MONITOR } else { APP_WINDOW };
                 row([icon(symbol).text_size(32.0).color(Color::Faint)]).justify(Align::Center)
             }
         };

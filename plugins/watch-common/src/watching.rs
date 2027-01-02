@@ -13,6 +13,8 @@ use sleep_plugin::ui::{
 };
 use sleep_plugin::{Client, Plugin};
 
+const MONITOR_UP: &str = include_str!("../assets/icons/monitor-up.svg");
+
 /// Decodes one stream and shows it. May be dropped on any thread.
 pub trait Viewer: Send {
     /// Takes one picture. `time` is on a 90 kHz clock, and may start anew.
@@ -271,7 +273,7 @@ impl Watcher {
         };
         let (user, number) = stream;
         let tone = if watching { Color::Voice } else { Color::Moon };
-        let symbol = icon("monitor-up").text_size(12.0).color(tone);
+        let symbol = icon(MONITOR_UP).text_size(12.0).color(tone);
         let switch = row([symbol])
             .gap(0.0)
             .paddings(4.0, 3.0)
@@ -297,7 +299,7 @@ impl Watcher {
         let picture = picture.background(Color::Rgba(0x0000_00ff)).grow();
         let hint = "Картинка на паузе: не хватает скорости интернета. Звук идёт, картинка вернётся сама";
         let hint = paused.then(|| row([text(hint).color(Color::Moon)]).paddings(16.0, 8.0).background(Color::Panel));
-        let start = [icon("monitor-up").color(Color::Moon), text(title.clone()).cut().grow().tooltip(title)];
+        let start = [icon(MONITOR_UP).color(Color::Moon), text(title.clone()).cut().grow().tooltip(title)];
         let close = icon_button("close", "x", "Закрыть").small();
         let bar = row(start.into_iter().chain([close]));
         let bar = bar.height(40.0).paddings(16.0, 0.0);

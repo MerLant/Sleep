@@ -365,7 +365,7 @@ impl AppView {
                 }))
             }
             What::Text(text) => base.child(text.clone()),
-            What::Icon(name) => base.child(icon(name).size(px(style.text_size.unwrap_or(16.0)))),
+            What::Icon(name) => base.child(ui_icon(name).size(px(style.text_size.unwrap_or(16.0)))),
             What::Image(image) => {
                 let sized = |i: gpui::Img| {
                     i.object_fit(gpui::ObjectFit::Contain)
@@ -397,7 +397,7 @@ impl AppView {
                     .when(*small, |b| b.small())
                     .when(wide, |b| b.w_full())
                     .when(!label.is_empty(), |b| b.label(label.clone()))
-                    .when_some(symbol.as_ref(), |b, name| b.icon(icon(name)))
+                    .when_some(symbol.as_ref(), |b, name| b.icon(ui_icon(name)))
                     .when_some(view.tooltip.clone(), |b, text| b.tooltip(text.clone()).accessibility_label(text))
                     .disabled(!enabled)
                     .selected(*chosen);
@@ -506,6 +506,10 @@ impl AppView {
             .child(button("more", "+", value + step, value < max))
             .into_any_element()
     }
+}
+
+fn ui_icon(source: &str) -> gpui_component::Icon {
+    if source.starts_with('<') { gpui_component::Icon::empty().data(source.as_bytes()) } else { icon(source) }
 }
 
 fn is_button(view: &View) -> bool {

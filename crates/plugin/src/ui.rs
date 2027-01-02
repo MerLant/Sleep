@@ -212,7 +212,7 @@ pub enum What {
     /// On top of each other, the last one uppermost.
     Layers(Vec<View>),
     Text(String),
-    /// The name of a Lucide icon.
+    /// Built-in Lucide icon name or raw `<svg…>` markup.
     Icon(String),
     Image(Image),
     Surface(Surface),

@@ -766,7 +766,6 @@ impl Actor {
             }
             AudioEvent::Speaking { source, speaking } => {
                 if self.voice.is_some()
-                    && source != Some(0)
                     && let Some(user) = source.map(UserId).or_else(|| self.login.as_ref()?.me)
                 {
                     self.update(Update::Speaking { user, speaking });

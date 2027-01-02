@@ -81,13 +81,13 @@ impl AudioEngine {
     pub fn player(&self, person: i64, note: String) -> Player {
         let id = next_voice();
         let player = Player { id, control: self.control.clone() };
-        let _ = self.control.send(Control::Play(id, Box::new(Voice::new(Some(person), note, None))));
+        let _ = self.control.send(Control::Play(id, Box::new(Voice::new(Source::Person(person), note, None))));
         player
     }
 
     /// Plays packets from `packets` locally until the sender is dropped.
     pub fn play(&self, note: String, packets: mpsc::Receiver<Packet>) {
-        let _ = self.control.send(Control::Play(next_voice(), Box::new(Voice::new(Some(0), note, Some(packets)))));
+        let _ = self.control.send(Control::Play(next_voice(), Box::new(Voice::new(Source::Local, note, Some(packets)))));
     }
 }
 
@@ -143,8 +143,6 @@ impl Drop for AudioEngine {
 
 /// What the user sends, or one track of somebody else, with nodes of its own.
 struct Voice {
-    /// `None` is the user.
-    person: Option<i64>,
     note: String,
     pipeline: Pipeline,
     /// Those that have come since the last tick.
@@ -159,13 +157,13 @@ impl Voice {
     /// Allow a second for buffered audio to drain.
     const TAIL: u32 = 100;
 
-    fn new(person: Option<i64>, note: String, feed: Option<mpsc::Receiver<Packet>>) -> Self {
-        let (track, source) = match person {
-            None => (Track::Microphone, Source::Microphone),
-            Some(id) if note.is_empty() => (Track::People, Source::Person(id)),
-            Some(id) => (Track::Streams, Source::Person(id)),
+    fn new(source: Source, note: String, feed: Option<mpsc::Receiver<Packet>>) -> Self {
+        let track = match source {
+            Source::Microphone => Track::Microphone,
+            _ if note.is_empty() => Track::People,
+            _ => Track::Streams,
         };
-        Self { person, note, pipeline: Pipeline::new(track, source), packets: vec![], feed, quiet: Self::TAIL }
+        Self { note, pipeline: Pipeline::new(track, source), packets: vec![], feed, quiet: Self::TAIL }
     }
 
     /// Drains any direct feed; returns `false` once its sender has been dropped.
@@ -194,17 +192,21 @@ impl Voice {
         let packets = std::mem::take(&mut self.packets);
         let hears = f32::from(!deafened);
         let mut failed = |e| emit(AudioEvent::NodeError(e));
-        if let Some(person) = self.person {
-            // Nodes get ready in there, so not only once there is something to hear.
-            if self.quiet <= Self::TAIL || self.pipeline.is_loading() {
+        match self.pipeline.source {
+            Source::Microphone => {
+                let sent = self.pipeline.process(&[], *muted, hears, played, next_played, &mut failed);
+                for (exit, Packet { time, data }) in sent {
+                    emit(AudioEvent::Packet { exit, time, data });
+                }
+            }
+            Source::Person(person) if self.quiet <= Self::TAIL || self.pipeline.is_loading() => {
                 let gain = gains.get(&(person, self.note.clone())).unwrap_or(&1.0);
                 self.pipeline.process(&packets, false, hears * gain, played, next_played, failed);
             }
-            return;
-        }
-        let sent = self.pipeline.process(&[], *muted, hears, played, next_played, &mut failed);
-        for (exit, Packet { time, data }) in sent {
-            emit(AudioEvent::Packet { exit, time, data });
+            Source::Local if self.quiet <= Self::TAIL || self.pipeline.is_loading() => {
+                self.pipeline.process(&packets, false, hears, played, next_played, failed);
+            }
+            _ => {}
         }
     }
 }
@@ -226,7 +228,7 @@ impl Worker {
         let mut new = Self {
             settings: Settings::default(),
             emit,
-            voices: [(OWN, Voice::new(None, String::new(), None))].into(),
+            voices: [(OWN, Voice::new(Source::Microphone, String::new(), None))].into(),
             played: [0.0; CHUNK],
             speaking: HashSet::new(),
             nodes: BTreeMap::new(),
@@ -286,7 +288,13 @@ impl Worker {
         self.played = next_played;
         // Whoever has several exits speaks as long as one of them is heard.
         let heard = self.voices.values().filter(|v| v.pipeline.speaking);
-        let speaking: HashSet<_> = heard.map(|v| v.person).collect();
+        let speaking: HashSet<_> = heard
+            .filter_map(|v| match v.pipeline.source {
+                Source::Microphone => Some(None),
+                Source::Person(id) => Some(Some(id)),
+                Source::Local => None,
+            })
+            .collect();
         for source in speaking.symmetric_difference(&self.speaking) {
             (self.emit)(AudioEvent::Speaking { source: *source, speaking: speaking.contains(source) });
         }
