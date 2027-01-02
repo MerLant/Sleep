@@ -49,7 +49,7 @@ unsafe impl<T> Send for Handover<T> {}
 
 fn describe(error: *mut NSError) -> String {
     // SAFETY: completion handlers get null or a live error.
-    unsafe { error.as_ref() }.map_or_else(|| "неизвестная ошибка".into(), |e| e.localizedDescription().to_string())
+    unsafe { error.as_ref() }.map_or_else(|| "unknown error".into(), |e| e.localizedDescription().to_string())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,7 +74,7 @@ pub fn content(windows: Windows) -> Result<Retained<SCShareableContent>, String>
             &done,
         );
     }
-    let content = rx.recv_timeout(LIST_TIMEOUT).map_err(|_| "система не ответила".to_owned())?;
+    let content = rx.recv_timeout(LIST_TIMEOUT).map_err(|_| "system did not respond".to_owned())?;
     content.map(|c| c.0)
 }
 
@@ -95,7 +95,7 @@ pub fn sources() -> Result<Vec<Source>, String> {
             let (filter, size) = whole(&display);
             let source = Source {
                 id: format!("display:{}", display.displayID()),
-                title: format!("Экран {} ({:.0}×{:.0})", n + 1, size.0, size.1),
+                title: format!("Display {} ({:.0}×{:.0})", n + 1, size.0, size.1),
                 kind: Kind::Screen,
                 picture: None,
             };
@@ -192,17 +192,17 @@ fn alone(window: &SCWindow) -> (Retained<SCContentFilter>, (f64, f64)) {
 
 /// The filter for a source, and the size of its content in pixels.
 fn find(id: &str) -> Result<(Retained<SCContentFilter>, (f64, f64)), String> {
-    let (kind, number) = id.split_once(':').ok_or("неизвестный источник")?;
-    let number: u32 = number.parse().map_err(|_| "неизвестный источник")?;
+    let (kind, number) = id.split_once(':').ok_or("unknown source")?;
+    let number: u32 = number.parse().map_err(|_| "unknown source")?;
     // A window that is shown already may be on another desktop now.
     let content = content(Windows::All)?;
     // SAFETY: calls on live objects.
     unsafe {
         if kind == "display" {
-            let display = content.displays().iter().find(|d| d.displayID() == number).ok_or("экран отключён")?;
+            let display = content.displays().iter().find(|d| d.displayID() == number).ok_or("display disconnected")?;
             Ok(whole(&display))
         } else {
-            let window = content.windows().iter().find(|w| w.windowID() == number).ok_or("окно закрыто")?;
+            let window = content.windows().iter().find(|w| w.windowID() == number).ok_or("window closed")?;
             Ok(alone(&window))
         }
     }
@@ -351,7 +351,7 @@ impl<R> Capture<R> {
         let (tx, started) = channel();
         // SAFETY: the block may run on any thread.
         unsafe { capture.stream.startCaptureWithCompletionHandler(Some(&completion(tx))) };
-        started.recv_timeout(START_TIMEOUT).map_err(|_| "система не ответила".to_owned())??;
+        started.recv_timeout(START_TIMEOUT).map_err(|_| "system did not respond".to_owned())??;
         Ok(capture)
     }
 }

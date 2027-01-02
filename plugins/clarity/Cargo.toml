@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
+name = "Clarity"
+about = "Speech equalizer"
+
+[package.metadata.sleep.l10n.ru]
 name = "Разборчивость"
 about = "Эквалайзер для речи"
 

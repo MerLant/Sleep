@@ -12,6 +12,7 @@ rust-version = "1.94"
 publish = false
 
 [workspace.dependencies]
+sleep-i18n = { path = "crates/i18n" }
 sleep-protocol = { path = "crates/protocol" }
 sleep-client = { path = "crates/client" }
 sleep-storage = { path = "crates/storage" }

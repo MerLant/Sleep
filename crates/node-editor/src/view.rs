@@ -10,6 +10,7 @@ use gpui::{
 use gpui_component::Sizable;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
+use sleep_i18n::t;
 use sleep_ui::{color, icon, icon_button};
 
 use crate::layout::{CARD, Cell, GAP, Layout, corner, middle, port_height};
@@ -227,7 +228,7 @@ fn shelf(kinds: Vec<Kind>, on_change: &OnChange) -> Option<AnyElement> {
             .on_click(move |_, window, cx| on_change(&Change::Add { kind: id.clone(), into: None }, window, cx))
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| Ghost(dragged.name.clone())))
     });
-    let label = div().text_xs().text_color(color::muted()).child("Добавить");
+    let label = div().text_xs().text_color(color::muted()).child(t("editor.add"));
     Some(div().flex().flex_wrap().items_center().gap_2().child(label).children(chips).into_any_element())
 }
 
@@ -238,7 +239,7 @@ fn card(node: &Node, face: Face, cell: Cell, on_change: &OnChange) -> AnyElement
         let (id, on_change) = (id.clone(), on_change.clone());
         // The card itself is clicked and dragged, too.
         div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
-            icon_button(SharedString::from(format!("remove-{id}")), "x", "Убрать из схемы")
+            icon_button(SharedString::from(format!("remove-{id}")), "x", t("editor.remove"))
                 .xsmall()
                 .on_click(move |_, window, cx| on_change(&Change::Remove(id.clone()), window, cx)),
         )
@@ -313,7 +314,10 @@ fn port_name(name: &SharedString, height: f32, output: bool) -> AnyElement {
 
 fn port_dot(port: Port, name: &str, height: f32, output: bool, on_change: &OnChange) -> AnyElement {
     let x = if output { CARD.0 } else { 0.0 } - HANDLE / 2.0;
-    let name = SharedString::from(format!("{}: {name}", if output { "Выход" } else { "Вход" }));
+    let name = SharedString::from(format!(
+        "{}: {name}",
+        if output { t("editor.output") } else { t("editor.input") }
+    ));
     let dragged = DraggedWire { port: port.clone(), output };
     div()
         .id(SharedString::from(format!("port-{}-{}-{output}", port.node, port.number)))
@@ -355,7 +359,7 @@ fn wire_handle(number: usize, wire: &Wire, (x, y): (f32, f32), on_change: &OnCha
         .cursor_pointer()
         .block_mouse_except_scroll()
         .drag_over::<DraggedCard>(|style, _, _, _| style.bg(color::moon()))
-        .tooltip(|window, cx| Tooltip::new("Отсоединить").build(window, cx))
+        .tooltip(|window, cx| Tooltip::new(t("editor.disconnect")).build(window, cx))
         .on_click(move |_, window, cx| disconnect(&Change::Disconnect(gone.clone()), window, cx))
         .on_drop(move |dragged: &DraggedCard, window, cx| {
             let into = into.clone();

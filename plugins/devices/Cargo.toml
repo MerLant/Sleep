@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
+name = "Microphone & Speakers"
+about = "Microphone capture and speaker playback"
+
+[package.metadata.sleep.l10n.ru]
 name = "Микрофон и динамики"
 about = "Захват микрофона и вывод на динамики"
 

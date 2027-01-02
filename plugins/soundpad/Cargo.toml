@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
+name = "Soundpad"
+about = "Plays sounds into the voice channel"
+
+[package.metadata.sleep.l10n.ru]
 name = "Саундпад"
 about = "Включает звуки в голосовой канал"
 

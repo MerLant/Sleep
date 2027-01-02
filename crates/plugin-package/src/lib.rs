@@ -11,12 +11,14 @@
 //! Installed, a plugin is a folder: the manifest, and the contents of `common`
 //! and of the platform's folder side by side.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sleep_i18n::{t, tf};
 use sleep_plugin::PLUGIN_FILE;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -31,6 +33,15 @@ pub fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Localized name and description of a plugin in `plugin.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestL10n {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     /// Name of the plugin's folder; never changes. Lower-case Latin letters,
@@ -40,14 +51,28 @@ pub struct Manifest {
     pub version: String,
     #[serde(default)]
     pub about: String,
+    /// Optional translations keyed by language tag (e.g. `"ru"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub l10n: BTreeMap<String, ManifestL10n>,
 }
 
 impl Manifest {
+    /// Localized display name for `locale`, falling back to [`Self::name`].
+    pub fn name_for(&self, locale: &str) -> &str {
+        self.l10n.get(locale).and_then(|l| l.name.as_deref()).unwrap_or(&self.name)
+    }
+
+    /// Localized description for `locale`, falling back to [`Self::about`].
+    pub fn about_for(&self, locale: &str) -> &str {
+        self.l10n.get(locale).and_then(|l| l.about.as_deref()).unwrap_or(&self.about)
+    }
+
     fn parse(text: &str) -> Result<Self> {
-        let manifest: Self = toml::from_str(text).with_context(|| format!("ошибка в {MANIFEST}"))?;
+        let manifest: Self =
+            toml::from_str(text).with_context(|| tf("package.manifest_error", &[("file", &MANIFEST)]))?;
         let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-';
         if manifest.id.is_empty() || !manifest.id.bytes().all(plain) {
-            bail!("у плагина неверный id «{}»", manifest.id);
+            bail!("{}", tf("package.invalid_id", &[("id", &manifest.id)]));
         }
         Ok(manifest)
     }
@@ -72,11 +97,11 @@ pub struct Package {
 
 impl Package {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut archive = ZipArchive::new(File::open(path)?).map_err(|_| anyhow!("это не плагин Sleep"))?;
+        let mut archive = ZipArchive::new(File::open(path)?).map_err(|_| anyhow!(t("package.not_plugin")))?;
         let mut text = String::new();
         archive
             .by_name(MANIFEST)
-            .map_err(|_| anyhow!("это не плагин Sleep: внутри нет {MANIFEST}"))?
+            .map_err(|_| anyhow!(tf("package.missing_manifest", &[("file", &MANIFEST)])))?
             .take(MANIFEST_LIMIT)
             .read_to_string(&mut text)?;
         let manifest = Manifest::parse(&text)?;
@@ -90,7 +115,8 @@ impl Package {
     pub fn check_platform(&self) -> Result<()> {
         let platform = platform();
         if !self.platforms.contains(&platform) {
-            bail!("нет сборки для вашей системы ({platform}), есть только для {}", self.platforms.join(", "));
+            let available = self.platforms.join(", ");
+            bail!("{}", tf("package.no_platform", &[("platform", &platform), ("available", &available)]));
         }
         Ok(())
     }
@@ -131,13 +157,13 @@ pub fn extract(archive: &mut ZipArchive<File>, folder: &Path, place: impl Fn(&Pa
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         // `enclosed_name` keeps an archive from writing outside the folder.
-        let path = entry.enclosed_name().context("в архиве недопустимый путь")?;
+        let path = entry.enclosed_name().context(t("package.bad_path"))?;
         let Some(path) = place(&path) else { continue };
         if entry.is_dir() {
             continue;
         }
         if entry.is_symlink() {
-            bail!("в архиве ссылка вместо файла: {}", path.display());
+            bail!("{}", tf("package.symlink", &[("path", &path.display())]));
         }
         let target = folder.join(path);
         fs::create_dir_all(target.parent().context("no parent folder")?)?;
@@ -155,7 +181,8 @@ pub fn pack(folder: &Path, file: &Path) -> Result<()> {
     paths.sort();
     let names: Vec<String> = paths.iter().map(|p| archive_name(p.strip_prefix(folder)?)).collect::<Result<_>>()?;
     if !names.iter().any(|n| platform_of_library(n).is_some()) {
-        bail!("в {} нет ни одной сборки, например {}/{PLUGIN_FILE}", folder.display(), platform());
+        let plat = platform();
+        bail!("{}", tf("package.no_build", &[("folder", &folder.display()), ("platform", &plat), ("file", &PLUGIN_FILE)]));
     }
 
     fs::create_dir_all(file.parent().context("no parent folder")?)?;
@@ -191,5 +218,5 @@ fn archive_name(path: &Path) -> Result<String> {
             _ => None,
         })
         .collect();
-    Ok(parts.with_context(|| format!("непонятное имя файла: {}", path.display()))?.join("/"))
+    Ok(parts.with_context(|| tf("package.bad_filename", &[("path", &path.display())]))?.join("/"))
 }

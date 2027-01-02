@@ -7,8 +7,12 @@ publish.workspace = true
 
 [package.metadata.sleep]
 name = "GigaEdge Enhance"
-about = "Нейросетевое шумоподавление и выравнивание громкости"
+about = "Neural noise suppression and loudness normalization"
 platforms = ["macos", "linux-x86_64", "windows-x86_64"]
+
+[package.metadata.sleep.l10n.ru]
+name = "GigaEdge Enhance"
+about = "Нейросетевое шумоподавление и выравнивание громкости"
 
 # The official library build and the `quality48` model (MIT, Sber).
 [[package.metadata.sleep.files]]

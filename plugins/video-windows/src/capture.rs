@@ -175,7 +175,7 @@ fn program(window: HWND) -> Option<String> {
 
 pub fn sources() -> Result<Vec<Source>, String> {
     let screens = monitors().into_iter().enumerate().map(|(n, m)| {
-        let title = format!("Экран {} ({}×{})", n + 1, m.size.0, m.size.1);
+        let title = format!("Display {} ({}×{})", n + 1, m.size.0, m.size.1);
         let source = Source { id: format!("display:{}", m.device), title, kind: Kind::Screen, picture: None };
         (source, Target::Screen(m.handle))
     });
@@ -208,15 +208,15 @@ impl Target {
     fn find(id: &str) -> Result<Self, String> {
         match id.split_once(':') {
             Some(("display", device)) => {
-                let screen = monitors().into_iter().find(|m| m.device == device).ok_or("экран отключён")?;
+                let screen = monitors().into_iter().find(|m| m.device == device).ok_or("display disconnected")?;
                 Ok(Self::Screen(screen.handle))
             }
             Some(("window", number)) => {
-                let number: usize = number.parse().map_err(|_| "неизвестный источник")?;
+                let number: usize = number.parse().map_err(|_| "unknown source")?;
                 let window = Self::Window(HWND(number as *mut _));
-                if window.exists() { Ok(window) } else { Err("окно закрыто".into()) }
+                if window.exists() { Ok(window) } else { Err("window closed".into()) }
             }
-            _ => Err("неизвестный источник".into()),
+            _ => Err("unknown source".into()),
         }
     }
 
@@ -268,7 +268,7 @@ impl Drop for Capture {
 pub fn start(request: Request, sink: Sink) -> Result<capture::Capture, String> {
     let gpu = Gpu::open().map_err(text)?;
     if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-        return Err("нужна Windows 10 версии 1903 или новее".into());
+        return Err("Windows 10 version 1903 or newer is required".into());
     }
     let target = Target::find(&request.source)?;
     let encoder = gpu.clone();
@@ -342,7 +342,7 @@ impl Feed {
                 },
                 Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) if waiting.is_none() && !self.target.exists() => {
-                    return self.sink.ended("источник закрыт");
+                    return self.sink.ended("source closed");
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }

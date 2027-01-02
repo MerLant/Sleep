@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use sleep_plugin::i18n::Catalog;
+
 use crate::clip;
 
 fn fits(path: &Path) -> bool {
@@ -23,15 +25,15 @@ pub fn list(dir: &Path) -> Vec<String> {
 }
 
 /// Copies a file into the folder if it can be played.
-pub fn add(dir: &Path, file: &Path) -> Result<(), String> {
+pub fn add(dir: &Path, file: &Path, catalog: &Catalog) -> Result<(), String> {
     if !fits(file) {
-        return Err(format!("подходят файлы {}", clip::TYPES.join(", ")));
+        return Err(catalog.tf("node.soundpad.supported_files", &[("types", &clip::TYPES.join(", "))]));
     }
-    clip::load(file)?;
+    clip::load(file, catalog)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let part = |part: Option<&std::ffi::OsStr>| part.and_then(|s| s.to_str()).map(str::to_owned);
     let (Some(stem), Some(extension)) = (part(file.file_stem()), part(file.extension())) else {
-        return Err("непонятное имя файла".into());
+        return Err(catalog.t("node.soundpad.bad_filename").into());
     };
     let mut target = dir.join(format!("{stem}.{extension}"));
     let mut n = 2;

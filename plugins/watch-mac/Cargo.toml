@@ -6,9 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
+name = "Screen Viewer (macOS)"
+about = "Zero-copy GPU screen viewing on Mac"
+platforms = ["macos"]
+
+[package.metadata.sleep.l10n.ru]
 name = "Просмотр экрана на Mac"
 about = "Открывает чужой экран на видеоядре Mac, без копирования кадров"
-platforms = ["macos"]
 
 [lib]
 crate-type = ["cdylib"]

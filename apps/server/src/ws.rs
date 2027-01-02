@@ -66,7 +66,10 @@ async fn serve(
                     None | Some(Ok(Message::Close(_))) => return Ok(()),
                     Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                         Ok(command) => handle(app, conn, me, command).await,
-                        Err(e) => app.hub.send(conn, &ServerEvent::Error { message: format!("bad command: {e}") }),
+                        Err(e) => app.hub.send(
+                            conn,
+                            &ServerEvent::Error { message: format!("bad command: {e}"), code: Some(ErrorCode::BadCommand) },
+                        ),
                     },
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
@@ -90,7 +93,13 @@ async fn handle(app: &Shared, conn: ConnId, me: UserId, command: ClientCommand) 
         }
         ClientCommand::VoiceJoin { channel_id, offer, tracks } => match app.storage.channel(channel_id).await {
             Ok(c) if c.kind == ChannelKind::Voice => hub.join_voice(conn, me, channel_id, offer, tracks).await,
-            _ => hub.send(conn, &ServerEvent::Error { message: "no such voice channel".into() }),
+            _ => hub.send(
+                conn,
+                &ServerEvent::Error {
+                    message: "no such voice channel".into(),
+                    code: Some(ErrorCode::NoVoiceChannel),
+                },
+            ),
         },
         ClientCommand::VoiceAnswer { session, answer } => hub.voice_answer(me, session, answer),
         ClientCommand::VoiceUpdate { muted, deafened } => hub.update_voice(conn, me, muted, deafened),

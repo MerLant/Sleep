@@ -43,7 +43,7 @@ impl Graph {
         if program.id.is_some_and(is_us) {
             return None;
         }
-        let name = program.name.as_deref().unwrap_or("Без названия");
+        let name = program.name.as_deref().unwrap_or("Untitled");
         // Programs that use ALSA are introduced by a part of PipeWire.
         Some(name.strip_prefix("PipeWire ALSA [").and_then(|n| n.strip_suffix(']')).unwrap_or(name))
     }

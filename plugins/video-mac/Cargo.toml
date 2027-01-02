@@ -6,9 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
+name = "Screen Share (macOS)"
+about = "Zero-copy GPU screen and audio sharing on Mac"
+platforms = ["macos"]
+
+[package.metadata.sleep.l10n.ru]
 name = "Показ экрана на Mac"
 about = "Показывает экран со звуком на видеоядре Mac, без копирования кадров"
-platforms = ["macos"]
 
 [lib]
 # The second one is for the tests.

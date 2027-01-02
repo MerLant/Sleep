@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use sleep_i18n::{locale, t, tf};
 use sleep_plugin::PLUGIN_FILE;
 use sleep_plugin_package::{Manifest, Package};
 
@@ -54,7 +55,10 @@ impl Store {
             .filter_map(|p| {
                 let folder = p.file_name()?.to_str()?.to_owned();
                 let (title, about) = match Manifest::read(&p) {
-                    Ok(m) => (format!("{} {}", m.name, m.version), m.about),
+                    Ok(m) => {
+                        let lang = locale();
+                        (format!("{} {}", m.name_for(&lang), m.version), m.about_for(&lang).to_owned())
+                    }
                     Err(_) => (folder.clone(), String::new()),
                 };
                 Some(Installed { folder, title, about })
@@ -69,7 +73,7 @@ impl Store {
         let folder = self.folder.join(id);
         folder.join(PLUGIN_FILE).is_file().then(|| {
             // Put there by hand, without a manifest.
-            Manifest::read(&folder).map_or_else(|_| "без версии".into(), |m| m.version)
+            Manifest::read(&folder).map_or_else(|_| t("plugins.no_version"), |m| m.version)
         })
     }
 
@@ -112,7 +116,7 @@ impl Store {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(id) = name.strip_suffix(REMOVED) {
                 if let Err(e) = remove(&self.folder.join(id)).and_then(|()| Ok(fs::remove_file(entry.path())?)) {
-                    notices.push(format!("Плагин «{id}» не удалился: {e:#}"));
+                    notices.push(tf("plugins.remove_failed", &[("name", &id), ("error", &format!("{e:#}"))]));
                 }
                 continue;
             }
@@ -121,7 +125,7 @@ impl Store {
                 continue;
             }
             if let Err(e) = self.move_into_place(&name) {
-                notices.push(format!("Плагин «{name}» не обновился: {e:#}"));
+                notices.push(tf("plugins.update_failed", &[("name", &name), ("error", &format!("{e:#}"))]));
             }
         }
         notices

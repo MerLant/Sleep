@@ -59,7 +59,7 @@ fn a_plugin_draws_until_it_fails() {
     assert_eq!((all.at(&Region::Strip).len(), all.at(&Region::Settings).len()), (1, 0));
 
     host.input("bad", Input::Click);
-    assert!(next().unwrap_err().contains("паника"));
+    assert!(next().unwrap_err().contains("panicked"));
     assert_eq!(start(|_| Err("не хочу".into())).1(), Err("не хочу".into()));
 }
 

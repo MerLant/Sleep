@@ -36,39 +36,39 @@ pub fn router(app: Shared) -> Router {
 // ---- errors ----
 
 #[derive(Debug)]
-pub struct Failure(StatusCode, String);
+pub struct Failure(StatusCode, Option<ErrorCode>, String);
 
 type Result<T, E = Failure> = std::result::Result<T, E>;
 
 impl Failure {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self(status, message.into())
+    fn new(status: StatusCode, code: Option<ErrorCode>, message: impl Into<String>) -> Self {
+        Self(status, code, message.into())
     }
     fn forbidden() -> Self {
-        Self::new(StatusCode::FORBIDDEN, "not allowed")
+        Self::new(StatusCode::FORBIDDEN, Some(ErrorCode::Forbidden), "not allowed")
     }
     fn internal(e: impl std::fmt::Display) -> Self {
         error!("request failed: {e}");
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, Some(ErrorCode::Internal), "internal error")
     }
 }
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        (self.0, Json(ApiError { error: self.1 })).into_response()
+        (self.0, Json(ApiError { error: self.2, code: self.1 })).into_response()
     }
 }
 
 impl From<sleep_storage::Error> for Failure {
     fn from(e: sleep_storage::Error) -> Self {
         use sleep_storage::Error::*;
-        let status = match e {
-            NotFound => StatusCode::NOT_FOUND,
-            UsernameTaken => StatusCode::CONFLICT,
-            InviteRequired => StatusCode::FORBIDDEN,
+        let (status, code) = match e {
+            NotFound => (StatusCode::NOT_FOUND, ErrorCode::NotFound),
+            UsernameTaken => (StatusCode::CONFLICT, ErrorCode::UsernameTaken),
+            InviteRequired => (StatusCode::FORBIDDEN, ErrorCode::InviteRequired),
             Db(_) | Migrate(_) => return Failure::internal(e),
         };
-        Failure::new(status, e.to_string())
+        Failure::new(status, Some(code), e.to_string())
     }
 }
 
@@ -76,7 +76,12 @@ impl From<sleep_auth::Error> for Failure {
     fn from(e: sleep_auth::Error) -> Self {
         match e {
             sleep_auth::Error::Hash => Failure::internal(e),
-            e => Failure::new(StatusCode::BAD_REQUEST, e.to_string()),
+            sleep_auth::Error::BadUsername => {
+                Failure::new(StatusCode::BAD_REQUEST, Some(ErrorCode::BadUsername), e.to_string())
+            }
+            sleep_auth::Error::BadPassword => {
+                Failure::new(StatusCode::BAD_REQUEST, Some(ErrorCode::BadPassword), e.to_string())
+            }
         }
     }
 }
@@ -93,7 +98,7 @@ impl FromRequestParts<Shared> for Auth {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, app: &Shared) -> Result<Self> {
-        let unauthorized = || Failure::new(StatusCode::UNAUTHORIZED, "not signed in");
+        let unauthorized = || Failure::new(StatusCode::UNAUTHORIZED, Some(ErrorCode::Unauthorized), "not signed in");
         let token = parts
             .headers
             .get(header::AUTHORIZATION)
@@ -133,7 +138,11 @@ impl RateLimiter {
         hit.1 += 1;
         if hit.1 > self.limit {
             counter!("auth_rate_limited_total").increment(1);
-            return Err(Failure::new(StatusCode::TOO_MANY_REQUESTS, "too many attempts, try again in a minute"));
+            return Err(Failure::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(ErrorCode::RateLimited),
+                "too many attempts, try again in a minute",
+            ));
         }
         Ok(())
     }
@@ -177,7 +186,11 @@ async fn login(
     let valid = sleep_auth::verify_password(body.password, hash).await?;
     match user {
         Some(user) if valid => open_session(&app, user).await,
-        _ => Err(Failure::new(StatusCode::UNAUTHORIZED, "wrong username or password")),
+        _ => Err(Failure::new(
+            StatusCode::UNAUTHORIZED,
+            Some(ErrorCode::WrongCredentials),
+            "wrong username or password",
+        )),
     }
 }
 
@@ -220,7 +233,11 @@ async fn create_invite(State(app): State<Shared>, auth: Auth) -> Result<Json<Inv
 fn name_of(raw: &str, max: usize) -> Result<String> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > max || name.chars().any(char::is_control) {
-        return Err(Failure::new(StatusCode::BAD_REQUEST, format!("name must be 1-{max} printable characters")));
+        return Err(Failure::new(
+            StatusCode::BAD_REQUEST,
+            Some(ErrorCode::BadName),
+            format!("name must be 1-{max} printable characters"),
+        ));
     }
     Ok(name.into())
 }
@@ -273,6 +290,7 @@ fn content_of(body: MessageBody) -> Result<String> {
     if content.is_empty() || content.chars().count() > MAX_MESSAGE_CHARS {
         return Err(Failure::new(
             StatusCode::BAD_REQUEST,
+            Some(ErrorCode::BadMessage),
             format!("a message must have 1-{MAX_MESSAGE_CHARS} characters"),
         ));
     }
@@ -297,7 +315,11 @@ async fn create_message(
 ) -> Result<Json<Message>> {
     let content = content_of(body)?;
     if app.storage.channel(id).await?.kind != ChannelKind::Text {
-        return Err(Failure::new(StatusCode::BAD_REQUEST, "not a text channel"));
+        return Err(Failure::new(
+            StatusCode::BAD_REQUEST,
+            Some(ErrorCode::NotTextChannel),
+            "not a text channel",
+        ));
     }
     let message = app.storage.create_message(id, auth.user.id, &content).await?;
     counter!("messages_created_total").increment(1);

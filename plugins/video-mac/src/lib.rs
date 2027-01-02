@@ -8,7 +8,7 @@ pub mod codec;
 mod sound;
 pub mod toolbox;
 
-use sleep_plugin::sound::{Control, Param};
+use sleep_plugin::ui::{Control, Param};
 use sleep_plugin::stream::Codec;
 use sleep_video_common::panel::{Offer, SharePage};
 use sleep_video_common::programs::Sound;
@@ -19,8 +19,7 @@ const SOUND: Option<Sound> = Some(Sound {
     listen: |failed| sleep_video_audio::Sources { within: |_| vec![], start: sound::start }.listen(failed),
 });
 
-const CURSOR: Param =
-    Param { id: "cursor", name: "Показывать курсор", initial: 1.0, control: Control::Switch };
+const CURSOR: Param = Param { id: "cursor", name: "video.show_cursor", initial: 1.0, control: Control::Switch };
 const OFFER: Offer =
     Offer { sources: capture::sources, start: capture::start, codec: Codec::H264, sound: SOUND, options: &[CURSOR] };
 

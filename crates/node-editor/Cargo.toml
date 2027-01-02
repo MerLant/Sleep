@@ -9,4 +9,5 @@ publish.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 sleep-graph.workspace = true
+sleep-i18n.workspace = true
 sleep-ui.workspace = true

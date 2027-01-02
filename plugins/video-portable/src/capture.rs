@@ -60,7 +60,7 @@ pub fn start(request: Request, sink: Sink) -> Result<capture::Capture, String> {
     let target = match request.source.split_once(':') {
         Some(("display", id)) => VideoCaptureTarget::Display(SourceId::new(id)),
         Some(("window", id)) => VideoCaptureTarget::Window(SourceId::new(id)),
-        _ => return Err("неизвестный источник".into()),
+        _ => return Err("unknown source".into()),
     };
     let (encoding, frames) = Encoding::start(&request, sink.clone(), Encoder::new)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -102,7 +102,7 @@ fn run(
                 }
             }
             Ok(CaptureEvent::End) => {
-                sink.ended("источник закрыт");
+                sink.ended("source closed");
                 break;
             }
             Ok(_) => {}

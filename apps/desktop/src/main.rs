@@ -13,6 +13,10 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let settings = storage::load();
+    if let Some(dir) = dirs::config_dir() {
+        sleep_i18n::load_dir(&dir.join("sleep").join("locales"));
+    }
+    sleep_i18n::set_locale(&settings.locale);
     let notices = plugins::start(&settings);
     let (client, updates) = Client::start(settings, storage::Disk)?;
 
@@ -26,7 +30,7 @@ fn main() -> Result<()> {
     application.run(move |cx| {
         // GPUI would go on without a window that anyone can see.
         if cx.compositor_name() == "headless" {
-            eprintln!("Sleep не нашёл Wayland. На Linux нужен сеанс Wayland, X11 не поддерживается");
+            eprintln!("{}", sleep_i18n::t("app.wayland_required"));
             std::process::exit(1);
         }
         gpui_component::init(cx);

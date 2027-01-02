@@ -148,12 +148,15 @@ impl Hub {
         self.leave_voice(user, |_| true);
         let sent: Vec<_> = tracks.values().cloned().collect();
         if !TrackSpec::all_valid(&sent) {
-            return self.send(conn, &ServerEvent::Error { message: "invalid tracks".into() });
+            return self.send(
+                conn,
+                &ServerEvent::Error { message: "invalid tracks".into(), code: Some(ErrorCode::InvalidTracks) },
+            );
         }
         let session = self.next_id.fetch_add(1, Ordering::Relaxed);
         let answer = match self.sfu.join(session, user, channel_id, offer, tracks).await {
             Ok(answer) => answer,
-            Err(e) => return self.send(conn, &ServerEvent::Error { message: e.to_string() }),
+            Err(e) => return self.send(conn, &ServerEvent::Error { message: e.to_string(), code: None }),
         };
         let state = VoiceState { user_id: user, channel_id, muted: false, deafened: false, tracks: sent };
         let ticket =
@@ -166,7 +169,14 @@ impl Hub {
         // Another device of this user may have joined during the await.
         if let Some(old) = self.voice.insert(user, Voice { session, conn, state: state.clone(), _ticket: ticket }) {
             self.sfu.leave(old.session);
-            self.send(old.conn, &ServerEvent::VoiceClosed { session: old.session, reason: "joined elsewhere".into() });
+            self.send(
+                old.conn,
+                &ServerEvent::VoiceClosed {
+                    session: old.session,
+                    reason: "joined elsewhere".into(),
+                    code: Some(VoiceCloseReason::JoinedElsewhere),
+                },
+            );
         }
         self.send(conn, &ServerEvent::VoiceJoined { session, channel_id, answer, turn });
         self.broadcast(&ServerEvent::VoiceUpdated { state });
@@ -201,7 +211,10 @@ impl Hub {
 
     pub fn publish(&self, conn: ConnId, user: UserId, tracks: Vec<TrackSpec>) {
         if !TrackSpec::all_valid(&tracks) {
-            return self.send(conn, &ServerEvent::Error { message: "invalid tracks".into() });
+            return self.send(
+                conn,
+                &ServerEvent::Error { message: "invalid tracks".into(), code: Some(ErrorCode::InvalidTracks) },
+            );
         }
         let state = self.voice.get_mut(&user).filter(|v| v.conn == conn).map(|mut v| {
             // First, so that whoever hears of a track can subscribe to it.
@@ -226,7 +239,14 @@ impl Hub {
             self.voice.iter().filter(|v| v.state.channel_id == channel).map(|v| (*v.key(), v.session)).collect();
         for (user, session) in inside {
             if let Some(conn) = self.leave_voice(user, |v| v.session == session) {
-                self.send(conn, &ServerEvent::VoiceClosed { session, reason: "channel deleted".into() });
+                self.send(
+                    conn,
+                    &ServerEvent::VoiceClosed {
+                        session,
+                        reason: "channel deleted".into(),
+                        code: Some(VoiceCloseReason::ChannelDeleted),
+                    },
+                );
             }
         }
     }
@@ -250,7 +270,7 @@ pub async fn relay_sfu_events(app: Shared, mut events: mpsc::UnboundedReceiver<S
             }
             SfuEvent::Closed { session, user, reason } => {
                 if let Some(conn) = hub.leave_voice(user, |v| v.session == session) {
-                    hub.send(conn, &ServerEvent::VoiceClosed { session, reason: reason.into() });
+                    hub.send(conn, &ServerEvent::VoiceClosed { session, reason: reason.into(), code: None });
                 }
             }
         }

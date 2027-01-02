@@ -7,6 +7,10 @@ publish.workspace = true
 
 [package.metadata.sleep]
 name = "RNNoise"
+about = "Noise suppression and voice gate"
+
+[package.metadata.sleep.l10n.ru]
+name = "RNNoise"
 about = "Подавление шума и пропуск речи"
 
 [lib]

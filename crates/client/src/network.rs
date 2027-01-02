@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use sleep_i18n::t;
 use sleep_media_core::local_ip_towards;
 use url::Url;
 
@@ -11,9 +12,9 @@ use url::Url;
 pub fn parse_server(input: &str) -> Result<Url> {
     let input = input.trim().trim_end_matches('/');
     let full = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
-    let url = Url::parse(&full).context("Неверный адрес сервера")?;
+    let url = Url::parse(&full).context(t("error.invalid_server"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        bail!("Неверный адрес сервера");
+        bail!("{}", t("error.invalid_server"));
     }
     Ok(url)
 }
@@ -28,7 +29,7 @@ pub fn check_transport(url: &Url) -> Result<()> {
         None => false,
     };
     if url.scheme() == "http" && !private {
-        bail!("Для сервера в интернете нужен https://");
+        bail!("{}", t("error.https_required"));
     }
     Ok(())
 }

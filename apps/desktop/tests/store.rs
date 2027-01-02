@@ -27,7 +27,7 @@ impl Disk {
         fs::write(own.join(PLUGIN_FILE), version).unwrap();
         fs::write(own.join(format!("only-in-{version}")), "").unwrap();
         let (id, name, about) = ("demo".into(), "Демо".into(), "О нём".into());
-        Manifest { id, name, version: version.into(), about }.write(&folder).unwrap();
+        Manifest { id, name, version: version.into(), about, l10n: Default::default() }.write(&folder).unwrap();
         let file = self.root.join(format!("{version}.sleepplugin"));
         pack(&folder, &file).unwrap();
         Package::open(&file).unwrap()
@@ -127,5 +127,5 @@ fn a_plugin_put_there_by_hand_has_only_a_name() {
     fs::write(own.join(PLUGIN_FILE), "").unwrap();
     fs::create_dir_all(disk.root.join("plugins/no-library")).unwrap();
     assert_eq!(disk.titles(), ["mine"]);
-    assert_eq!(disk.store.version("mine").as_deref(), Some("без версии"));
+    assert_eq!(disk.store.version("mine").as_deref(), Some("no version"));
 }

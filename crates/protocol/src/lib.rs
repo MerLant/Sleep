@@ -138,9 +138,45 @@ pub struct Invite {
     pub uses_left: i64,
 }
 
+/// Machine-readable error codes returned by the server alongside an English fallback message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Forbidden,
+    Internal,
+    NotFound,
+    UsernameTaken,
+    InviteRequired,
+    BadUsername,
+    BadPassword,
+    Unauthorized,
+    RateLimited,
+    WrongCredentials,
+    BadName,
+    BadMessage,
+    NotTextChannel,
+    BadCommand,
+    NoVoiceChannel,
+    InvalidTracks,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Machine-readable reasons why the server closed a voice session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCloseReason {
+    JoinedElsewhere,
+    ChannelDeleted,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ErrorCode>,
 }
 
 // ---- WebSocket ----
@@ -170,7 +206,7 @@ pub enum Codec {
 
 impl Codec {
     pub fn is_video(self) -> bool {
-        self != Self::Opus
+        matches!(self, Self::H264 | Self::H265 | Self::H266 | Self::Vp8 | Self::Vp9 | Self::Av1)
     }
 }
 
@@ -196,15 +232,6 @@ pub const MAX_TRACK_NAME: usize = 64;
 pub const MAX_TRACK_NOTE: usize = 1024;
 
 impl TrackSpec {
-    pub fn accompanies(&self, picture: &Self) -> bool {
-        self.on_request
-            && if self.codec.is_video() {
-                self.name == picture.name
-            } else {
-                self.group.is_some() && self.group == picture.group
-            }
-    }
-
     /// Whether somebody may send all of these at once. Video has to be on request: it costs
     /// too much to be sent to those who do not look.
     pub fn all_valid(tracks: &[Self]) -> bool {
@@ -355,8 +382,12 @@ pub enum ServerEvent {
     VoiceClosed {
         session: u64,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<VoiceCloseReason>,
     },
     Error {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
     },
 }

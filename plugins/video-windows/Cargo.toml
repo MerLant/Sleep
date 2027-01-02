@@ -6,9 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [package.metadata.sleep]
+name = "Screen Share (Windows)"
+about = "GPU screen and audio sharing on Windows"
+platforms = ["windows"]
+
+[package.metadata.sleep.l10n.ru]
 name = "Показ экрана на Windows"
 about = "Показывает экран со звуком на видеокарте"
-platforms = ["windows"]
 
 [lib]
 # The second one is for the tests.

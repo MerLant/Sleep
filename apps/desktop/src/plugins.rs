@@ -63,7 +63,7 @@ pub fn start(settings: &Settings) -> Vec<String> {
     let mut notices = store().map(|s| s.finish()).unwrap_or_default();
     for name in &settings.plugins {
         if let Err(e) = load(name) {
-            notices.push(format!("Плагин «{name}» не загрузился: {e}"));
+            notices.push(sleep_i18n::tf("plugins.load_failed", &[("name", &name), ("error", &e)]));
         }
     }
     notices

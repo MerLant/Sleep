@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use sha2::{Digest, Sha256};
 use sleep_plugin::PLUGIN_FILE;
-use sleep_plugin_package::{COMMON, EXTENSION, Manifest, Package, extract, pack, platform};
+use sleep_plugin_package::{COMMON, EXTENSION, Manifest, ManifestL10n, Package, extract, pack, platform};
 use zip::ZipArchive;
 
 const USAGE: &str = "\
@@ -26,7 +26,12 @@ fn main() -> Result<()> {
         ("build", []) => build_all(),
         ("build", names) => names.iter().try_for_each(|name| {
             let source = Source::read(&folder_of(name))?;
-            ensure!(source.fits(), "{name} не собирается для {}, только для {:?}", platform(), source.meta.platforms);
+            ensure!(
+                source.fits(),
+                "{name} cannot be built for {}, only for {:?}",
+                platform(),
+                source.meta.platforms
+            );
             source.build()
         }),
         ("merge", files @ [_, _, ..]) => merge(files),
@@ -42,7 +47,7 @@ fn folder_of(name: &str) -> PathBuf {
 
 fn build_all() -> Result<()> {
     let mut folders: Vec<_> = fs::read_dir("plugins")
-        .context("нет папки plugins: запустите из корня репозитория или укажите папку плагина")?
+        .context("plugins/ directory not found: run from the repository root or pass a plugin folder")?
         .filter_map(|e| Some(e.ok()?.path()))
         // Without that it is a shared library for plugins, like `video-common`.
         .filter(|p| fs::read_to_string(p.join("Cargo.toml")).is_ok_and(|s| s.contains("[package.metadata.sleep]")))
@@ -71,7 +76,7 @@ fn merge(files: &[String]) -> Result<()> {
     for file in files {
         let mut package = Package::open(Path::new(file)).with_context(|| file.clone())?;
         let first = first.get_or_insert_with(|| package.manifest.clone());
-        ensure!(*first == package.manifest, "{file}: другой плагин или другая версия");
+        ensure!(*first == package.manifest, "{file}: different plugin or version");
         package.unpack_all(folder)?;
     }
     pack_folder(folder, Path::new("dist"))
@@ -91,6 +96,8 @@ struct Meta {
     name: String,
     #[serde(default)]
     about: String,
+    #[serde(default)]
+    l10n: BTreeMap<String, ManifestL10n>,
     /// `macos` or `macos-aarch64`; empty for all.
     #[serde(default)]
     platforms: Vec<String>,
@@ -165,7 +172,7 @@ fn cargo() -> Command {
 impl Source {
     fn read(folder: &Path) -> Result<Self> {
         let cargo_toml = folder.join("Cargo.toml");
-        ensure!(cargo_toml.is_file(), "нет такого плагина: {}", folder.display());
+        ensure!(cargo_toml.is_file(), "no such plugin: {}", folder.display());
         let output = cargo()
             .args(["metadata", "--no-deps", "--format-version=1", "--manifest-path"])
             .arg(&cargo_toml)
@@ -178,16 +185,17 @@ impl Source {
             .packages
             .into_iter()
             .find(|p| p.manifest_path.canonicalize().is_ok_and(|p| p == wanted))
-            .context("cargo не нашёл пакет")?;
+            .context("cargo did not report the package")?;
         let meta = package
             .metadata
             .and_then(|m| m.sleep)
-            .with_context(|| format!("в {} нет [package.metadata.sleep]", cargo_toml.display()))?;
+            .with_context(|| format!("missing [package.metadata.sleep] in {}", cargo_toml.display()))?;
         let manifest = Manifest {
             id: package.name.strip_prefix("sleep-plugin-").unwrap_or(&package.name).to_owned(),
             name: meta.name.clone(),
             version: package.version,
             about: meta.about.clone(),
+            l10n: meta.l10n.clone(),
         };
         Ok(Self {
             cargo_toml,
@@ -241,7 +249,7 @@ impl Source {
             .arg(&self.cargo_toml)
             .stderr(Stdio::inherit())
             .output()?;
-        ensure!(output.status.success(), "не собрался");
+        ensure!(output.status.success(), "build failed");
         let mut library = None;
         for line in output.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             let message: Message = serde_json::from_slice(line)?;
@@ -250,13 +258,13 @@ impl Source {
                 library = message.filenames.into_iter().find(extension).or(library);
             }
         }
-        library.context("cargo не сообщил, где библиотека")
+        library.context("cargo did not report the library path")
     }
 }
 
 impl Download {
     fn put(&self, cache: &Path, folder: &Path) -> Result<()> {
-        ensure!(self.to.is_some() != !self.unzip.is_empty(), "нужно либо to, либо unzip");
+        ensure!(self.to.is_some() != !self.unzip.is_empty(), "specify either `to` or `unzip`");
         let file = self.fetch(cache)?;
         if let Some(to) = &self.to {
             let to = folder.join(to);
@@ -280,14 +288,14 @@ impl Download {
         }
         fs::create_dir_all(cache)?;
         let part = file.with_extension("part");
-        eprintln!("Скачиваю {}", self.url);
+        eprintln!("Downloading {}", self.url);
         // curl comes with macOS and Windows, and is common on Linux.
         let status = Command::new("curl").args(["-fL", "--progress-bar", "-o"]).arg(&part).arg(&self.url).status();
-        ensure!(status.context("нужен curl")?.success(), "не скачалось");
+        ensure!(status.context("curl is required")?.success(), "download failed");
         let mut hash = Sha256::new();
         std::io::copy(&mut File::open(&part)?, &mut hash)?;
         let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        ensure!(sum == self.sha256, "контрольная сумма не та: {sum}");
+        ensure!(sum == self.sha256, "checksum mismatch: {sum}");
         fs::rename(&part, &file)?;
         Ok(file)
     }

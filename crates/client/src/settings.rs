@@ -10,6 +10,8 @@ use sleep_media_audio::graph::Graph;
 pub struct Settings {
     pub server: String,
     pub username: String,
+    /// Interface language tag (e.g. `"en"`, `"ru"`).
+    pub locale: String,
     /// Folders of the plugins the user allows to run.
     pub plugins: Vec<String>,
     /// What happens to all sound.
@@ -21,6 +23,7 @@ impl Default for Settings {
         Self {
             server: "http://localhost:8080".into(),
             username: String::new(),
+            locale: sleep_i18n::DEFAULT_LOCALE.into(),
             plugins: vec![],
             sound: Graph::default(),
         }

@@ -4,6 +4,7 @@ use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
+use sleep_i18n::t;
 use sleep_plugin::PLUGIN_FILE;
 use sleep_plugin::export::{BUILD, Exports, Header, SYMBOL};
 
@@ -62,7 +63,11 @@ pub fn is_in_memory(folder: &str) -> bool {
 }
 
 fn folder_of(directory: &Path) -> Result<String, String> {
-    Ok(directory.file_name().and_then(|n| n.to_str()).ok_or("непонятное имя папки")?.to_owned())
+    Ok(directory
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| t("host.bad_folder"))?
+        .to_owned())
 }
 
 /// # Safety
@@ -72,7 +77,7 @@ unsafe fn exports(library: &'static libloading::Library) -> Result<Exports, Stri
     unsafe {
         let header = library
             .get::<*const Header>(SYMBOL.as_bytes())
-            .map_err(|_| "это не плагин Sleep, или он собран для старой версии")?;
+            .map_err(|_| t("host.not_plugin"))?;
         check(*header)
     }
 }
@@ -84,7 +89,7 @@ unsafe fn check(header: *const Header) -> Result<Exports, String> {
     // only if that is the same.
     unsafe {
         if (&raw const (*header).build).read() != BUILD {
-            return Err("плагин собран для другой версии Sleep, его нужно пересобрать".into());
+            return Err(t("host.wrong_version"));
         }
         Ok((*header).exports)
     }
@@ -102,7 +107,7 @@ impl Plugin {
     pub fn run<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let (mut f, mut result) = (Some(f), None);
         let finished = (self.exports.guard)(&mut || result = f.take().map(|f| f()));
-        result.filter(|_| finished).unwrap_or_else(|| Err("паника в плагине".into()))
+        result.filter(|_| finished).unwrap_or_else(|| Err(t("host.panicked")))
     }
 
     /// For what cannot fail. A panic is ignored.

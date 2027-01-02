@@ -65,7 +65,7 @@ impl Encoder {
     pub fn new(gpu: Gpu, config: EncoderConfig, packets: OnPacket) -> std::result::Result<Self, String> {
         let transform = find(&gpu)
             .map_err(text)?
-            .ok_or("видеокарта не умеет кодировать H.264. Поможет плагин «Экран на процессоре»")?;
+            .ok_or("GPU cannot encode H.264. Try the \"Screen share (CPU)\" plugin")?;
         Self::set_up(gpu, config, packets, transform).map_err(text)
     }
 
@@ -150,7 +150,7 @@ impl encoding::Encoder for Encoder {
     type Frame = Frame;
 
     fn encode(&mut self, frame: &Frame, time: u64, keyframe: bool) -> std::result::Result<(), String> {
-        self.room.recv_timeout(STUCK).map_err(|_| "кодировщик не отвечает")?;
+        self.room.recv_timeout(STUCK).map_err(|_| "encoder not responding")?;
         self.submit(frame, time, keyframe).map_err(text)
     }
 

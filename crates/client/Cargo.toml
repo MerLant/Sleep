@@ -12,6 +12,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sleep-media-audio.workspace = true
+sleep-i18n.workspace = true
 sleep-media-core.workspace = true
 sleep-plugin.workspace = true
 sleep-plugin-host.workspace = true

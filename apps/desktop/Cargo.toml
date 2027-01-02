@@ -10,6 +10,7 @@ chrono.workspace = true
 dirs.workspace = true
 url.workspace = true
 sleep-client.workspace = true
+sleep-i18n.workspace = true
 sleep-protocol.workspace = true
 sleep-ui.workspace = true
 sleep-node-editor.workspace = true

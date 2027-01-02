@@ -74,7 +74,7 @@ fn what_is_no_plugin_for_this_system_is_refused() {
 
     t.put("song.mp3", "not a zip");
     let error = Package::open(&t.0.join("song.mp3")).err().unwrap();
-    assert_eq!(format!("{error:#}"), "это не плагин Sleep");
+    assert_eq!(format!("{error:#}"), "this is not a Sleep plugin");
     t.put("plugin.toml", &TOML.replace("demo", "../demo"));
     assert!(Manifest::read(&t.0).is_err());
 }
