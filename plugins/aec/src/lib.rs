@@ -1,14 +1,14 @@
 //! Acoustic echo cancellation (AEC3 via `sonora`).
 
-use sleep_plugin::sound::{Block, CHUNK, Kind, Node, SAMPLE_RATE};
+use sleep_audio_common::{Block, CHUNK, Kind, Node, SAMPLE_RATE};
 use sonora::config::EchoCanceller;
 use sonora::{AudioProcessing, Config, StreamConfig};
 
-sleep_plugin::export!(nodes = NODES);
+sleep_audio_common::export_nodes!(NODES);
 
 pub const NODES: &[Kind] = &[Kind {
-    name: "Эхоподавление",
-    about: "Убирает звук динамиков из микрофона",
+    name: "node.aec.name",
+    about: "node.aec.about",
     ..Kind::mono("aec", |_, _| Ok(Box::new(Canceller::new())))
 }];
 

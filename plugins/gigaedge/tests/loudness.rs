@@ -1,4 +1,4 @@
-use sleep_plugin::sound::CHUNK;
+use sleep_audio_common::CHUNK;
 use sleep_plugin_gigaedge::loudness::{Weighting, factor, lufs};
 
 /// Loudness of three seconds of a tone at this peak level.

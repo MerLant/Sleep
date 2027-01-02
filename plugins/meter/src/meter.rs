@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::delay::{Delay, Trace, loudness};
 use crate::{Track, readings::Readings};
-use sleep_plugin::sound::{Samples, Voice};
+use sleep_audio_common::{Samples, Voice};
 
 /// How long nodes take for 10 ms of sound, over the last seconds. In milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -17,7 +17,7 @@ pub struct Timing {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NodeMeter {
-    pub role: sleep_plugin::sound::Role,
+    pub role: sleep_audio_common::Role,
     pub timing: Timing,
     /// The loudest sample lately, nominally up to 1.
     pub input: f32,

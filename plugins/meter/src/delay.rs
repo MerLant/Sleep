@@ -2,7 +2,7 @@
 //! how loud it is before and after a node. Whatever a node does to a voice, its
 //! syllables and pauses stay. The samples themselves are of no use for that: a voice
 //! at another pitch has nothing in common with the original.
-use sleep_plugin::sound::{CHUNK, Samples};
+use sleep_audio_common::{CHUNK, Samples};
 use std::collections::VecDeque;
 
 /// Loudness is taken every 0.5 ms.

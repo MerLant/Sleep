@@ -11,6 +11,7 @@ use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
+use sleep_i18n::{available, locale, t, tf};
 use sleep_plugin::ui::Region;
 use sleep_protocol::*;
 use sleep_ui::{avatar, color, empty, icon, icon_button, person, section};
@@ -20,8 +21,9 @@ use sleep_client::Command;
 
 type Cx<'a> = Context<'a, AppView>;
 
-const TRUST: &str = "Плагин получит доступ ко всему: файлам, аккаунту, разговорам. \
-                     Включайте, только если доверяете автору";
+fn trust() -> String {
+    t("plugins.trust_warning")
+}
 
 /// Messages of one author closer than this share a header.
 const GROUP_MS: i64 = 5 * 60 * 1000;
@@ -35,14 +37,13 @@ const READABLE: f32 = 860.0;
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        self.look_at_nodes();
         self.prepare_plugins(window, cx);
         // Without a focus nobody hears the keys.
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
         let content = match self.stage {
-            Stage::Starting => empty("Sleep", "Подключение…").into_any_element(),
+            Stage::Starting => empty("Sleep", t("app.connecting")).into_any_element(),
             Stage::SignedOut(ref error) => self.sign_in_view(error.clone(), cx).into_any_element(),
             Stage::SigningIn => self.sign_in_view(None, cx).into_any_element(),
             Stage::Main => self.main_view(window.viewport_size().width, cx).into_any_element(),
@@ -78,7 +79,7 @@ impl Render for AppView {
 impl AppView {
     fn sign_in_view(&self, error: Option<String>, cx: &mut Cx) -> impl IntoElement {
         let registering = self.registering;
-        let field = |label: &'static str, input: Input| {
+        let field = |label: String, input: Input| {
             div().flex().flex_col().gap_1().child(div().text_xs().text_color(color::muted()).child(label)).child(input)
         };
         div().size_full().flex().items_center().justify_center().child(
@@ -95,17 +96,17 @@ impl AppView {
                         .child(icon("moon").size_6().text_color(color::moon()))
                         .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Sleep")),
                 )
-                .child(field("Сервер", Input::new(&self.fields.server)))
-                .child(field("Логин", Input::new(&self.fields.username)))
-                .child(field("Пароль", Input::new(&self.fields.password).mask_toggle()))
+                .child(field(t("sign_in.server"), Input::new(&self.fields.server)))
+                .child(field(t("sign_in.username"), Input::new(&self.fields.username)))
+                .child(field(t("sign_in.password"), Input::new(&self.fields.password).mask_toggle()))
                 .when(registering, |d| {
-                    d.child(field("Приглашение (первому участнику не нужно)", Input::new(&self.fields.invite)))
+                    d.child(field(t("sign_in.invite_hint"), Input::new(&self.fields.invite)))
                 })
                 .children(error.map(|e| div().text_color(color::danger()).child(e)))
                 .child(
                     Button::new("sign-in")
                         .primary()
-                        .label(if registering { "Создать аккаунт" } else { "Войти" })
+                        .label(if registering { t("sign_in.create_account") } else { t("sign_in.sign_in") })
                         .loading(self.stage == Stage::SigningIn)
                         .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
                 )
@@ -113,16 +114,13 @@ impl AppView {
                     Button::new("toggle-register")
                         .disabled(self.stage == Stage::SigningIn)
                         .ghost()
-                        .label(if registering {
-                            "Уже есть аккаунт"
-                        } else {
-                            "Создать аккаунт"
-                        })
+                        .label(if registering { t("sign_in.have_account") } else { t("sign_in.create_account") })
                         .on_click(act(cx, |this, _| {
                             this.registering = !this.registering;
                             this.stage = Stage::SignedOut(None);
                         })),
-                ),
+                )
+                .child(div().pt_2().flex().justify_center().child(self.language_picker("sign-in-lang", cx))),
         )
     }
 
@@ -149,23 +147,34 @@ impl AppView {
             .bg(color::panel());
         let buttons = div().pt_2().flex().justify_end().gap_2();
         let card = if let Some(name) = &self.installing {
-            card.child(title(format!("Устанавливаю «{name}»…")))
+            card.child(title(tf("plugins.installing", &[("name", name)])))
         } else if let Some(offer) = self.offers.front() {
+            let lang = locale();
             let manifest = &offer.package.manifest;
+            let plugin_name = manifest.name_for(&lang);
+            let plugin_about = manifest.about_for(&lang);
             let (question, version, yes) = match &offer.installed {
-                Some(old) => ("Обновить", format!("{old} → {}", manifest.version), "Доверяю, обновить"),
-                None => ("Установить", format!("Версия {}", manifest.version), "Доверяю, установить"),
+                Some(old) => (
+                    t("plugins.update"),
+                    format!("{old} → {}", manifest.version),
+                    t("plugins.trust_update"),
+                ),
+                None => (
+                    t("plugins.install"),
+                    tf("plugins.version", &[("version", &manifest.version)]),
+                    t("plugins.trust_install"),
+                ),
             };
-            card.child(title(format!("{question} плагин «{}»?", manifest.name)))
-                .children((!manifest.about.is_empty()).then(|| div().child(manifest.about.clone())))
+            card.child(title(tf("plugins.ask_title", &[("action", &question), ("name", &plugin_name)])))
+                .children((!plugin_about.is_empty()).then(|| div().child(plugin_about.to_owned())))
                 .child(muted(version))
-                .child(div().text_color(color::moon()).child(TRUST))
+                .child(div().text_color(color::moon()).child(trust()))
                 .child(
                     buttons
                         .child(
                             Button::new("plugin-no")
                                 .outline()
-                                .label("Отмена")
+                                .label(t("app.cancel"))
                                 .on_click(act(cx, |this, _| drop(this.offers.pop_front()))),
                         )
                         .child(
@@ -177,17 +186,25 @@ impl AppView {
                 )
         } else if self.restarting {
             let about = if self.client.model.room.is_some() {
-                "Новая версия плагина заработает после перезапуска. Вы выйдете из голосового канала"
+                t("plugins.restart_hint_voice")
             } else {
-                "Новая версия плагина заработает после перезапуска"
+                t("plugins.restart_hint")
             };
-            card.child(title("Перезапустить Sleep?".into())).child(muted(about.into())).child(
+            card.child(title(t("plugins.restart_title"))).child(muted(about)).child(
                 buttons
-                    .child(Button::new("restart-later").outline().label("Позже").on_click(act(cx, |this, _| {
-                        this.restarting = false;
-                    })))
                     .child(
-                        Button::new("restart-now").primary().label("Перезапустить").on_click(|_, _, cx| cx.restart()),
+                        Button::new("restart-later")
+                            .outline()
+                            .label(t("plugins.later"))
+                            .on_click(act(cx, |this, _| {
+                                this.restarting = false;
+                            })),
+                    )
+                    .child(
+                        Button::new("restart-now")
+                            .primary()
+                            .label(t("plugins.restart"))
+                            .on_click(|_, _, cx| cx.restart()),
                     ),
             )
         } else {
@@ -243,7 +260,7 @@ impl AppView {
             .flex_col()
             .child(self.top_bar(cx))
             .when(!self.client.model.reachable, |d| {
-                d.child(div().px_4().py_1().text_xs().text_color(color::moon()).child("Нет связи, переподключаюсь…"))
+                d.child(div().px_4().py_1().text_xs().text_color(color::moon()).child(t("app.disconnected")))
             })
             .child(div().flex_1().min_h_0().child(middle))
             // In the flow, not above it, so that it covers nothing.
@@ -304,11 +321,11 @@ impl AppView {
                     .gap_2()
                     .when(self.has_stage(), |d| {
                         d.child(
-                            toggle("toggle-chat", "Чат", !self.session.chat_hidden)
+                            toggle("toggle-chat", t("top_bar.chat"), !self.session.chat_hidden)
                                 .tooltip(if self.session.chat_hidden {
-                                    "Показать чат"
+                                    t("top_bar.show_chat")
                                 } else {
-                                    "Скрыть чат"
+                                    t("top_bar.hide_chat")
                                 })
                                 .on_click(act(cx, |this, _| {
                                     this.session.chat_hidden = !this.session.chat_hidden;
@@ -316,22 +333,26 @@ impl AppView {
                                 })),
                         )
                     })
-                    .child(toggle("everybody", "Участники", people).icon(icon("users")).on_click(act(
-                        cx,
-                        move |this, _| {
-                            this.center = if people { Center::Content } else { Center::People };
-                        },
-                    )))
-                    .child(toggle("settings", "Настройки", settings).icon(icon("settings")).on_click(act(
-                        cx,
-                        move |this, _| {
-                            if settings {
-                                this.center = Center::Content;
-                            } else {
-                                this.open_settings();
-                            }
-                        },
-                    ))),
+                    .child(
+                        toggle("everybody", t("top_bar.members"), people).icon(icon("users")).on_click(act(
+                            cx,
+                            move |this, _| {
+                                this.center = if people { Center::Content } else { Center::People };
+                            },
+                        )),
+                    )
+                    .child(
+                        toggle("settings", t("top_bar.settings"), settings).icon(icon("settings")).on_click(act(
+                            cx,
+                            move |this, _| {
+                                if settings {
+                                    this.center = Center::Content;
+                                } else {
+                                    this.open_settings();
+                                }
+                            },
+                        )),
+                    ),
             )
             .children(after)
     }
@@ -354,16 +375,18 @@ impl AppView {
                 div()
                     .flex_1()
                     .min_w(px(170.0))
-                    .child(div().text_xs().text_color(color::muted()).child("Приглашение на одного человека"))
+                    .child(div().text_xs().text_color(color::muted()).child(t("members.invite_single")))
                     .child(div().text_color(color::moon()).child(code)),
             )
-            .child(Button::new("copy-invite").small().label("Скопировать и закрыть").on_click(act(
-                cx,
-                move |this, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    this.session.invite = None;
-                },
-            )))
+            .child(
+                Button::new("copy-invite").small().label(t("members.copy_and_close")).on_click(act(
+                    cx,
+                    move |this, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        this.session.invite = None;
+                    },
+                )),
+            )
     }
 
     /// Everybody on the server.
@@ -381,7 +404,7 @@ impl AppView {
                         .small()
                         .outline()
                         .icon(icon("user-plus"))
-                        .label("Пригласить")
+                        .label(t("members.invite"))
                         .disabled(self.session.invite.is_some())
                         .on_click(act(cx, |this, _| this.client.send(Command::CreateInvite))),
                 )
@@ -391,7 +414,7 @@ impl AppView {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.header("Участники", Some(actions.into_any_element())))
+            .child(self.header(t("members.title"), Some(actions.into_any_element())))
             .children(self.session.invite.clone().map(|code| self.invite_card(code, cx)))
             .child(
                 div()
@@ -412,8 +435,8 @@ impl AppView {
     fn members(&self, users: &[&User], online: bool, cx: &mut Cx) -> Option<Div> {
         let person = |u: &User| {
             let role = match u.role {
-                Role::Owner => Some("владелец"),
-                Role::Admin => Some("админ"),
+                Role::Owner => Some(t("members.role_owner")),
+                Role::Admin => Some(t("members.role_admin")),
                 Role::Member => None,
             };
             let room = self
@@ -440,8 +463,9 @@ impl AppView {
         };
         let people: Vec<_> = users.iter().copied().map(person).collect();
         (!people.is_empty()).then(|| {
-            let title =
-                section(if online { "В сети" } else { "Не в сети" }).flex().child(format!(" · {}", people.len()));
+            let title = section(if online { t("members.online") } else { t("members.offline") })
+                .flex()
+                .child(format!(" · {}", people.len()));
             div().flex().flex_col().gap_2().child(title).children(people)
         })
     }
@@ -455,10 +479,10 @@ impl AppView {
             if v.connected {
                 (name, color::voice())
             } else {
-                (format!("Подключение… {name}"), color::moon())
+                (tf("strip.connecting_room", &[("room", &name)]), color::moon())
             }
         });
-        let (room, tone) = room.unwrap_or_else(|| ("Вы не в комнате".into(), color::muted()));
+        let (room, tone) = room.unwrap_or_else(|| (t("strip.not_in_room"), color::muted()));
         let [before, after] = self.around(&Region::Strip, cx);
         div()
             .relative()
@@ -476,9 +500,10 @@ impl AppView {
             .child(div().flex_none().w(px(1.0)).h_5().bg(color::line()))
             .child(div().flex_1().min_w_0().text_color(tone).child(full_name("shown-room", room)))
             .when(self.client.model.room.is_some(), |d| {
+                let leave = t("strip.leave_room");
                 d.child(
-                    icon_button("leave", "phone-off", "Выйти из комнаты")
-                        .label("Выйти из комнаты")
+                    icon_button("leave", "phone-off", leave.clone())
+                        .label(leave)
                         .danger()
                         .on_click(act(cx, |this, _| this.leave_voice())),
                 )
@@ -512,7 +537,13 @@ impl AppView {
                 half()
                     .flex_1()
                     .min_h(px(90.0))
-                    .child(self.list_heading(ChannelKind::Text, "Темы", "Создать тему", cx))
+                    .child(self.list_heading(
+                        ChannelKind::Text,
+                        "create-topic",
+                        t("channels.topics"),
+                        t("channels.create_topic"),
+                        cx,
+                    ))
                     .children(self.name_field(ChannelKind::Text))
                     .child(self.topics(cx)),
             )
@@ -521,20 +552,26 @@ impl AppView {
                 half()
                     .min_h_0()
                     .max_h(gpui::relative(0.6))
-                    .child(self.list_heading(ChannelKind::Voice, "Комнаты", "Создать комнату", cx))
+                    .child(self.list_heading(
+                        ChannelKind::Voice,
+                        "create-room",
+                        t("channels.rooms"),
+                        t("channels.create_room"),
+                        cx,
+                    ))
                     .children(self.name_field(ChannelKind::Voice))
                     .child(self.voice_list(rooms, cx)),
             )
             .children(after)
     }
 
-    fn list_heading(&self, kind: ChannelKind, title: &'static str, create: &'static str, cx: &mut Cx) -> Div {
+    fn list_heading(&self, kind: ChannelKind, id: &'static str, title: String, create: String, cx: &mut Cx) -> Div {
         let open = self.session.creating == Some(kind);
         section(title).flex_none().h_6().flex().items_center().justify_between().pl_2().when(
             self.client.model.my_role().can_manage_channels(),
             |d| {
-                let (symbol, tooltip) = if open { ("x", "Не создавать") } else { ("plus", create) };
-                d.child(icon_button(create, symbol, tooltip).xsmall().on_click(cx.listener(
+                let (symbol, tooltip) = if open { ("x", t("app.cancel")) } else { ("plus", create) };
+                d.child(icon_button(id, symbol, tooltip).xsmall().on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.toggle_creating(kind, window, cx);
                     },
@@ -584,13 +621,19 @@ impl AppView {
                     .when(count > 0, |d| d.child(div().text_xs().text_color(color::voice()).child(count.to_string())))
                     .children(self.channel_bin(&c, cx));
                 let moving = self.session.moving().filter(|to| *to == id).map(|_| {
+                    let warning = self
+                        .client
+                        .plugins
+                        .confirm_leave()
+                        .map(t)
+                        .unwrap_or_else(|| t("channels.leave_current_room"));
                     div()
                         .flex_none()
                         .h(px(MOVE))
                         .pl_8()
                         .text_xs()
                         .text_color(color::danger())
-                        .child("Ваша трансляция остановится")
+                        .child(warning)
                         .on_mouse_down_out(act(cx, |this, _| _ = this.session.pending.cancel()))
                         .child(
                             div()
@@ -600,14 +643,14 @@ impl AppView {
                                     Button::new("move-yes")
                                         .xsmall()
                                         .danger()
-                                        .label("Перейти")
+                                        .label(t("channels.switch_room"))
                                         .on_click(act(cx, move |this, _| this.move_to(id))),
                                 )
                                 .child(
                                     Button::new("move-no")
                                         .xsmall()
                                         .outline()
-                                        .label("Остаться")
+                                        .label(t("channels.stay"))
                                         .on_click(act(cx, |this, _| _ = this.session.pending.cancel())),
                                 ),
                         )
@@ -721,9 +764,14 @@ impl AppView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(full_name("tuned-name", name)),
                         )
-                        .child(icon_button("tuned-close", "x", "Закрыть").small().on_click(act(cx, |this, _| {
-                            this.session.tuned = None;
-                        }))),
+                        .child(
+                            icon_button("tuned-close", "x", t("app.close")).small().on_click(act(
+                                cx,
+                                |this, _| {
+                                    this.session.tuned = None;
+                                },
+                            )),
+                        ),
                 )
                 .children(before)
                 .children(after),
@@ -736,14 +784,14 @@ impl AppView {
         let mute = icon_button(
             "mute",
             if quiet { "mic-off" } else { "mic" },
-            if quiet { "Включить микрофон" } else { "Выключить микрофон" },
+            if quiet { t("strip.unmute_mic") } else { t("strip.mute_mic") },
         )
         .map(|b| if quiet { b.danger() } else { b.outline() })
         .on_click(act(cx, |this, _| this.toggle_muted()));
         let deafen = icon_button(
             "deafen",
             if self.client.model.deafened { "headphone-off" } else { "headphones" },
-            if self.client.model.deafened { "Включить звук" } else { "Выключить звук" },
+            if self.client.model.deafened { t("strip.undeafen") } else { t("strip.deafen") },
         )
         .map(|b| if self.client.model.deafened { b.danger() } else { b.outline() })
         .on_click(act(cx, |this, _| this.toggle_deafened()));
@@ -763,8 +811,8 @@ impl AppView {
     fn bin(
         &self,
         what: Deleting,
-        tooltip: &'static str,
-        question: &'static str,
+        tooltip: String,
+        question: String,
         group: SharedString,
         cx: &mut Cx,
     ) -> Div {
@@ -790,9 +838,11 @@ impl AppView {
     fn channel_bin(&self, channel: &Channel, cx: &mut Cx) -> Option<Div> {
         let id = channel.id;
         let (tooltip, question) = match channel.kind {
-            ChannelKind::Text => ("Удалить тему", "Удалить?"),
-            ChannelKind::Voice if self.client.model.in_room(id) => ("Удалить комнату", "Удалить и выйти?"),
-            ChannelKind::Voice => ("Удалить комнату", "Удалить?"),
+            ChannelKind::Text => (t("channels.delete_topic"), t("app.delete_confirm")),
+            ChannelKind::Voice if self.client.model.in_room(id) => {
+                (t("channels.delete_room"), t("channels.delete_and_leave"))
+            }
+            ChannelKind::Voice => (t("channels.delete_room"), t("app.delete_confirm")),
         };
         self.client
             .model
@@ -818,7 +868,7 @@ impl AppView {
             .small()
             .outline()
             .icon(icon("x"))
-            .label("Закрыть")
+            .label(t("app.close"))
             .on_click(act(cx, |this, _| {
                 this.center = Center::Content;
             }))
@@ -859,7 +909,9 @@ impl AppView {
                 .child(icon("hash").size_4().flex_none())
                 .child(div().min_w_0().flex_1().truncate().child(c.name.clone()))
                 .when(unread, |d| d.child(div().size(px(7.0)).flex_none().rounded_full().bg(color::moon())))
-                .when(draft, |d| d.child(div().text_xs().text_color(color::moon()).child("Черновик")))
+                .when(draft, |d| {
+                    d.child(div().text_xs().text_color(color::moon()).child(t("channels.draft")))
+                })
                 .children(self.channel_bin(c, cx))
                 .children(after)
                 .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
@@ -871,14 +923,14 @@ impl AppView {
     fn chat_view(&self, cx: &mut Cx) -> impl IntoElement {
         let channel = self.session.selected.and_then(|id| self.client.model.channel(id));
         let Some(channel) = channel else {
-            return div().size_full().child(empty("Тем пока нет", "Их создаёт владелец или администратор"));
+            return div().size_full().child(empty(t("chat.no_topics_title"), t("chat.no_topics_hint")));
         };
         let history = self.client.model.histories.get(&channel.id);
         let messages = if history.is_none_or(|h| h.messages.is_empty()) {
             let (title, hint) = if history.is_some_and(|h| h.loaded()) {
-                ("Пока тихо", "Напишите первое сообщение")
+                (t("chat.empty_title"), t("chat.empty_hint"))
             } else {
-                ("", "Загрузка…")
+                (String::new(), t("app.loading"))
             };
             empty(title, hint).into_any_element()
         } else {
@@ -896,8 +948,8 @@ impl AppView {
             .collect();
         let typing = match typing.as_slice() {
             [] => String::new(),
-            [one] => format!("{one} печатает…"),
-            many => format!("{} печатают…", many.join(", ")),
+            [one] => tf("chat.typing_one", &[("names", one)]),
+            many => tf("chat.typing_many", &[("names", &many.join(", "))]),
         };
         let [before, after] = self.around(&Region::Chat, cx);
         let [before_field, after_field] = self.around(&Region::Field, cx);
@@ -939,8 +991,8 @@ impl AppView {
                         Button::new("send")
                             .primary()
                             .icon(icon("arrow-up"))
-                            .tooltip("Отправить")
-                            .accessibility_label("Отправить")
+                            .tooltip(t("chat.send"))
+                            .accessibility_label(t("chat.send"))
                             .on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx))),
                     )
                     .children(after_field),
@@ -979,7 +1031,9 @@ impl AppView {
                 )
             })
             .child(div().pt(px(2.0)).child(m.content.clone()))
-            .when(m.edited_at.is_some(), |d| d.child(div().text_xs().text_color(color::faint()).child("изменено")))
+            .when(m.edited_at.is_some(), |d| {
+                d.child(div().text_xs().text_color(color::faint()).child(t("chat.edited")))
+            })
             .children(after);
         let row = column()
             .relative()
@@ -997,16 +1051,21 @@ impl AppView {
                 avatar(self.client.model.name(author), author.0, 32.0, false)
             })
             .child(body)
-            .children(deletable.then(|| self.bin(Deleting::Message(id), "Удалить сообщение", "Удалить?", group, cx)));
+            .children(deletable.then(|| {
+                self.bin(Deleting::Message(id), t("chat.delete_message"), t("app.delete_confirm"), group, cx)
+            }));
         // Centred here, so that the margins scroll as well.
         div().w_full().flex().child(row).into_any_element()
     }
 
     fn settings_view(&self, cx: &mut Cx) -> impl IntoElement {
         let [before, after] = self.around(&Region::Settings, cx);
-        let tabs = [(Tab::Sound, "Звук"), (Tab::Plugins, "Плагины"), (Tab::Account, "Аккаунт")];
-        let tabs = tabs.map(|(tab, label)| {
-            toggle(label, label, self.tab == tab).on_click(act(cx, move |this, _| {
+        let tabs = [
+            (Tab::Plugins, "tab-plugins", t("settings.tab_plugins")),
+            (Tab::Account, "tab-account", t("settings.tab_account")),
+        ];
+        let tabs = tabs.map(|(tab, id, label)| {
+            toggle(id, label, self.tab == tab).on_click(act(cx, move |this, _| {
                 this.tab = tab;
                 this.session.pending.cancel();
             }))
@@ -1018,16 +1077,12 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            // Otherwise a sideways gesture over the nodes scrolls the page down.
-            .restrict_scroll_to_axis()
-            .when(self.tab == Tab::Sound, |d| d.track_scroll(&self.nodes.scroll))
             .p_5()
             .flex()
             .flex_col()
             .gap_6()
             .children(before);
         let body = match self.tab {
-            Tab::Sound => body.child(self.nodes_group(cx)),
             Tab::Plugins => body.child(self.plugins_group(cx)),
             Tab::Account => body.child(self.account_group(cx)),
         };
@@ -1035,9 +1090,20 @@ impl AppView {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.header("Настройки", Some(self.close_button(cx))))
+            .child(self.header(t("settings.title"), Some(self.close_button(cx))))
             .child(div().flex_none().px_5().flex().gap_2().children(tabs))
             .child(body.children(after))
+    }
+
+    fn language_picker(&self, prefix: &'static str, cx: &mut Cx) -> impl IntoElement {
+        let current = locale();
+        let buttons = available().into_iter().map(|info| {
+            let code = info.code.clone();
+            let button = Button::new(SharedString::from(format!("{prefix}-{code}"))).small().label(info.name);
+            let button = if code == current { button.primary() } else { button.outline() };
+            button.on_click(cx.listener(move |this, _, window, cx| this.set_locale(&code, window, cx)))
+        });
+        div().flex().flex_wrap().gap_2().children(buttons)
     }
 
     fn account_group(&self, cx: &mut Cx) -> impl IntoElement {
@@ -1046,18 +1112,40 @@ impl AppView {
             .flex()
             .flex_col()
             .items_start()
-            .gap_3()
+            .gap_5()
             .child(
                 div()
-                    .child(name)
-                    .child(div().text_xs().text_color(color::muted()).child(self.client.settings().server.clone())),
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(section(t("settings.language")))
+                    .child(self.language_picker("settings-lang", cx)),
             )
             .child(
-                Button::new("sign-out")
-                    .outline()
-                    .icon(icon("log-out"))
-                    .label("Выйти из аккаунта")
-                    .on_click(cx.listener(|this, _, _, _| this.client.send(Command::SignOut))),
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_3()
+                    .child(section(t("settings.account")))
+                    .child(
+                        div()
+                            .child(name)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color::muted())
+                                    .child(self.client.settings().server.clone()),
+                            ),
+                    )
+                    .child(
+                        Button::new("sign-out")
+                            .outline()
+                            .icon(icon("log-out"))
+                            .label(t("settings.sign_out"))
+                            .on_click(cx.listener(|this, _, _, _| this.client.send(Command::SignOut))),
+                    ),
             )
     }
 
@@ -1074,11 +1162,11 @@ impl AppView {
                     _ => None,
                 };
                 let (about, tone) = match asking {
-                    Some(Ask::Allow) => (TRUST, color::moon()),
-                    Some(Ask::Remove) => ("Удалить плагин? Его настройки и сохранённые файлы останутся", color::moon()),
-                    None if self.updated.contains(name) => ("Новая версия заработает после перезапуска", color::moon()),
-                    None if allowed => ("Работает с полным доступом к компьютеру", color::muted()),
-                    None => ("Не запущен", color::muted()),
+                    Some(Ask::Allow) => (trust(), color::moon()),
+                    Some(Ask::Remove) => (t("plugins.ask_remove"), color::moon()),
+                    None if self.updated.contains(name) => (t("plugins.pending_restart"), color::moon()),
+                    None if allowed => (t("plugins.running"), color::muted()),
+                    None => (t("plugins.not_running"), color::muted()),
                 };
                 let description = (!plugin.about.is_empty())
                     .then(|| div().text_xs().text_color(color::muted()).child(plugin.about.clone()));
@@ -1086,17 +1174,20 @@ impl AppView {
                 let target = name.clone();
                 let button = Button::new(("plugin", i)).small();
                 let button = if allowed {
-                    button.outline().label("Выключить").on_click(act(cx, move |this, _| this.forbid_plugin(&target)))
+                    button
+                        .outline()
+                        .label(t("plugins.disable"))
+                        .on_click(act(cx, move |this, _| this.forbid_plugin(&target)))
                 } else {
                     let sure = asking == Some(Ask::Allow);
                     danger(button, sure)
-                        .label(if sure { "Доверяю, включить" } else { "Включить" })
+                        .label(if sure { t("plugins.trust_enable") } else { t("plugins.enable") })
                         .on_click(act(cx, move |this, cx| this.allow_plugin(target.clone(), cx)))
                 };
                 let target = name.clone();
                 let sure = asking == Some(Ask::Remove);
                 let remove = danger(Button::new(("plugin-remove", i)).small(), sure)
-                    .label(if sure { "Точно удалить" } else { "Удалить" })
+                    .label(if sure { t("plugins.confirm_remove") } else { t("plugins.remove") })
                     .on_click(act(cx, move |this, cx| this.remove_plugin(&target, cx)));
                 div()
                     .flex()
@@ -1120,20 +1211,21 @@ impl AppView {
                     .child(remove)
             })
             .collect();
-        let hint = "Чтобы установить или обновить плагин, перетащите его файл .sleepplugin в окно Sleep";
+        let hint = t("plugins.drop_hint");
         let restart = (!self.updated.is_empty()).then(|| {
-            Button::new("plugins-restart").small().primary().label("Перезапустить Sleep").on_click(act(
-                cx,
-                |this, _| {
+            Button::new("plugins-restart")
+                .small()
+                .primary()
+                .label(t("plugins.restart_sleep"))
+                .on_click(act(cx, |this, _| {
                     this.restarting = true;
-                },
-            ))
+                }))
         });
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(section("Плагины"))
+            .child(section(t("plugins.title")))
             .children(rows)
             .child(div().text_xs().text_color(color::muted()).child(hint))
             .child(
@@ -1146,14 +1238,14 @@ impl AppView {
                         Button::new("plugins-install")
                             .small()
                             .outline()
-                            .label("Установить из файла…")
+                            .label(t("plugins.install_from_file"))
                             .on_click(cx.listener(|this, _, _, cx| this.choose_plugin_files(cx))),
                     )
                     .child(
                         Button::new("plugins-folder")
                             .small()
                             .outline()
-                            .label("Открыть папку плагинов")
+                            .label(t("plugins.open_folder"))
                             .on_click(cx.listener(|this, _, _, cx| this.open_plugins_folder(cx))),
                     ),
             )
@@ -1190,8 +1282,8 @@ fn full_name(id: impl Into<gpui::ElementId>, name: String) -> impl IntoElement {
 }
 
 /// A button of something that is open or not: it shows which, and changes it.
-fn toggle(id: impl Into<gpui::ElementId>, label: &'static str, open: bool) -> Button {
-    opens(Button::new(id).small().outline().label(label), open)
+fn toggle(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, open: bool) -> Button {
+    opens(Button::new(id).small().outline().label(label.into()), open)
 }
 
 /// The look of a button while what it opens is open.

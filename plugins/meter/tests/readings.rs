@@ -1,12 +1,10 @@
-use sleep_plugin::state::Wire;
+use sleep_audio_common::{Port, Wire};
 use sleep_plugin_meter::{
     Track,
     delay::Delay,
     meter::{NodeMeter, Timing},
     readings::*,
 };
-
-use sleep_plugin::state::Port;
 
 const MIC: Track = Track::Microphone;
 const ROOM: &str = "out";

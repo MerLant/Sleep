@@ -19,5 +19,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rubato.workspace = true
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true
 symphonia.workspace = true

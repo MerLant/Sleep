@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 
 use common::Heard;
-use sleep_plugin::sound::CHUNK;
+use sleep_audio_common::CHUNK;
 use sleep_video_audio::{Sink, Sources, node};
 use sleep_video_common::programs::{Listen, Listening, Sounds};
 use std::sync::Arc;
-const NODE: &sleep_plugin::sound::Kind = &node("test");
+const NODE: &sleep_audio_common::Kind = &node("test");
 
 static STOPPED: AtomicU32 = AtomicU32::new(0);
 
@@ -71,7 +71,7 @@ fn sound_lasts_until_it_is_switched_off() {
         listening(&Sounds::from([(Listen::Everything, volume)]));
     }
     let failures: Vec<_> = failures.try_iter().collect();
-    assert!(matches!(&failures[..], [(Listen::Everything, e)] if e.contains("паника")));
+    assert!(matches!(&failures[..], [(Listen::Everything, e)] if e.contains("panicked")));
     listening(&Sounds::from([(app("1"), 100)]));
     assert_eq!(settled(&mut heard, 2), [0.5; 2]);
     drop(listening);

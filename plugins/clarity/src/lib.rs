@@ -1,14 +1,14 @@
-use sleep_plugin::sound::{Block, Control, Kind, Node, Param};
+use sleep_audio_common::{Block, Control, Kind, Node, Param};
 mod filter;
 use filter::Biquad;
 
-sleep_plugin::export!(nodes = NODES);
+sleep_audio_common::export_nodes!(NODES);
 pub const NODES: &[Kind] = &[Kind {
-    name: "Разборчивость",
-    about: "Убирает гул и бубнёж, подчёркивает согласные",
+    name: "node.clarity.name",
+    about: "node.clarity.about",
     params: &[Param {
         id: "strength",
-        name: "Сила",
+        name: "node.clarity.strength",
         initial: 50.0,
         control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
     }],

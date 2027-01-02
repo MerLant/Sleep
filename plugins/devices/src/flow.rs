@@ -4,7 +4,7 @@
 use rtrb::Consumer;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
-use sleep_plugin::sound::{CHUNK, SAMPLE_RATE};
+use sleep_audio_common::{CHUNK, SAMPLE_RATE};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 

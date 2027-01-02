@@ -1,6 +1,6 @@
 //! Loudness as in ITU-R BS.1770: what the ear finds loud, not what a meter shows.
 
-use sleep_plugin::sound::Samples;
+use sleep_audio_common::Samples;
 
 #[derive(Clone)]
 struct Biquad {

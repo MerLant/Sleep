@@ -20,7 +20,8 @@
 
 pub mod events;
 pub mod export;
-pub mod sound;
+pub mod ext;
+pub mod i18n;
 pub mod state;
 pub mod stream;
 pub mod ui;
@@ -75,8 +76,8 @@ struct Inner {
 /// What a plugin asks for, by door.
 pub enum Action {
     Ui(ui::Action),
-    Sound(sound::Action),
     Stream(stream::Action),
+    Ext(ext::Action),
 }
 
 impl Client {
@@ -94,12 +95,12 @@ impl Client {
         self.0.actions.send(Action::Ui(action));
     }
 
-    fn send_sound(&self, action: sound::Action) {
-        self.0.actions.send(Action::Sound(action));
-    }
-
     fn send_stream(&self, action: stream::Action) {
         self.0.actions.send(Action::Stream(action));
+    }
+
+    fn send_ext(&self, action: ext::Action) {
+        self.0.actions.send(Action::Ext(action));
     }
 
     /// What the user sees. Does not change during a call of [`Plugin`].
@@ -111,12 +112,12 @@ impl Client {
         ui::Ui(self)
     }
 
-    pub fn sound(&self) -> sound::Sound<'_> {
-        sound::Sound(self)
-    }
-
     pub fn stream(&self) -> stream::Stream<'_> {
         stream::Stream(self)
+    }
+
+    pub fn ext(&self) -> ext::Ext<'_> {
+        ext::Ext(self)
     }
 
     /// The plugin's folder. An update replaces it.

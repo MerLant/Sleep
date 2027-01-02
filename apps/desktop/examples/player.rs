@@ -29,7 +29,7 @@ use gpui::{
 };
 use openh264_plugin::{Encoder, Frame};
 use sleep_plugin::events::Listener;
-use sleep_plugin::state::{Person, State, Stream, Voice};
+use sleep_plugin::state::{Person, State, Track, Voice};
 use sleep_plugin::stream::{self, Codec, Received, Sink};
 use sleep_plugin::ui::{Input, Picture, Pictures, Place, Surface, What};
 use sleep_plugin::{Action, Client};
@@ -108,8 +108,13 @@ fn watch(folder: &Path) -> Result<(Surface, Sink)> {
         speaking: false,
         muted: false,
         deafened: false,
-        streams: vec![Stream { number: STREAM, codec: Codec::H264, note: String::new() }],
-        audio: vec![],
+        tracks: vec![Track {
+            name: STREAM.to_string(),
+            codec: Codec::H264,
+            on_request: true,
+            group: None,
+            note: String::new(),
+        }],
     };
     let sharer = Person { id: SHARER, name: "Тест".into(), online: true, voice: Some(voice) };
     let state = State { people: vec![sharer], room: Some(ROOM), connected: true, stage: true, ..State::default() };
@@ -147,8 +152,8 @@ fn play(packets: &[Vec<u8>], interval: Duration, sink: &Sink, counters: &Arc<Cou
             next = 0;
         }
         let time = (interval * n).as_micros() as u64 * 9 / 100;
-        let picture = stream::Picture { time, data: packets[next][..].into(), keyframe: next == 0, contiguous: true };
-        sink.send(Received::Picture(picture));
+        let packet = stream::Packet { time, data: packets[next][..].into(), keyframe: next == 0, contiguous: true };
+        sink.send(Received::Packet(packet));
         counters.sent.fetch_add(1, Ordering::Relaxed);
         next = (next + 1) % packets.len();
     }

@@ -87,8 +87,8 @@ struct Unit {
 /// Empty until the client has a place for the picture.
 type Slot = Mutex<Option<Box<dyn Viewer>>>;
 
-/// Whose stream, and its number.
-type Stream = (i64, u64);
+/// Whose track, and its name.
+type Stream = (i64, String);
 
 /// Somebody's stream on the stage, until it is dropped.
 struct Watching {
@@ -105,7 +105,7 @@ impl Watching {
         let (own, known) = (client.clone(), status.clone());
         let mut lost = false;
         let get = move |received| match received {
-            Received::Picture(p) => {
+            Received::Packet(p) => {
                 let contiguous = p.contiguous && !lost;
                 // Too slow to keep up: it goes on with a keyframe.
                 lost = units.try_send(Unit { time: p.time, data: p.data, keyframe: p.keyframe, contiguous }).is_err();
@@ -116,7 +116,7 @@ impl Watching {
             }
             Received::Ended => own.ui().redraw(),
         };
-        let incoming = Arc::new(client.stream().receive(stream.0, stream.1, get));
+        let incoming = Arc::new(client.stream().receive(stream.0, stream.1.clone(), get));
 
         // The viewer belongs to the surface: the window may still hold its view when the
         // stream is over.
@@ -140,7 +140,8 @@ impl Watching {
                 }
                 Err(e) => {
                     lock(&known).failed = true;
-                    own.ui().notify(format!("Просмотр не запущен: {e}"));
+                    let text = own.state().tf("watch.start_failed", &[("error", &e)]);
+                    own.ui().notify(text);
                     own.ui().redraw();
                     Err(e)
                 }
@@ -201,16 +202,18 @@ pub struct Watcher {
     wanted: Option<(Stream, Instant)>,
 }
 
-/// What this person streams, and the room they are in.
-fn streams(state: &State, user: i64) -> Option<(i64, &[state::Stream])> {
+/// What video tracks this person streams, and the room they are in.
+fn streams(state: &State, user: i64) -> Option<(i64, Vec<&state::Track>)> {
     let person = state.people.iter().find(|p| p.id == user)?;
-    person.voice.as_ref().map(|v| (v.room, &*v.streams))
+    let voice = person.voice.as_ref()?;
+    let videos = voice.tracks.iter().filter(|t| t.codec.is_video()).collect();
+    Some((voice.room, videos))
 }
 
 /// What this stream is, and the room in which it is.
-fn find(state: &State, (user, number): Stream) -> Option<(i64, &state::Stream)> {
-    let (room, all) = streams(state, user)?;
-    Some((room, all.iter().find(|s| s.number == number)?))
+fn find<'a>(state: &'a State, (user, name): &(i64, String)) -> Option<(i64, &'a state::Track)> {
+    let (room, all) = streams(state, *user)?;
+    Some((room, all.into_iter().find(|t| t.name == *name)?))
 }
 
 impl Watcher {
@@ -219,18 +222,18 @@ impl Watcher {
     }
 
     /// `None` if it is nothing for this plugin.
-    fn opens(&self, stream: &state::Stream) -> Option<Open> {
-        self.decoders.iter().find(|(codec, _)| *codec == stream.codec).map(|(_, open)| *open)
+    fn opens(&self, track: &state::Track) -> Option<Open> {
+        self.decoders.iter().find(|(codec, _)| *codec == track.codec).map(|(_, open)| *open)
     }
 
-    fn watched(&self) -> Option<Stream> {
-        self.watching.as_ref().map(|w| w.stream)
+    fn watched(&self) -> Option<&Stream> {
+        self.watching.as_ref().map(|w| &w.stream)
     }
 
     /// Opens somebody's stream, and goes to their room if we are not there.
     fn watch(&mut self, stream: Stream) {
         let state = self.client.state();
-        let Some((room, picture)) = find(&state, stream) else { return };
+        let Some((room, picture)) = find(&state, &stream) else { return };
         let Some(open) = self.opens(picture) else { return };
         if state.room != Some(room) || !state.connected {
             self.wanted = Some((stream, Instant::now()));
@@ -247,13 +250,16 @@ impl Watcher {
                 self.watching = Some(watching);
                 self.client.ui().show_stage();
             }
-            Err(e) => self.client.ui().notify(format!("Просмотр не запущен: {e}")),
+            Err(e) => {
+                let text = state.tf("watch.start_failed", &[("error", &e)]);
+                self.client.ui().notify(text);
+            }
         }
     }
 
     fn watch_if_wanted(&mut self, state: &State) {
-        let Some((stream, since)) = self.wanted else { return };
-        match find(state, stream).map(|(room, _)| room) {
+        let Some((stream, since)) = self.wanted.clone() else { return };
+        match find(state, &stream).map(|(room, _)| room) {
             None => self.wanted = None,
             Some(room) if state.room == Some(room) && state.connected => self.watch(stream),
             Some(room) if state.room != Some(room) && since.elapsed() > PATIENCE => self.wanted = None,
@@ -262,16 +268,18 @@ impl Watcher {
     }
 
     /// Shows that there is a stream, and opens it. `which` tells it from others of the person.
-    fn switch(&self, state: &State, stream: Stream, room: i64, which: &str) -> View {
+    fn switch(&self, state: &State, stream: &Stream, room: i64, which: &str) -> View {
         let watching = self.watched() == Some(stream);
         let what = match (watching, state.stage, state.room == Some(room)) {
-            (true, true, _) => "Закрыть стрим",
-            (true, false, _) => "Вернуться к стриму",
-            (_, _, true) if self.wanted.is_some_and(|(wanted, _)| wanted == stream) => "Подключаюсь к стриму",
-            (_, _, true) => "Смотреть стрим",
-            (_, _, false) => "Войти в комнату и смотреть стрим",
+            (true, true, _) => state.t("watch.close_stream"),
+            (true, false, _) => state.t("watch.return_stream"),
+            (_, _, true) if self.wanted.as_ref().is_some_and(|(wanted, _)| wanted == stream) => {
+                state.t("watch.connecting_stream")
+            }
+            (_, _, true) => state.t("watch.watch_stream"),
+            (_, _, false) => state.t("watch.join_and_watch"),
         };
-        let (user, number) = stream;
+        let (user, name) = stream;
         let tone = if watching { Color::Voice } else { Color::Moon };
         let symbol = icon(MONITOR_UP).text_size(12.0).color(tone);
         let switch = row([symbol])
@@ -279,7 +287,7 @@ impl Watcher {
             .paddings(4.0, 3.0)
             .radius(4.0)
             .tooltip(format!("{what}{which}"))
-            .id(format!("watch:{user}:{number}"));
+            .id(format!("watch:{user}:{name}"));
         switch.border(if watching { Color::Voice } else { Color::Line })
     }
 
@@ -292,15 +300,15 @@ impl Watcher {
             None => name.to_owned(),
         };
         let waiting = (size.is_none() && !paused).then(|| {
-            let hint = text("Ждём картинку…").color(Color::Muted);
+            let hint = text(state.t("watch.waiting_video")).color(Color::Muted);
             row([hint]).justify(Align::Center).grow()
         });
         let picture = layers(std::iter::once(surface(watching.surface.clone())).chain(waiting));
         let picture = picture.background(Color::Rgba(0x0000_00ff)).grow();
-        let hint = "Картинка на паузе: не хватает скорости интернета. Звук идёт, картинка вернётся сама";
+        let hint = state.t("watch.paused_hint");
         let hint = paused.then(|| row([text(hint).color(Color::Moon)]).paddings(16.0, 8.0).background(Color::Panel));
         let start = [icon(MONITOR_UP).color(Color::Moon), text(title.clone()).cut().grow().tooltip(title)];
-        let close = icon_button("close", "x", "Закрыть").small();
+        let close = icon_button("close", "x", state.t("watch.close")).small();
         let bar = row(start.into_iter().chain([close]));
         let bar = bar.height(40.0).paddings(16.0, 0.0);
         column([picture].into_iter().chain(hint).chain([bar])).gap(0.0).grow()
@@ -319,7 +327,7 @@ impl Plugin for Watcher {
             // Counted with those for other plugins, which may have buttons as well.
             for (i, stream) in all.iter().enumerate().filter(|(_, s)| self.opens(s).is_some()) {
                 let which = if all.len() > 1 { format!(" {}", i + 1) } else { String::new() };
-                let switch = self.switch(&state, (user, stream.number), room, &which);
+                let switch = self.switch(&state, &(user, stream.name.clone()), room, &which);
                 parts.push(Part::after(Region::Participant(user), switch));
             }
         }
@@ -328,12 +336,12 @@ impl Plugin for Watcher {
     }
 
     fn input(&mut self, id: &str, _: Input) {
-        let (what, user) = id.split_once(':').unwrap_or((id, ""));
-        let (user, number) = user.split_once(':').unwrap_or((user, ""));
-        let (user, number) = (user.parse().unwrap_or_default(), number.parse().unwrap_or_default());
+        let (what, rest) = id.split_once(':').unwrap_or((id, ""));
+        let (user, name) = rest.split_once(':').unwrap_or((rest, ""));
+        let target = (user.parse().unwrap_or_default(), name.to_owned());
         match what {
             "close" => self.watching = None,
-            "watch" if self.watched() != Some((user, number)) => self.watch((user, number)),
+            "watch" if self.watched() != Some(&target) => self.watch(target),
             "watch" if self.client.state().stage => self.watching = None,
             "watch" => self.client.ui().show_stage(),
             _ => {}

@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use sleep_plugin::Client;
-use sleep_plugin::stream::{Codec, FIRST_BITRATE, Needs, Outgoing};
+use sleep_plugin::stream::{Codec, Outgoing, Publish};
 
 use crate::attempt;
 use crate::capture::{Capture, Request, Start};
+use crate::encoding::{FIRST_BITRATE, Needs};
 use crate::programs::{Listen, Sound, Sounds};
 
 /// Shows what the user has chosen, until it is dropped. Never waits for a system that takes
@@ -77,7 +78,7 @@ impl Turn {
         let now = self.start.elapsed().as_micros() as u64 * 9 / 100;
         self.offset = now.max(self.last + 1).saturating_sub(time);
         if let Some(outgoing) = &self.outgoing {
-            outgoing.needs(needs);
+            outgoing.set_desired_bitrate(needs.most.into());
         }
     }
 
@@ -104,7 +105,8 @@ impl Line {
     }
 
     fn not_switched(&self, reason: &str) {
-        self.client.ui().notify(format!("Показ не переключён, идёт прежний: {reason}"));
+        let text = self.client.state().tf("video.not_switched", &[("reason", &reason)]);
+        self.client.ui().notify(text);
     }
 }
 
@@ -126,7 +128,7 @@ impl Sink {
         } else if turn.current == self.capture {
             turn.needs = needs;
             if let Some(outgoing) = &turn.outgoing {
-                outgoing.needs(needs);
+                outgoing.set_desired_bitrate(needs.most.into());
             }
         }
     }
@@ -149,16 +151,36 @@ impl Sink {
         let (time, needs) = (turn.time(time), turn.needs);
         let begin = || {
             let Line { client, room, codec, .. } = &*self.line;
-            let outgoing = client.stream().with_audio(*room, *codec, String::new(), self.line.audio);
-            outgoing.needs(needs);
+            let outgoing = client.stream().publish(Publish {
+                room: *room,
+                name: String::new(),
+                codec: *codec,
+                on_request: true,
+                group: self.line.audio.map(str::to_owned),
+                note: String::new(),
+                confirm_leave: Some("channels.stream_will_stop".into()),
+            });
+            outgoing.set_desired_bitrate(needs.most.into());
             outgoing
         };
-        turn.outgoing.get_or_insert_with(begin).picture(time, data);
+        turn.outgoing.get_or_insert_with(begin).send(time, data);
     }
 
     /// Bits per second there are for the picture now.
     pub fn bitrate(&self) -> u32 {
-        self.line.turn().outgoing.as_ref().map_or(FIRST_BITRATE, Outgoing::bitrate)
+        let turn = self.line.turn();
+        let Some(outgoing) = &turn.outgoing else { return FIRST_BITRATE };
+        let state = self.line.client.state();
+        let me = state.me.and_then(|id| state.people.iter().find(|p| p.id == id));
+        let tracks = me.and_then(|p| p.voice.as_ref()).map(|v| &*v.tracks).unwrap_or_default();
+        let video_count = tracks.iter().filter(|t| t.codec.is_video()).count().max(1) as u64;
+        let audio_reserve = tracks.iter().filter(|t| !t.codec.is_video()).count() as u64 * 128_000;
+        let ours = outgoing.uplink_bps().map_or(FIRST_BITRATE, |bps| {
+            let others = 80_000 + audio_reserve;
+            u32::try_from((bps * 85 / 100).saturating_sub(others) / video_count).unwrap_or(u32::MAX)
+        });
+        let viewers = outgoing.viewer_limit_bps().and_then(|b| u32::try_from(b).ok()).unwrap_or(u32::MAX);
+        ours.min(viewers.max(turn.needs.least))
     }
 
     /// Whether to send a keyframe soon, even if the picture stands still. Every capture
@@ -175,7 +197,8 @@ impl Sink {
             self.line.not_switched(reason);
             let _ = self.wishes.send(Wish::Lost);
         } else if self.line.turn().current == self.capture {
-            self.line.fail(format!("Показ остановлен: {reason}"));
+            let msg = self.line.client.state().tf("video.stopped", &[("reason", &reason)]);
+            self.line.fail(msg);
             let _ = self.wishes.send(Wish::Stop);
         }
     }
@@ -217,7 +240,8 @@ impl Showing {
             move || run(&line, start, sound, &wishes, &inbox, heard)
         };
         if let Err(e) = std::thread::Builder::new().name("share-screen".into()).spawn(work) {
-            line.fail(format!("Показ не запущен: {e}"));
+            let msg = line.client.state().tf("video.start_failed", &[("error", &e)]);
+            line.fail(msg);
         }
         new
     }
@@ -272,13 +296,17 @@ fn run(
     let first = line.turn().shown.clone();
     let mut current = match begin(1, first) {
         Ok(capture) => capture,
-        Err(e) => return line.fail(format!("Показ не запущен: {e}")),
+        Err(e) => {
+            let msg = line.client.state().tf("video.start_failed", &[("error", &e)]);
+            return line.fail(msg);
+        }
     };
     if let Some(sound) = sound {
         let own = line.clone();
         let hear = move || hear(&own, sound, &sounds);
         if let Err(e) = std::thread::Builder::new().name("share-sound".into()).spawn(hear) {
-            line.client.ui().notify(format!("Звук показа не передаётся: {e}"));
+            let msg = line.client.state().tf("video.audio_failed", &[("error", &e)]);
+            line.client.ui().notify(msg);
         }
     }
     let mut next = None::<(u64, Capture)>;
@@ -337,13 +365,15 @@ fn run(
 fn hear(line: &Arc<Line>, sound: Sound, wanted: &Receiver<Sounds>) {
     let told = line.clone();
     let on_failed = move |sound: &Listen, e: String| {
+        let state = told.client.state();
         let what = match sound {
-            Listen::Everything => "весь компьютер",
-            Listen::App(name) => name,
+            Listen::Everything => state.t("video.whole_computer"),
+            Listen::App(name) => name.as_str(),
         };
         let turn = told.turn();
         if !turn.over {
-            told.client.ui().notify(format!("Звук показа не передаётся ({what}): {e}"));
+            let text = state.tf("video.audio_failed_what", &[("what", &what), ("error", &e)]);
+            told.client.ui().notify(text);
         }
     };
     let mut listening = (sound.listen)(Arc::new(on_failed));

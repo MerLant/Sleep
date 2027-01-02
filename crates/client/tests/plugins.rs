@@ -6,8 +6,7 @@ use std::time::Duration;
 use sleep_client::settings::Settings;
 use sleep_client::{Client, Fixed, Incoming, Seen, Update};
 use sleep_plugin::export::Exports;
-use sleep_plugin::sound::{Block, Control, Kind, Param};
-use sleep_plugin::stream;
+use sleep_plugin::stream::{self, Publish};
 use sleep_plugin::ui::{Input, Part, Region, text};
 use sleep_plugin::{Client as Api, Open, Plugin as Draws, state};
 use sleep_plugin_host::loader::Plugin;
@@ -24,30 +23,27 @@ fn own_tracks(streams: impl Iterator<Item = TrackSpec>) -> Vec<TrackSpec> {
     [sound("out", false), sound("out-2", true)].into_iter().chain(streams).collect()
 }
 
-const NODES: &[Kind] = &[Kind {
-    params: &[Param {
-        id: "volume",
-        name: "",
-        initial: 50.0,
-        control: Control::Range { min: 0.0, max: 100.0, step: 1.0, unit: "" },
-    }],
-    ..Kind::mono("test_pad", |_, _| Ok(Box::new(|_: &mut Block<'_>| Ok(()))))
-}];
-
 /// Shows what it knows, and does what its input says.
 struct Test(Api, Option<stream::Outgoing>);
 impl Draws for Test {
     fn view(&mut self) -> Vec<Part> {
         let s = self.0.state();
-        let volume = s.node("test_pad").map(|n| n.values["volume"]);
         let said = s.messages.last().map(|m| m.text.clone());
-        vec![Part::after(Region::Strip, text(format!("{:?} {volume:?} {said:?} {}", s.me, s.streaming)))]
+        vec![Part::after(Region::Strip, text(format!("{:?} {said:?} {}", s.me, s.streaming)))]
     }
     fn input(&mut self, id: &str, _: Input) {
+        let pub_spec = |note: String| Publish {
+            room: 2,
+            name: String::new(),
+            codec: stream::Codec::H264,
+            on_request: true,
+            group: None,
+            note,
+            confirm_leave: Some("stop".into()),
+        };
         match id {
-            "volume" => self.0.sound().configure("test_pad", "volume", 70.0),
-            "stream" => self.1 = Some(self.0.stream().start(2, stream::Codec::H264, "")),
-            "wordy" => self.1 = Some(self.0.stream().start(2, stream::Codec::H264, "x".repeat(2000))),
+            "stream" => self.1 = Some(self.0.stream().publish(pub_spec(String::new()))),
+            "wordy" => self.1 = Some(self.0.stream().publish(pub_spec("x".repeat(2000)))),
             "end" => self.1 = None,
             "notify" => self.0.ui().notify("привет"),
             _ => panic!("expected in this test"),
@@ -90,13 +86,9 @@ fn label(client: &Client) -> String {
 
 #[tokio::test]
 async fn plugins_work_without_a_window() {
-    let (mut client, mut updates) = start(|client| {
-        client.sound().offer(NODES);
-        Ok(Box::new(Test(client, None)))
-    });
+    let (mut client, mut updates) = start(|client| Ok(Box::new(Test(client, None))));
     let (c, u) = (&mut client, &mut updates);
     let seen = Seen { topic: Some(ChannelId(1)), ..Seen::default() };
-    // Without a server this comes first, and would undo what we pretend below.
     until(c, u, &seen, |_, left| matches!(left, Some(Update::SignedOut(_)))).await;
     let user = User { id: UserId(7), username: "bot".into(), display_name: "Bot".into(), role: Role::Member };
     let ready = ServerEvent::Ready {
@@ -107,13 +99,10 @@ async fn plugins_work_without_a_window() {
         online: vec![],
         voice: vec![],
     };
-    c.change_sound(|graph| graph.add("test_pad"));
     c.update(Update::Server(ready).into());
-    until(c, u, &seen, |c, _| label(c) == "Some(7) Some(50.0) None false").await;
+    until(c, u, &seen, |c, _| label(c) == "Some(7) None false").await;
 
     let input = |c: &Client, id: &str| c.plugins.host("test").unwrap().input(id, Input::Click);
-    input(c, "volume");
-    until(c, u, &seen, |c, _| label(c) == "Some(7) Some(70.0) None false").await;
 
     // What it is told of messages follows those of the topic.
     c.model.histories.entry(ChannelId(1)).or_default();
@@ -143,8 +132,10 @@ async fn plugins_work_without_a_window() {
     assert!(!c.plugins.streaming());
     input(c, "stream");
     until(c, u, &seen, |c, _| label(c).ends_with("true")).await;
+    assert_eq!(c.plugins.confirm_leave(), Some("stop"));
     input(c, "end");
     until(c, u, &seen, |c, _| !c.plugins.streaming()).await;
+    assert_eq!(c.plugins.confirm_leave(), None);
     input(c, "stream");
     until(c, u, &seen, |c, _| c.plugins.streaming()).await;
 
@@ -152,7 +143,7 @@ async fn plugins_work_without_a_window() {
     input(c, "panic");
     until(c, u, &seen, |c, _| c.plugins.host("test").is_none()).await;
     assert!(!c.plugins.streaming());
-    until(c, u, &seen, |_, left| matches!(left, Some(Update::Notice(t)) if t.contains("остановлен"))).await;
+    until(c, u, &seen, |_, left| matches!(left, Some(Update::Notice(t)) if t.contains("stopped"))).await;
 }
 
 /// Gets what its input says, and shows whose stream it gets.
@@ -160,7 +151,6 @@ struct Watches(Api, Option<stream::Incoming>);
 impl Draws for Watches {
     fn view(&mut self) -> Vec<Part> {
         let watching = self.0.state().receiving.first().map(|(user, _)| *user);
-        // The backend is in no room, so there every stream is over at once.
         let over = watching.is_none() && self.1.as_ref().is_some_and(stream::Incoming::is_over);
         vec![Part::stage(text(format!("{watching:?} {over}")))]
     }
@@ -168,7 +158,7 @@ impl Draws for Watches {
         self.1 = None;
         if let Ok(user) = id.parse() {
             let client = self.0.clone();
-            self.1 = Some(self.0.stream().receive(user, 1, move |_| client.ui().redraw()));
+            self.1 = Some(self.0.stream().receive(user, "1", move |_| client.ui().redraw()));
         }
     }
 }
@@ -230,23 +220,24 @@ async fn a_stream_is_received_while_it_is_shared_and_the_plugin_runs() {
     assert!(c.plugins.stage().is_none());
 }
 
-/// Shows what the first person streams.
+/// Shows what tracks the first person publishes.
 struct Sees(Api);
 impl Draws for Sees {
     fn view(&mut self) -> Vec<Part> {
         let state = self.0.state();
-        let streams = state.people.first().and_then(|p| p.voice.as_ref()).map(|v| &v.streams);
-        vec![Part::stage(text(format!("{streams:?}")))]
+        let tracks = state.people.first().and_then(|p| p.voice.as_ref()).map(|v| &v.tracks);
+        vec![Part::stage(text(format!("{tracks:?}")))]
     }
 }
 
 #[tokio::test]
-async fn plugins_see_what_a_stream_is() {
+async fn plugins_see_all_tracks() {
     let (mut client, mut updates) = start(|client| Ok(Box::new(Sees(client))));
     let (c, u) = (&mut client, &mut updates);
     let seen = Seen::default();
     until(c, u, &seen, |_, left| matches!(left, Some(Update::SignedOut(_)))).await;
     let codecs = [
+        (Codec::Opus, stream::Codec::Opus),
         (Codec::H264, stream::Codec::H264),
         (Codec::H265, stream::Codec::H265),
         (Codec::H266, stream::Codec::H266),
@@ -254,14 +245,24 @@ async fn plugins_see_what_a_stream_is() {
         (Codec::Vp9, stream::Codec::Vp9),
         (Codec::Av1, stream::Codec::Av1),
     ];
-    // By their numbers, 10 after 9, and without what everybody sends.
-    let numbered = || (7u64..).zip(codecs).collect::<Vec<_>>().into_iter();
-    let specs = numbered().rev().map(|(n, (codec, _))| TrackSpec { codec, ..picture(&n.to_string()) });
-    let expected: Vec<_> =
-        numbered().map(|(number, (_, codec))| state::Stream { number, codec, note: "note".into() }).collect();
+    let specs: Vec<_> = codecs
+        .iter()
+        .enumerate()
+        .map(|(i, &(codec, _))| TrackSpec { codec, on_request: codec.is_video(), ..picture(&i.to_string()) })
+        .collect();
+    let expected: Vec<_> = codecs
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, codec))| state::Track {
+            name: i.to_string(),
+            codec,
+            on_request: codec.is_video(),
+            group: None,
+            note: "note".into(),
+        })
+        .collect();
     let user = User { id: UserId(1), username: "ann".into(), display_name: "Ann".into(), role: Role::Member };
-    let tracks = own_tracks(specs);
-    let voice = VoiceState { user_id: user.id, channel_id: ChannelId(1), muted: false, deafened: false, tracks };
+    let voice = VoiceState { user_id: user.id, channel_id: ChannelId(1), muted: false, deafened: false, tracks: specs };
     let ready = ServerEvent::Ready {
         protocol: PROTOCOL_VERSION,
         me: user.id,

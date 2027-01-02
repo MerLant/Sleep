@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use desk::{Desk, Got, ROOM, WAIT, until};
-use sleep_plugin::stream::{Codec, Needs};
+use sleep_plugin::stream::Codec;
 use sleep_video_audio::{Sources, node};
 use sleep_video_common::capture::{Capture, Request, Sink, Start};
 use sleep_video_common::encoding::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
@@ -91,8 +91,8 @@ fn a_still_picture_is_refined_and_then_rests() {
     std::thread::sleep(std::time::Duration::from_millis(150));
     assert!(got.pictures().is_empty());
     // More bits than the picture needs are not used; fewer than are of any use, neither.
-    for (bitrate, expected) in [(0, 100), (90_000_000, 101)] {
-        feed.set_bitrate(bitrate);
+    for (uplink, expected) in [(1, 100), (120_000_000, 101)] {
+        feed.set_uplink(Some(uplink));
         std::thread::sleep(std::time::Duration::from_millis(150));
         feed.request_keyframe();
         assert_eq!(next(), [expected]);
@@ -103,23 +103,23 @@ fn a_still_picture_is_refined_and_then_rests() {
 
 #[test]
 fn slow_viewers_do_not_bring_it_down_to_nothing() {
-    let needs = |adaptive| {
+    let desired = |adaptive| {
         let desk = Desk::new("".into());
         let (max_width, max_height) = (1920, 1080);
         let request = Request { max_width, max_height, adaptive, ..request("hd") };
         let start: (Start, _) = (encoded, Codec::H264);
         let _showing = Showing::start(&desk.client, ROOM, start, None, request, Sounds::new());
         let got = Got::from(&desk.feed());
-        until(|| got.needs().is_some());
-        got.needs().unwrap()
+        until(|| got.desired_bitrate().is_some());
+        got.desired_bitrate().unwrap()
     };
-    assert_eq!(needs(true), Needs { most: 7_464_960, least: 1_866_240 });
-    assert_eq!(needs(false).least, needs(false).most);
+    assert_eq!(desired(true), 7_464_960);
+    assert_eq!(desired(false), 7_464_960);
 }
 
 #[test]
 fn what_does_not_start_is_reported_once() {
-    for (source, reason) in [("bad", "нет доступа"), ("panics", "паника"), ("wide", "слишком узко")]
+    for (source, reason) in [("bad", "нет доступа"), ("panics", "panicked"), ("wide", "слишком узко")]
     {
         let desk = Desk::new("".into());
         let showing = show(&desk, encoded, None, source, Sounds::new());

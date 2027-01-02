@@ -7,10 +7,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use desk::{Desk, element, elements, slider, until};
-use sleep_plugin::sound::{Control, Param};
 use sleep_plugin::state::State;
 use sleep_plugin::stream::{Action as Stream, Codec};
-use sleep_plugin::ui::{self, Image, Input, Part, What};
+use sleep_plugin::ui::{self, Control, Image, Input, Param, Part, What};
 use sleep_plugin::{Action, Plugin};
 use sleep_video_audio::{Sources, node};
 use sleep_video_common::capture::{Kind, Request, Source, Start};
@@ -31,7 +30,7 @@ fn sources() -> Result<Vec<Source>, String> {
 
 const CURSOR: Param = Param { id: "cursor", name: "", initial: 1.0, control: Control::Switch };
 
-const NODE: &sleep_plugin::sound::Kind = &node("test");
+const NODE: &sleep_audio_common::Kind = &node("test");
 
 /// What starts is told by `start`, and the sound has no permission.
 const fn offer(start: Start) -> Offer {
@@ -262,7 +261,7 @@ fn every_sound_has_a_volume() {
     let faders: Vec<_> = ids.filter_map(|id| id.strip_prefix("volume:")).collect();
     assert_eq!(faders, ["of:display:1", "of:window:1", "of:window:3", "app:b"]);
     let mut shared = 0;
-    let hint = Some("Звук общий для всех окон a");
+    let hint = Some("Audio is shared across all a windows");
     parts.iter().for_each(|p| p.view.walk(&mut |v| shared += usize::from(v.tooltip.as_deref() == hint)));
     assert_eq!(shared, 2);
 

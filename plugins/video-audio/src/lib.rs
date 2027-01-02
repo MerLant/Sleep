@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rtrb::RingBuffer;
+use sleep_audio_common::{Block, Kind, Node, Role, Route, SAMPLE_RATE, STEREO};
 use sleep_plugin::events;
-use sleep_plugin::sound::{Block, Kind, Node, SAMPLE_RATE, STEREO};
 
 mod flow;
 
@@ -58,12 +58,12 @@ pub struct Sources {
 pub const fn node(id: &'static str) -> Kind {
     Kind {
         id,
-        name: "Звук экрана",
-        about: "Звук программ, которые вы выбрали, когда показываете экран",
+        name: "node.screen_audio.name",
+        about: "node.screen_audio.about",
         inputs: &[],
         outputs: STEREO,
         params: &[],
-        role: sleep_plugin::sound::Role::Source(&[sleep_plugin::sound::Route::Separate(1, true)]),
+        role: Role::Source(&[Route::Separate(1, true)]),
         create: |_, _| Ok(Box::new(Programs(vec![]))),
     }
 }

@@ -19,6 +19,7 @@ about = "Показывает экран со звуком на видеокар
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(windows)'.dependencies]
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true
 sleep-video-common.workspace = true
 sleep-video-audio.workspace = true

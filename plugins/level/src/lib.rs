@@ -3,18 +3,18 @@
 pub mod loudness;
 
 use crate::loudness::{Weighting, factor, lufs};
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, Node, Param};
+use sleep_audio_common::{Block, CHUNK, Control, Kind, Node, Param};
 
-sleep_plugin::export!(nodes = NODES);
+sleep_audio_common::export_nodes!(NODES);
 
 const NODES: &[Kind] = &[Kind {
-    name: "Ровная громкость",
-    about: "Тихих делает громче, громких тише, смягчает крики",
+    name: "node.level.name",
+    about: "node.level.about",
     params: &[Param {
         id: "target",
-        name: "Целевая громкость",
+        name: "node.level.target",
         initial: -20.0,
-        control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
+        control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "unit.db" },
     }],
     ..Kind::mono("level", |_, _| Ok(Box::<Level>::default()))
 }];

@@ -1,8 +1,8 @@
-use sleep_plugin::sound::{Block, Source};
+use sleep_audio_common::{Block, Source};
 use sleep_plugin_rnnoise::NODES;
 #[test]
 fn gate_stays_closed_on_quiet_background() {
-    use sleep_plugin::sound::CHUNK;
+    use sleep_audio_common::CHUNK;
     let mut gate = (NODES[1].create)("".as_ref(), Source::Microphone).unwrap();
     for _ in 0..31 {
         let mut out = [[0.0; CHUNK]];
@@ -14,7 +14,7 @@ fn gate_stays_closed_on_quiet_background() {
 
 #[test]
 fn suppression_is_a_separate_node() {
-    use sleep_plugin::sound::CHUNK;
+    use sleep_audio_common::CHUNK;
     let mut node = (NODES[0].create)("".as_ref(), Source::Microphone).unwrap();
     let mut out = [[0.0; CHUNK]];
     node.process(&mut Block::new(&[[0.1; CHUNK]], &mut out)).unwrap();
@@ -23,7 +23,7 @@ fn suppression_is_a_separate_node() {
 
 #[test]
 fn gate_keeps_the_unfiltered_signal_for_300_ms_after_detection() {
-    use sleep_plugin::sound::CHUNK;
+    use sleep_audio_common::CHUNK;
     use sleep_plugin_rnnoise::speech::RnNoise;
     let mut detector = RnNoise::default();
     let mut gate = (NODES[1].create)("".as_ref(), Source::Microphone).unwrap();

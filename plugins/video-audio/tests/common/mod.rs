@@ -1,4 +1,4 @@
-use sleep_plugin::sound::{Block, CHUNK, Kind, Node, Source};
+use sleep_audio_common::{Block, CHUNK, Kind, Node, Source};
 
 /// The plugin's node for the sound of programs.
 pub struct Heard(Box<dyn Node>);

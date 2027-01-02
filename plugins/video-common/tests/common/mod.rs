@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound;
+use sleep_plugin::ext;
 use sleep_plugin::state::State;
-use sleep_plugin::stream::{self, Codec, Feed, Media, Needs, Sink};
+use sleep_plugin::stream::{self, Codec, Feed, Media, Sink};
 use sleep_plugin::ui::{self, Part, View, What};
 use sleep_plugin::{Action, Client};
 
@@ -40,18 +40,18 @@ impl Desk {
         self.client.set_state(Arc::new(state));
     }
 
-    /// The next thing the plugin asks for, except to be drawn, or to have its nodes known.
+    /// The next thing the plugin asks for, except to be drawn, or extension registration.
     pub fn next(&self) -> Action {
         loop {
             match self.actions.recv_timeout(WAIT).expect("something is wanted") {
-                Action::Ui(ui::Action::Redraw) | Action::Sound(sound::Action::Offer(_)) => {}
+                Action::Ui(ui::Action::Redraw) | Action::Ext(ext::Action::Provide { .. } | ext::Action::Watch { .. } | ext::Action::Withdraw(_)) => {}
                 action => return action,
             }
         }
     }
 
     pub fn wants_nothing(&self) -> bool {
-        self.actions.try_iter().all(|a| matches!(a, Action::Ui(ui::Action::Redraw)))
+        self.actions.try_iter().all(|a| matches!(a, Action::Ui(ui::Action::Redraw) | Action::Ext(_)))
     }
 
     pub fn notice(&self) -> String {
@@ -68,15 +68,17 @@ impl Desk {
     /// Something goes to the room.
     pub fn feed(&self) -> Feed {
         match self.next() {
-            Action::Stream(stream::Action::Start { room: ROOM, codec: Codec::H264, feed, .. }) => feed,
+            Action::Stream(stream::Action::Publish { spec, feed }) if spec.room == ROOM && spec.codec == Codec::H264 => {
+                feed
+            }
             _ => panic!("no stream"),
         }
     }
 
-    /// Whose stream is wanted, and its number.
-    pub fn sink(&self) -> (i64, u64, Sink) {
+    /// Whose track is wanted, and its name.
+    pub fn sink(&self) -> (i64, String, Sink) {
         match self.next() {
-            Action::Stream(stream::Action::Receive { user, stream, sink }) => (user, stream, sink),
+            Action::Stream(stream::Action::Receive { user, track, sink }) => (user, track, sink),
             _ => panic!("no stream is wanted"),
         }
     }
@@ -88,15 +90,15 @@ impl Desk {
 
 /// What the others get.
 #[derive(Clone, Default)]
-pub struct Got(Arc<Mutex<Vec<(u8, u64)>>>, Arc<Mutex<Option<Needs>>>);
+pub struct Got(Arc<Mutex<Vec<(u8, u64)>>>, Arc<Mutex<Option<u64>>>);
 
 impl Got {
     pub fn from(feed: &Feed) -> Self {
         let new = Self::default();
         let own = new.clone();
         feed.attach(move |media| match media {
-            Media::Needs(needs) => *own.1.lock().unwrap() = Some(needs),
-            Media::Picture { time, data } => own.0.lock().unwrap().push((data[0], time)),
+            Media::DesiredBitrate(bps) => *own.1.lock().unwrap() = Some(bps),
+            Media::Packet { time, data } => own.0.lock().unwrap().push((data[0], time)),
         });
         new
     }
@@ -106,8 +108,8 @@ impl Got {
         std::mem::take(&mut self.0.lock().unwrap())
     }
 
-    /// What the stream was last said to need.
-    pub fn needs(&self) -> Option<Needs> {
+    /// Desired bitrate last reported by the stream.
+    pub fn desired_bitrate(&self) -> Option<u64> {
         *self.1.lock().unwrap()
     }
 }

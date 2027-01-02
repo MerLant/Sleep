@@ -3,11 +3,15 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{self, Block, CHUNK, Node, Samples, Source};
-use sleep_plugin::state::{self, State};
+use sleep_audio_common::{
+    AudioUi, Block, CHUNK, ExitInfo, GraphBackend, GraphService, Node, NodeOffer, NodeState, Samples, Source,
+    TOPIC_GRAPH, TOPIC_NODES, Track, Wire, Work,
+};
+use sleep_plugin::events::{Events, Listener};
+use sleep_plugin::ext::{self, Entry, Erased};
+use sleep_plugin::state::State;
 use sleep_plugin::ui::{self, Input, Part, What};
 use sleep_plugin::{Action, Client, Plugin};
 use sleep_plugin_soundpad::SLEEP_PLUGIN;
@@ -15,10 +19,49 @@ use sleep_plugin_soundpad::SLEEP_PLUGIN;
 const NODE: &str = "soundpad";
 const SILENCE: Samples = [0.0; CHUNK];
 
+struct FakeGraph {
+    node: Mutex<NodeState>,
+    configured: Mutex<Vec<(String, String, f32)>>,
+}
+
+impl FakeGraph {
+    fn new() -> Self {
+        let node = NodeState { id: NODE.into(), on: true, values: [("volume".into(), 70.0)].into() };
+        Self { node: Mutex::new(node), configured: Mutex::new(vec![]) }
+    }
+}
+
+impl GraphBackend for FakeGraph {
+    fn node(&self, kind: &str) -> Option<NodeState> {
+        let n = self.node.lock().unwrap();
+        (n.id == kind).then(|| n.clone())
+    }
+    fn configure(&self, kind: &str, param: &str, value: f32) {
+        self.configured.lock().unwrap().push((kind.into(), param.into(), value));
+    }
+    fn graph_open(&self) -> bool {
+        false
+    }
+    fn wires(&self) -> Vec<Wire> {
+        vec![]
+    }
+    fn exits(&self) -> Vec<ExitInfo> {
+        vec![]
+    }
+    fn watch(&self, _listener: Events<Work>) {}
+    fn add_voice(&self, _source: Source, _track: Track) -> u64 {
+        0
+    }
+    fn remove_voice(&self, _id: u64) {}
+    fn set_ui(&self, _owner: &str, _ui: AudioUi) {}
+    fn clear_ui(&self, _owner: &str) {}
+}
+
 struct Pad {
     client: Client,
     plugin: Box<dyn Plugin>,
     node: Box<dyn Node>,
+    graph: Arc<FakeGraph>,
     actions: Receiver<Action>,
     _listener: Listener<Action>,
     root: PathBuf,
@@ -39,18 +82,32 @@ impl Pad {
         let listener = Listener::new(move |a| drop(tx.send(a)));
         let client = Client::new(listener.events(), root.clone(), root.join("data"));
         let plugin = (SLEEP_PLUGIN.exports.open)(client.clone()).unwrap();
-        let Ok(Action::Sound(sound::Action::Offer([kind]))) = actions.try_recv() else { panic!("one node is offered") };
-        assert_eq!((kind.id, kind.params.len()), (NODE, 1));
-        let mut node = (kind.create)(&root, Source::Microphone).unwrap();
-        node.configure(&[100.0]);
-        let new = Self { client, plugin, node, actions, _listener: listener, root, _alone };
+        let graph = Arc::new(FakeGraph::new());
+        let mut node = None;
+        while let Ok(action) = actions.try_recv() {
+            match action {
+                Action::Ext(ext::Action::Provide { topic, data, .. }) if topic == TOPIC_NODES => {
+                    let offer = unsafe { data.downcast_ref::<NodeOffer>() };
+                    assert_eq!((offer.kinds[0].id, offer.kinds[0].params.len()), (NODE, 1));
+                    let mut n = (offer.create)(&offer.kinds[0], &root, Source::Microphone).unwrap();
+                    n.configure(&[100.0]);
+                    node = Some(n);
+                }
+                Action::Ext(ext::Action::Watch { topic, listener, .. }) if topic == TOPIC_GRAPH => {
+                    let data = Arc::new(Erased::new(GraphService(graph.clone())));
+                    listener.send(vec![Entry { plugin: "audio-graph".into(), data }]);
+                }
+                _ => {}
+            }
+        }
+        let node = node.expect("one node is offered");
+        let new = Self { client, plugin, node, graph, actions, _listener: listener, root, _alone };
         new.show(|_| {});
         new
     }
 
     fn show(&self, change: impl FnOnce(&mut State)) {
-        let node = state::Node { id: NODE.into(), on: true, values: [("volume".into(), 70.0)].into() };
-        let mut state = State { room: Some(1), connected: true, nodes: vec![node], ..State::default() };
+        let mut state = State { room: Some(1), connected: true, ..State::default() };
         change(&mut state);
         self.client.set_state(state.into());
     }
@@ -189,7 +246,7 @@ fn unusable_files_are_refused_and_do_not_hold_up_the_others() {
     for (line, name) in lines.iter().zip(["long.wav", "text.mp3", "empty.wav", "notes.txt", "Нет.wav"]) {
         assert!(line.starts_with(name), "{line}");
     }
-    assert!(lines[0].contains("60 секунд") && lines[3].contains("mp3"), "{notice}");
+    assert!(lines[0].contains("too_long") && lines[3].contains("supported_files"), "{notice}");
     assert_eq!(pad.sounds(), ["Гонг.wav"]);
 }
 
@@ -252,8 +309,7 @@ fn the_volume_is_on_the_page_and_changes_what_is_heard() {
     });
     assert_eq!(shown, Some(70.0));
     pad.plugin.input("volume", Input::Value(50.0));
-    assert!(matches!(pad.actions.try_recv(),
-        Ok(Action::Sound(sound::Action::Configure { node, param, value: 50.0 })) if node == NODE && param == "volume"));
+    assert_eq!(&*pad.graph.configured.lock().unwrap(), &[(NODE.into(), "volume".into(), 50.0)]);
 
     let file = pad.file("a.wav", &steady(0.5, CHUNK * 9));
     pad.add([file]);
@@ -282,9 +338,9 @@ fn the_page_says_why_nothing_can_be_played() {
     let mut pad = Pad::new();
     // It is heard all the same.
     pad.show(|s| s.muted = true);
-    assert!(!pad.says("Подключите узел") && !pad.says("Зайдите"));
-    pad.show(|s| s.nodes[0].on = false);
-    assert!(pad.says("Подключите узел"));
+    assert!(!pad.says("node.soundpad.connect_node") && !pad.says("node.soundpad.join_voice"));
+    pad.graph.node.lock().unwrap().on = false;
+    assert!(pad.says("node.soundpad.connect_node"));
     pad.show(|s| s.room = None);
-    assert!(pad.says("Зайдите в голосовой канал"));
+    assert!(pad.says("node.soundpad.join_voice"));
 }

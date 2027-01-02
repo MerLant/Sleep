@@ -58,8 +58,9 @@ pub fn icon(name: &str) -> Icon {
 }
 
 /// Icon-only button; the tooltip doubles as its accessible name.
-pub fn icon_button(id: impl Into<gpui::ElementId>, name: &str, tooltip: &'static str) -> Button {
-    Button::new(id).ghost().icon(icon(name)).tooltip(tooltip).accessibility_label(tooltip)
+pub fn icon_button(id: impl Into<gpui::ElementId>, name: &str, tooltip: impl Into<SharedString>) -> Button {
+    let tooltip = tooltip.into();
+    Button::new(id).ghost().icon(icon(name)).tooltip(tooltip.clone()).accessibility_label(tooltip)
 }
 
 /// The hue of somebody, derived from the user id.

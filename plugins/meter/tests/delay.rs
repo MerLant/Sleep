@@ -1,6 +1,6 @@
 //! How long nodes hold sound back, found by comparing loudness.
 
-use sleep_plugin::sound::CHUNK;
+use sleep_audio_common::CHUNK;
 use sleep_plugin_meter::delay::{Delay, Trace, loudness};
 
 /// Noise in syllables of uneven length and loudness.

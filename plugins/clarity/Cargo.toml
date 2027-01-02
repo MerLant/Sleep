@@ -18,4 +18,5 @@ about = "Эквалайзер для речи"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true

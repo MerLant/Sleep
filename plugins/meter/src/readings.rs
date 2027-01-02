@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::Track;
 use crate::delay::Delay;
 use crate::meter::{NodeMeter, Timing};
-use sleep_plugin::state::Wire;
+use sleep_audio_common::Wire;
 
 type Graph = [Wire];
 

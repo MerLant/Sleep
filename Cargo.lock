@@ -7253,6 +7253,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "sleep-audio-common"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
+]
+
+[[package]]
 name = "sleep-auth"
 version = "0.1.0"
 dependencies = [
@@ -7269,14 +7276,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
- "opus",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sleep-media-audio",
+ "sleep-i18n",
  "sleep-media-core",
  "sleep-plugin",
- "sleep-plugin-channel",
  "sleep-plugin-host",
  "sleep-protocol",
  "sleep-server",
@@ -7306,7 +7311,7 @@ dependencies = [
  "opus",
  "serde_json",
  "sleep-client",
- "sleep-media-audio",
+ "sleep-i18n",
  "sleep-media-core",
  "sleep-node-editor",
  "sleep-plugin",
@@ -7332,15 +7337,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "sleep-media-audio"
+name = "sleep-i18n"
 version = "0.1.0"
 dependencies = [
- "opus",
- "serde",
- "sleep-graph",
- "sleep-plugin",
- "sleep-plugin-channel",
- "thiserror 2.0.27",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -7378,6 +7378,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "sleep-graph",
+ "sleep-i18n",
  "sleep-ui",
 ]
 
@@ -7389,8 +7390,20 @@ version = "0.1.0"
 name = "sleep-plugin-aec"
 version = "0.1.0"
 dependencies = [
+ "sleep-audio-common",
  "sleep-plugin",
  "sonora",
+]
+
+[[package]]
+name = "sleep-plugin-audio-graph"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sleep-audio-common",
+ "sleep-graph",
+ "sleep-plugin",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -7398,6 +7411,7 @@ name = "sleep-plugin-channel"
 version = "0.1.0"
 dependencies = [
  "opus",
+ "sleep-audio-common",
  "sleep-plugin",
  "tracing",
 ]
@@ -7406,6 +7420,7 @@ dependencies = [
 name = "sleep-plugin-clarity"
 version = "0.1.0"
 dependencies = [
+ "sleep-audio-common",
  "sleep-plugin",
 ]
 
@@ -7417,9 +7432,10 @@ dependencies = [
  "opus",
  "rtrb",
  "rubato",
- "sleep-media-audio",
+ "sleep-audio-common",
  "sleep-media-core",
  "sleep-plugin",
+ "sleep-plugin-audio-graph",
  "sleep-plugin-channel",
  "tracing",
 ]
@@ -7430,6 +7446,7 @@ version = "0.1.0"
 dependencies = [
  "libloading",
  "nnnoiseless",
+ "sleep-audio-common",
  "sleep-plugin",
  "windows 0.62.2",
 ]
@@ -7441,6 +7458,7 @@ dependencies = [
  "libc",
  "libloading",
  "serde_json",
+ "sleep-i18n",
  "sleep-plugin",
 ]
 
@@ -7449,6 +7467,7 @@ name = "sleep-plugin-level"
 version = "0.1.0"
 dependencies = [
  "nnnoiseless",
+ "sleep-audio-common",
  "sleep-plugin",
 ]
 
@@ -7456,6 +7475,7 @@ dependencies = [
 name = "sleep-plugin-meter"
 version = "0.1.0"
 dependencies = [
+ "sleep-audio-common",
  "sleep-plugin",
 ]
 
@@ -7465,6 +7485,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+ "sleep-i18n",
  "sleep-plugin",
  "toml 1.2.3+spec-1.1.0",
  "zip",
@@ -7475,6 +7496,7 @@ name = "sleep-plugin-rnnoise"
 version = "0.1.0"
 dependencies = [
  "nnnoiseless",
+ "sleep-audio-common",
  "sleep-plugin",
 ]
 
@@ -7483,6 +7505,7 @@ name = "sleep-plugin-soundpad"
 version = "0.1.0"
 dependencies = [
  "rubato",
+ "sleep-audio-common",
  "sleep-plugin",
  "symphonia",
 ]
@@ -7516,6 +7539,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "objc2-video-toolbox",
  "openh264",
+ "sleep-audio-common",
  "sleep-plugin",
  "sleep-video-audio",
  "sleep-video-common",
@@ -7529,6 +7553,7 @@ dependencies = [
  "openh264",
  "pinray",
  "pipewire",
+ "sleep-audio-common",
  "sleep-plugin",
  "sleep-video-audio",
  "sleep-video-common",
@@ -7540,6 +7565,7 @@ name = "sleep-plugin-video-windows"
 version = "0.1.0"
 dependencies = [
  "openh264",
+ "sleep-audio-common",
  "sleep-plugin",
  "sleep-video-audio",
  "sleep-video-common",
@@ -7644,6 +7670,7 @@ version = "0.1.0"
 dependencies = [
  "rtrb",
  "rubato",
+ "sleep-audio-common",
  "sleep-plugin",
  "sleep-video-common",
 ]
@@ -7652,6 +7679,7 @@ dependencies = [
 name = "sleep-video-common"
 version = "0.1.0"
 dependencies = [
+ "sleep-audio-common",
  "sleep-plugin",
  "sleep-watch-common",
 ]

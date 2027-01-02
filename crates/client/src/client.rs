@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use sleep_media_audio::graph::Graph;
+use sleep_i18n::{t, tf};
 use sleep_plugin_host::loader;
 use sleep_protocol::{ChannelId, MAX_MESSAGE_CHARS, MessageBody};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -32,10 +32,10 @@ pub struct Client {
 impl Client {
     /// Signs in if the storage has a token, and starts the plugins that are loaded and
     /// allowed by the settings.
-    pub fn start(mut settings: Settings, storage: impl Storage) -> Result<(Self, UnboundedReceiver<Incoming>)> {
-        settings.sound.complete();
+    pub fn start(settings: Settings, storage: impl Storage) -> Result<(Self, UnboundedReceiver<Incoming>)> {
+        sleep_i18n::set_locale(&settings.locale);
         let storage: Arc<dyn Storage> = Arc::new(storage);
-        let (backend, updates) = Backend::start(settings.server.clone(), settings.audible(), storage.clone())?;
+        let (backend, updates) = Backend::start(settings.server.clone(), storage.clone())?;
         let (model, plugins) = Default::default();
         let mut client = Self { model, plugins, settings, typed: None, backend, storage };
         client.sync_plugins();
@@ -92,13 +92,13 @@ impl Client {
     pub fn send_message(&mut self, channel: ChannelId, content: &str) -> Result<(), String> {
         let content = content.trim();
         if content.is_empty() {
-            return Err("Сообщение пустое".into());
+            return Err(t("error.empty_message"));
         }
         if !self.model.reachable {
-            return Err("Нет связи с сервером, сообщение не отправлено".into());
+            return Err(t("error.offline_message"));
         }
         if content.chars().count() > MAX_MESSAGE_CHARS {
-            return Err(format!("Сообщение длиннее {MAX_MESSAGE_CHARS} символов"));
+            return Err(tf("error.message_too_long", &[("max", &MAX_MESSAGE_CHARS)]));
         }
         self.typed = None;
         self.backend.send(Order::SendMessage(channel, MessageBody { content: content.into() }));
@@ -126,14 +126,14 @@ impl Client {
         if self.settings != before {
             self.storage.save_settings(&self.settings);
         }
-        // Even if they are the same: plugins may have brought nodes that are in them.
-        self.backend.send(Order::Sound(Box::new(self.settings.audible())));
         result
     }
 
-    /// The nodes, and the wires between them.
-    pub fn change_sound<T>(&mut self, change: impl FnOnce(&mut Graph) -> T) -> T {
-        self.change(|s| change(&mut s.sound))
+    /// Changes the interface language, saves settings, and applies it immediately.
+    pub fn set_locale(&mut self, locale: &str) {
+        sleep_i18n::set_locale(locale);
+        let active = sleep_i18n::locale();
+        self.change(|s| s.locale = active);
     }
 
     // ---- which plugins run ----

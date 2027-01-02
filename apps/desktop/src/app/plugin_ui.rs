@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ContentMask, DispatchPhase, Div, Entity, FontWeight, HitboxBehavior, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NativeView, PathBuilder, PathPromptOptions, Pixels, Point,
-    SharedString, Stateful, Subscription, Task, Window, canvas, div, fill, img, px, rgba, size,
+    ScrollHandle, SharedString, Stateful, Subscription, Task, Window, canvas, div, fill, img, px, rgba, size,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input as InputField, InputEvent, InputState};
@@ -19,11 +19,12 @@ use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable, Sizable};
 use sleep_client::Seen;
-use sleep_media_audio::Control;
+use sleep_i18n::t;
+use sleep_node_editor::{Card, Change, Kind as EditorKind, Node as EditorNode, NodeEditor, Port, Wire};
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::chosen;
 use sleep_plugin::ui::{
-    self, Align, Color, Image, Input, Look, Picture, Pictures, Pointer, Region, Shape, Side, Style, Surface, View, What,
+    self, Align, Color, Control, GraphChange, GraphPort, GraphWire, Image, Input, Look, Picture, Pictures, Pointer,
+    Region, Shape, Side, Style, Surface, View, What, chosen,
 };
 use sleep_plugin_host::host::{Beside, Parts};
 use sleep_protocol::ChannelId;
@@ -41,14 +42,13 @@ type Cx<'a> = gpui::Context<'a, AppView>;
 pub enum Owner {
     /// The plugin with this folder.
     Plugin(&'static str),
-    /// The settings of the node with this id in the graph.
-    Node(Arc<str>),
 }
 
 /// Elements that keep something between two pictures, by the id the plugin gave them.
 enum Widget {
     Field { state: Entity<InputState>, echo: Echo<String>, _changed: Subscription },
     Slider { state: Entity<SliderState>, echo: Echo<f32>, range: [f32; 3], _changed: Subscription },
+    Graph { scroll: ScrollHandle },
 }
 
 type WidgetId = (Owner, String);
@@ -165,11 +165,6 @@ impl AppView {
                     host.input(id, input);
                 }
             }
-            Owner::Node(node) => {
-                if let Input::Value(value) = input {
-                    self.client.set_value(node, id, value);
-                }
-            }
         }
     }
 
@@ -191,7 +186,6 @@ impl AppView {
             _ => None,
         };
         let seen = Seen {
-            graph: self.nodes.visible,
             topic: self.session.selected,
             page,
             stage: self.center == Center::Content,
@@ -320,7 +314,7 @@ impl AppView {
         let shown = self.client.plugins.host(folder).and_then(|h| h.page(page));
         let body = match shown {
             Some((_, view)) => self.draw(Owner::Plugin(folder), &format!("{folder}-page-{page}"), view, false, cx),
-            None => sleep_ui::empty("", "Загрузка…").into_any_element(),
+            None => sleep_ui::empty("", t("app.loading")).into_any_element(),
         };
         let title = shown.map_or(folder, |(title, _)| title).to_owned();
         div()
@@ -439,6 +433,63 @@ impl AppView {
                     .child(painting(owner, view.id.clone(), *size, shapes.clone(), cx))
                     .into_any_element();
             }
+            What::Graph(graph) => {
+                let scroll = match widget {
+                    Some(Widget::Graph { scroll }) => scroll,
+                    _ => return base.into_any_element(),
+                };
+                let cards: Vec<_> = graph
+                    .cards
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, c)| Card {
+                        node: EditorNode {
+                            id: c.id.clone().into(),
+                            inputs: c.inputs.iter().cloned().map(SharedString::from).collect(),
+                            outputs: c.outputs.iter().cloned().map(SharedString::from).collect(),
+                        },
+                        pinned: c.pinned,
+                        title: c.title.clone().into(),
+                        faded: c.faded,
+                        selected: c.selected,
+                        body: c
+                            .body
+                            .iter()
+                            .enumerate()
+                            .map(|(bi, v)| self.draw(owner.clone(), &format!("{path}.c{ci}.{bi}"), v, true, cx))
+                            .collect(),
+                    })
+                    .collect();
+                let wires = graph.wires.iter().map(|w| {
+                    Wire::new(Port::new(&w.from.node, w.from.number), Port::new(&w.to.node, w.to.number))
+                });
+                let kinds = graph.kinds.iter().map(|k| EditorKind {
+                    id: k.id.clone().into(),
+                    name: k.name.clone().into(),
+                    about: k.about.clone().into(),
+                });
+                let (owner_cb, id_cb) = (owner.clone(), id.clone());
+                let changed = cx.listener(move |this, change: &Change, _, cx| {
+                    let wire = |w: &Wire| GraphWire {
+                        from: GraphPort { node: w.from.node.clone(), number: w.from.number },
+                        to: GraphPort { node: w.to.node.clone(), number: w.to.number },
+                    };
+                    let change = match change {
+                        Change::Connect(w) => GraphChange::Connect(wire(w)),
+                        Change::Disconnect(w) => GraphChange::Disconnect(wire(w)),
+                        Change::Add { kind, into } => {
+                            GraphChange::Add { kind: kind.to_string(), into: into.as_ref().map(wire) }
+                        }
+                        Change::Put { node, into } => GraphChange::Put { node: node.to_string(), into: wire(into) },
+                        Change::Remove(node) => GraphChange::Remove(node.to_string()),
+                        Change::Select(node) => GraphChange::Select(node.to_string()),
+                    };
+                    this.view_input(&owner_cb, &id_cb, Input::Graph(change));
+                    cx.notify();
+                });
+                let editor = NodeEditor::new(inner, scroll, changed).cards(cards).wires(wires).kinds(kinds);
+                return base.child(editor).into_any_element();
+            }
         };
         if view.id.is_none() {
             return element.into_any_element();
@@ -465,12 +516,12 @@ impl AppView {
                     }))
                     .into_any_element();
             }
-            Control::Range { min, max, step, unit } => (min, max, step, unit),
+            Control::Range { min, max, step, unit } => (min, max, step, t(unit)),
             Control::Choice { none, names } => {
-                let mut options = vec![(none.to_owned(), 0.0)];
+                let mut options = vec![(t(none), 0.0)];
                 options.extend(names().into_iter().map(|name| (chosen(&name), name)).map(|(v, name)| (name, v)));
                 if options.iter().all(|(_, v)| *v != value) {
-                    options.push(("Недоступно".into(), value));
+                    options.push((t("app.unavailable"), value));
                 }
                 let buttons = options.into_iter().enumerate().map(|(i, (name, to))| {
                     let (owner, id) = (owner.clone(), id.clone());
@@ -623,6 +674,8 @@ fn widget(known: Option<Widget>, id: &WidgetId, what: &What, window: &mut Window
             });
             Some(Widget::Slider { state, echo: Echo::new(value), range: [min, max, step], _changed: changed })
         }
+        (What::Graph(_), Some(Widget::Graph { scroll })) => Some(Widget::Graph { scroll }),
+        (What::Graph(_), _) => Some(Widget::Graph { scroll: ScrollHandle::new() }),
         _ => None,
     }
 }

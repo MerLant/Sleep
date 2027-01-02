@@ -5,7 +5,8 @@ use std::path::Path;
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use sleep_plugin::sound::SAMPLE_RATE;
+use sleep_plugin::i18n::Catalog;
+use sleep_audio_common::SAMPLE_RATE;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::TrackType;
 use symphonia::core::formats::probe::Hint;
@@ -15,8 +16,8 @@ use symphonia::core::io::MediaSourceStream;
 pub const TYPES: &[&str] = &["mp3", "wav", "ogg", "flac", "m4a", "aac"];
 const MAX_SECONDS: usize = 60;
 
-pub fn load(path: &Path) -> Result<Vec<f32>, String> {
-    let unreadable = |e: Error| format!("не удалось прочитать звук: {e}");
+pub fn load(path: &Path, catalog: &Catalog) -> Result<Vec<f32>, String> {
+    let unreadable = |e: Error| catalog.tf("node.soundpad.unreadable", &[("error", &e)]);
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
@@ -26,9 +27,15 @@ pub fn load(path: &Path) -> Result<Vec<f32>, String> {
     let mut format = symphonia::default::get_probe()
         .probe(&hint, stream, Default::default(), Default::default())
         .map_err(unreadable)?;
-    let track = format.default_track(TrackType::Audio).ok_or("в файле нет звука")?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| catalog.t("node.soundpad.no_audio"))?;
     let track_id = track.id;
-    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or("неизвестный формат звука")?;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| catalog.t("node.soundpad.unknown_format"))?;
     let mut decoder =
         symphonia::default::get_codecs().make_audio_decoder(params, &Default::default()).map_err(unreadable)?;
 
@@ -54,15 +61,15 @@ pub fn load(path: &Path) -> Result<Vec<f32>, String> {
         if rate == 0 {
             rate = this_rate;
         } else if rate != this_rate {
-            return Err("частота звука меняется посреди файла".into());
+            return Err(catalog.t("node.soundpad.rate_changed").into());
         }
         decoded.copy_to_vec_interleaved::<f32>(&mut interleaved);
         mono.extend(interleaved.chunks_exact(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
         if mono.len() > MAX_SECONDS * rate as usize {
-            return Err(format!("звук длиннее {MAX_SECONDS} секунд"));
+            return Err(catalog.tf("node.soundpad.too_long", &[("seconds", &MAX_SECONDS)]));
         }
     }
-    if mono.is_empty() { Err("в файле нет звука".into()) } else { resample(mono, rate) }
+    if mono.is_empty() { Err(catalog.t("node.soundpad.no_audio").into()) } else { resample(mono, rate) }
 }
 
 fn resample(mono: Vec<f32>, rate: u32) -> Result<Vec<f32>, String> {

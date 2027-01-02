@@ -1,18 +1,12 @@
-//! The client knows no codec: it only calls the same one by three names, that of plugins, that
-//! of the server and that of WebRTC.
+//! The client knows no codec: it only translates between the plugin, protocol, and WebRTC names.
 
 use sleep_media_core::Codec as Rtc;
 use sleep_plugin::stream::Codec as Plugin;
 use sleep_protocol::Codec as Wire;
 
-pub fn audio(codec: sleep_plugin::sound::Codec) -> Wire {
-    match codec {
-        sleep_plugin::sound::Codec::Opus => Wire::Opus,
-    }
-}
-
 pub fn of_plugin(codec: Plugin) -> Wire {
     match codec {
+        Plugin::Opus => Wire::Opus,
         Plugin::H264 => Wire::H264,
         Plugin::H265 => Wire::H265,
         Plugin::H266 => Wire::H266,
@@ -34,15 +28,14 @@ pub fn for_rtc(codec: Wire) -> Rtc {
     }
 }
 
-/// `None` if it is no picture.
-pub fn for_plugin(codec: Wire) -> Option<Plugin> {
-    Some(match codec {
-        Wire::Opus => return None,
+pub fn for_plugin(codec: Wire) -> Plugin {
+    match codec {
+        Wire::Opus => Plugin::Opus,
         Wire::H264 => Plugin::H264,
         Wire::H265 => Plugin::H265,
         Wire::H266 => Plugin::H266,
         Wire::Vp8 => Plugin::Vp8,
         Wire::Vp9 => Plugin::Vp9,
         Wire::Av1 => Plugin::Av1,
-    })
+    }
 }

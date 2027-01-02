@@ -20,7 +20,7 @@ use pw::spa;
 use pw::spa::utils::dict::DictRef;
 use pw::stream::{StreamFlags, StreamRc};
 use pw::types::ObjectType;
-use sleep_plugin::sound::SAMPLE_RATE;
+use sleep_audio_common::SAMPLE_RATE;
 use sleep_video_audio::Sink;
 use sleep_video_common::programs::{App, Listen};
 
@@ -179,7 +179,7 @@ pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Send>, String> {
         }
     });
     let capture = Capture { stop, thread: Some(thread.map_err(|e| e.to_string())?) };
-    started.recv().map_err(|_| "паника в плагине".to_owned())??;
+    started.recv().map_err(|_| "plugin panicked".to_owned())??;
     Ok(Box::new(capture))
 }
 
@@ -244,7 +244,7 @@ fn run(listen: Listen, sink: &Sink, stopped: pw::channel::Receiver<Stop>, ready:
         .register()
         .map_err(text)?;
     let format = format()?;
-    let mut params = [spa::pod::Pod::from_bytes(&format).ok_or("PipeWire: формат звука")?];
+    let mut params = [spa::pod::Pod::from_bytes(&format).ok_or("PipeWire: audio format")?];
     // Without `RT_PROCESS`: the client encodes the samples right in the callback.
     stream.connect(spa::utils::Direction::Input, None, StreamFlags::MAP_BUFFERS, &mut params).map_err(text)?;
 

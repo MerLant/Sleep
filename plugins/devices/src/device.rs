@@ -11,7 +11,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Stream};
 use rtrb::{Producer, RingBuffer};
 use rubato::FixedAsync;
-use sleep_plugin::sound::{SAMPLE_RATE, chosen};
+use sleep_audio_common::{SAMPLE_RATE, chosen};
 
 use crate::channels::{Downmix, spread};
 
@@ -26,7 +26,7 @@ pub fn names() -> [Vec<String>; 2] {
 /// The [chosen] one, or that of the system.
 fn pick(choice: f32, mut all: impl Iterator<Item = Device>, default: Option<Device>) -> Result<Device, Error> {
     let found = if choice == 0.0 { default } else { all.find(|d| chosen(&d.to_string()) == choice) };
-    Ok(found.ok_or("устройство не подключено")?)
+    Ok(found.ok_or("device is not connected")?)
 }
 
 /// Our end of open speakers.

@@ -18,5 +18,6 @@ about = "Убирает звук динамиков из микрофона"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true
 sonora.workspace = true

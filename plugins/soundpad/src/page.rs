@@ -3,9 +3,12 @@
 
 use std::path::PathBuf;
 
+use sleep_audio_common::GraphClient;
+use sleep_plugin::ext::Provided;
+use sleep_plugin::i18n::Catalog;
 use sleep_plugin::state::State;
 use sleep_plugin::ui::{
-    Align, Color, Input, Look, Part, Region, View, button, column, icon_button, note, param, row, text, wrap,
+    Align, Color, Input, Look, Part, Region, View, button, column, icon_button, note, param_with, row, text, wrap,
 };
 use sleep_plugin::{Client, Plugin};
 
@@ -18,6 +21,8 @@ const SQUARE: &str = include_str!("../assets/icons/square.svg");
 
 pub struct Page {
     client: Client,
+    graph: GraphClient,
+    _offered: Provided,
     folder: PathBuf,
     files: Vec<String>,
     /// First click on a sound's bin; the second one deletes.
@@ -25,49 +30,58 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn new(client: Client) -> Self {
+    pub fn new(client: Client, offered: Provided) -> Self {
         let folder = client.data().to_owned();
-        Self { client, folder, files: vec![], removing: None }
+        let graph = GraphClient::connect(&client);
+        Self { client, graph, _offered: offered, folder, files: vec![], removing: None }
     }
 
-    fn sound(&self, file: &str, playable: bool) -> View {
+    fn sound(&self, file: &str, playable: bool, catalog: &Catalog) -> View {
         let label = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
         let sure = self.removing.as_deref() == Some(file);
-        let bin = icon_button(format!("remove:{file}"), "trash", if sure { "Точно удалить?" } else { "Удалить" })
-            .small()
-            .look(if sure { Look::Danger } else { Look::Plain });
+        let bin = icon_button(
+            format!("remove:{file}"),
+            "trash",
+            if sure { catalog.t("node.soundpad.delete_confirm") } else { catalog.t("node.soundpad.delete") },
+        )
+        .small()
+        .look(if sure { Look::Danger } else { Look::Plain });
         row([button(format!("play:{file}"), label).enabled(playable), bin]).gap(4.0)
     }
 
     fn page(&self, state: &State) -> View {
-        let node = state.node(ID);
+        let catalog = &state.catalog;
+        let node = self.graph.node(ID);
         let hint = if state.room.is_none() || !state.connected {
-            Some("Зайдите в голосовой канал, чтобы включать звуки")
-        } else if node.is_none_or(|n| !n.on) {
-            Some("Подключите узел «Саундпад» в настройках звука")
+            Some(catalog.t("node.soundpad.join_voice"))
+        } else if node.as_ref().is_none_or(|n| !n.on) {
+            Some(catalog.t("node.soundpad.connect_node"))
         } else {
             None
         };
         let playable = hint.is_none();
         let sounds = if self.files.is_empty() {
-            let types = note(format!("Подходят {}", clip::TYPES.join(", ")));
-            column([text("Файлов пока нет").text_size(18.0), types]).align(Align::Center).justify(Align::Center)
+            let types = note(catalog.tf("node.soundpad.supported", &[("types", &clip::TYPES.join(", "))]));
+            column([text(catalog.t("node.soundpad.empty")).text_size(18.0), types])
+                .align(Align::Center)
+                .justify(Align::Center)
         } else {
-            wrap(self.files.iter().map(|f| self.sound(f, playable))).gap(12.0).padding(20.0).scroll()
+            wrap(self.files.iter().map(|f| self.sound(f, playable, catalog))).gap(12.0).padding(20.0).scroll()
         };
-        let value = |id| node.and_then(|n| n.values.get(id)).copied().unwrap_or_default();
+        let value = |id| node.as_ref().and_then(|n| n.values.get(id)).copied().unwrap_or_default();
         let actions = row([
-            button("add", "Добавить файлы").with_icon("plus"),
-            button("stop", "Остановить всё").with_icon(SQUARE).enabled(playable),
+            button("add", catalog.t("node.soundpad.add_files")).with_icon("plus"),
+            button("stop", catalog.t("node.soundpad.stop_all")).with_icon(SQUARE).enabled(playable),
         ]);
-        let below = PARAMS.iter().map(|p| param(p, value(p.id))).chain([actions]);
+        let below = PARAMS.iter().map(|p| param_with(p, value(p.id), catalog)).chain([actions]);
         let hint = hint.map(|h| note(h).color(Color::Moon).paddings(20.0, 8.0));
         let line = row([]).height(1.0).background(Color::Line);
         column(hint.into_iter().chain([sounds.grow(), line, column(below).gap(12.0).padding(16.0)])).gap(0.0).grow()
     }
 
     fn play(&self, file: &str) {
-        match clip::load(&self.folder.join(file)) {
+        let catalog = self.client.state().catalog.clone();
+        match clip::load(&self.folder.join(file), &catalog) {
             Ok(clip) => tell(&Message::Play(clip.into())),
             // Put into the folder by hand, or damaged since.
             Err(e) => self.client.ui().notify(format!("{file}: {e}")),
@@ -75,10 +89,11 @@ impl Page {
     }
 
     fn add(&mut self, new: &[PathBuf]) {
+        let catalog = self.client.state().catalog.clone();
         // One bad file must not hold up the others.
         let failed = new.iter().filter_map(|file| {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
-            files::add(&self.folder, file).err().map(|e| format!("{name}: {e}"))
+            files::add(&self.folder, file, &catalog).err().map(|e| format!("{name}: {e}"))
         });
         let failed: Vec<_> = failed.collect();
         if !failed.is_empty() {
@@ -102,8 +117,9 @@ impl Plugin for Page {
     fn view(&mut self) -> Vec<Part> {
         let state = self.client.state();
         let open = state.page.as_deref() == Some(PAGE);
-        let switch = icon_button("open", MUSIC, "Саундпад").chosen(open);
-        vec![Part::page(PAGE, "Саундпад", self.page(&state)), Part::after(Region::Switches, switch)]
+        let title = state.t("node.soundpad.name");
+        let switch = icon_button("open", MUSIC, title).chosen(open);
+        vec![Part::page(PAGE, title, self.page(&state)), Part::after(Region::Switches, switch)]
     }
 
     fn input(&mut self, id: &str, input: Input) {
@@ -117,9 +133,12 @@ impl Plugin for Page {
             (("play", file), _) => self.play(file),
             (("remove", file), _) => self.remove(file),
             (("add", _), Input::Files(new)) => self.add(&new),
-            (("add", _), _) => self.client.ui().choose_files("add", "Добавить"),
+            (("add", _), _) => {
+                let prompt = self.client.state().t("node.soundpad.add").to_owned();
+                self.client.ui().choose_files("add", prompt);
+            }
             (("stop", _), _) => tell(&Message::Stop),
-            ((param, _), Input::Value(value)) => self.client.sound().configure(ID, param, value),
+            ((param, _), Input::Value(value)) => self.graph.configure(ID, param, value),
             _ => {}
         }
     }

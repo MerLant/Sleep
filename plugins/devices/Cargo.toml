@@ -21,12 +21,13 @@ crate-type = ["cdylib", "rlib"]
 cpal.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 # The example sends a tone through a whole call.
 opus.workspace = true
-sleep-media-audio.workspace = true
+sleep-plugin-audio-graph.workspace = true
 sleep-media-core.workspace = true
 sleep-plugin-channel.workspace = true

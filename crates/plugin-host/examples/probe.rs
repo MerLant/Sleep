@@ -9,7 +9,6 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{self, Block, CHUNK, Source};
 use sleep_plugin::state::State;
 use sleep_plugin::stream::{Action, Feed, Media};
 use sleep_plugin::ui::{self, Input};
@@ -68,13 +67,6 @@ fn choose(plugin: &mut dyn Plugin, wanted: &str, programs: &[String]) -> Result<
     Ok(())
 }
 
-fn describe(samples: &[f32], side: usize) -> String {
-    let samples: Vec<f32> = samples.iter().skip(side).step_by(2).copied().collect();
-    let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
-    let waves = samples.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-    format!("{:.1} dB, {} Hz", 10.0 * power.max(1e-12).log10(), waves * 48_000 / samples.len().max(1))
-}
-
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let folder = args.first().ok_or("usage: probe <plugin folder> [title] [seconds] [kbit/s] [program[=volume]]...")?;
@@ -89,11 +81,6 @@ fn main() -> Result<(), String> {
     let library = loader::load(Path::new(folder))?;
     let client = Client::new(listener.events(), library.directory.clone(), data);
     let mut plugin = (library.exports.open)(client.clone())?;
-    // The sound of programs, if the plugin has that.
-    let mut node = match actions.try_recv() {
-        Ok(Any::Sound(sound::Action::Offer([kind]))) => Some((kind.create)(&library.directory, Source::Microphone)?),
-        _ => None,
-    };
     let state = State { room: Some(ROOM), connected: true, ..State::default() };
     client.set_state(Arc::new(state.clone()));
     plugin.input("open", Input::Click);
@@ -104,20 +91,20 @@ fn main() -> Result<(), String> {
     let start = Instant::now();
     let feed: Feed = loop {
         match actions.recv_timeout(Duration::from_secs(30)).map_err(|_| "nothing is shown")? {
-            Any::Stream(Action::Start { room: ROOM, feed, .. }) => break feed,
+            Any::Stream(Action::Publish { spec, feed }) if spec.room == ROOM => break feed,
             Any::Ui(ui::Action::Notify(text)) => return Err(text),
             _ => {}
         }
     };
     println!("started in {:?}", start.elapsed());
     let (tx, got) = mpsc::channel();
-    feed.set_bitrate(bitrate);
+    feed.set_uplink(Some(bitrate.into()));
     feed.attach(move |media| match media {
-        Media::Needs(needs) => println!("{needs:?}"),
-        Media::Picture { data, .. } => drop(tx.send(data.len())),
+        Media::DesiredBitrate(bps) => println!("desired {bps} bit/s"),
+        Media::Packet { data, .. } => drop(tx.send(data.len())),
     });
     let (start, busy) = (Instant::now(), cpu());
-    let (mut packets, mut bytes, mut heard) = (0u64, 0, vec![]);
+    let (mut packets, mut bytes) = (0u64, 0);
     while start.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(Duration::from_millis(2));
         got.try_iter().for_each(|size| (packets, bytes) = (packets + 1, bytes + size));
@@ -128,12 +115,6 @@ fn main() -> Result<(), String> {
                 _ => {}
             }
         }
-        let Some(node) = &mut node else { continue };
-        while (heard.len() as u128) < start.elapsed().as_millis() * 96 {
-            let mut outputs = [[0.0; CHUNK]; 2];
-            node.process(&mut Block::new(&[], &mut outputs))?;
-            heard.extend((0..CHUNK).flat_map(|i| outputs.map(|side| side[i])));
-        }
     }
     let time = start.elapsed().as_secs_f64();
     println!(
@@ -141,12 +122,6 @@ fn main() -> Result<(), String> {
         packets as f64 / time,
         (cpu() - busy).as_secs_f64() / time * 100.0,
         bytes as f64 * 8.0 / 1000.0 / time
-    );
-    println!(
-        "sound: {:.1} s; left {}; right {}",
-        heard.len() as f64 / 96_000.0,
-        describe(&heard, 0),
-        describe(&heard, 1)
     );
     Ok(())
 }

@@ -3,7 +3,7 @@
 use std::f32::consts::TAU;
 
 use rubato::FixedAsync;
-use sleep_plugin::sound::{CHUNK, Control, MAX_PORTS, chosen};
+use sleep_audio_common::{CHUNK, Control, MAX_PORTS, chosen};
 use sleep_plugin_devices::NODES;
 use sleep_plugin_devices::flow::{Flow, fade};
 

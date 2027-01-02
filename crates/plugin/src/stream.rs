@@ -1,29 +1,19 @@
-//! Pictures that the user sends to the room, and those of the others. Sound is up to
-//! [nodes](crate::sound), as is who hears it; what is meant for those who watch comes along with
-//! any picture of the same person.
+//! Media tracks (audio or video) that plugins send to the room and receive from others.
 //!
-//! The client only carries them. What is shown, and how it is captured and encoded, is
-//! the plugin's own business: the client takes a finished stream, and says how many bits there
-//! are for it. So is whom the user watches, and how that is decoded and drawn: the client hands
-//! over what has arrived.
-//!
-//! There may be several at once, both to and from the room, and the client does not know what
-//! they are. If that matters, plugins tell each other in the [note](crate::state::Stream::note).
-//!
-//! The [codec](Codec) is up to the plugin that sends the picture. Whoever gets it can see that [beforehand](crate::state::Stream), and should
-//! leave alone what it cannot decode: nobody converts anything.
+//! The client is a plain WebRTC transport: it carries encoded packets and raw network
+//! signals (uplink estimate, viewer limit, keyframe requests, pause state) without knowing
+//! what the tracks contain.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::{Client, events::Events};
 
-/// Of a picture. Whatever it is, one picture is sent at a time, in the order in which they are
-/// shown, every keyframe can be decoded without anything from before, and the colors follow the
-/// BT.601 matrix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Codec of a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Codec {
+    Opus,
     /// Annex B, parameter sets in front of every keyframe. Up to the constrained high profile,
     /// with one reference picture, so that every decoder can take it.
     H264,
@@ -37,61 +27,77 @@ pub enum Codec {
     Av1,
 }
 
+impl Codec {
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::H264 | Self::H265 | Self::H266 | Self::Vp8 | Self::Vp9 | Self::Av1)
+    }
+}
+
+/// Description of a track a plugin publishes to a voice room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publish {
+    pub room: i64,
+    /// Track name. If empty, the client assigns a unique numeric name.
+    pub name: String,
+    pub codec: Codec,
+    /// Only forwarded to participants who subscribe to it. Video must be `true`.
+    pub on_request: bool,
+    /// Opaque group tag shared by accompanying tracks of the same sender.
+    pub group: Option<String>,
+    /// Opaque label forwarded to other participants.
+    pub note: String,
+    /// If set, the UI asks for confirmation with this message before switching rooms.
+    pub confirm_leave: Option<String>,
+}
+
 /// What a plugin can ask for: see [`Client::stream`].
 pub struct Stream<'a>(pub(crate) &'a Client);
 
 pub enum Action {
-    /// Something is to be shown in the room with this id.
-    Start { room: i64, codec: Codec, note: String, audio: Option<&'static str>, feed: Feed },
-    /// The plugin has ended the stream with this [id](Feed::id).
+    /// Publish a track to a room.
+    Publish { spec: Publish, feed: Feed },
+    /// End the published track with this [id](Feed::id).
     End(u64),
-    /// This stream of this user is wanted.
-    Receive { user: i64, stream: u64, sink: Sink },
-    /// The stream with this [id](Sink::id) is not wanted any more.
+    /// Receive this track of this user.
+    Receive { user: i64, track: String, sink: Sink },
+    /// Stop receiving the track with this [id](Sink::id).
     Leave(u64),
+    /// Update the speaker indicator for `user` (`None` = local user).
+    Speaking { user: Option<i64>, speaking: bool },
 }
 
 impl Stream<'_> {
-    /// Shows something to the others in this room, until the result and all its clones are
-    /// dropped. Call it when there is something to see: the others are told at once.
-    ///
-    /// The client hands the `note` to the plugins of the others as it is. All pictures that go
-    /// out at once share the connection equally.
-    ///
-    /// The client may end it as well, or not begin at all: if the user is not in that room,
-    /// there are too many already, or the note is longer than 1024 bytes. See [`Outgoing::is_over`].
-    pub fn start(&self, room: i64, codec: Codec, note: impl Into<String>) -> Outgoing {
-        self.with_audio(room, codec, note.into(), None)
-    }
-
-    /// Associate a picture with the plugin's own sound source, by kind id.
-    pub fn with_audio(&self, room: i64, codec: Codec, note: String, audio: Option<&'static str>) -> Outgoing {
+    /// Publishes an audio or video track to `spec.room` until the returned handle and all its
+    /// clones are dropped.
+    pub fn publish(&self, spec: Publish) -> Outgoing {
         let line = Arc::new(Line {
             id: next(),
-            bitrate: AtomicU32::new(FIRST_BITRATE),
+            uplink: AtomicU64::new(0),
+            viewer_limit: AtomicU64::new(0),
             keyframe: AtomicBool::new(false),
             over: AtomicBool::new(false),
             end: Mutex::default(),
         });
-        self.0.send_stream(Action::Start { room, codec, note, audio, feed: Feed(line.clone()) });
+        self.0.send_stream(Action::Publish { spec, feed: Feed(line.clone()) });
         Outgoing(Arc::new(Sending { line, client: self.0.clone() }))
     }
 
-    /// Gets one of the [streams](crate::state::Voice::streams) of a person in the user's room,
-    /// until the result is dropped. Whoever asks for the same one later, also another plugin,
-    /// ends it. So does the client when one of the two leaves or the person stops, or at once if
-    /// there is nothing to get.
+    /// Receives one of the [tracks](crate::state::Voice::tracks) of a person in the user's room,
+    /// until the result is dropped.
     ///
-    /// If the connection is too slow for all that is received, the pictures of the one that was
-    /// asked for last are paused first.
-    ///
-    /// `get` runs on threads of the client's and must not block. It begins with a keyframe.
-    pub fn receive(&self, user: i64, stream: u64, mut get: impl FnMut(Received) + Send + 'static) -> Incoming {
+    /// `get` runs on threads of the client's and must not block. Video tracks begin with a
+    /// keyframe.
+    pub fn receive(
+        &self,
+        user: i64,
+        track: impl Into<String>,
+        mut get: impl FnMut(Received) + Send + 'static,
+    ) -> Incoming {
         let pipe = Arc::new_cyclic(|own: &Weak<Pipe>| {
             let (own, client) = (own.clone(), self.0.clone());
             let id = next();
             let mut works = true;
-            // This is compiled into the plugin, and only there its panics can be caught.
+            // Compiled into the plugin, and only there its panics can be caught.
             let get = move |received| {
                 if works && catch_unwind(AssertUnwindSafe(|| get(received))).is_err() {
                     works = false;
@@ -104,8 +110,13 @@ impl Stream<'_> {
             };
             Pipe { id, over: AtomicBool::new(false), get: Events::new(Some(Box::new(get))), answer: Events::new(None) }
         });
-        self.0.send_stream(Action::Receive { user, stream, sink: Sink(pipe.clone()) });
+        self.0.send_stream(Action::Receive { user, track: track.into(), sink: Sink(pipe.clone()) });
         Incoming { pipe, client: self.0.clone() }
+    }
+
+    /// Reports whether `user` (`None` = local user) is currently speaking.
+    pub fn set_speaking(&self, user: Option<i64>, speaking: bool) {
+        self.0.send_stream(Action::Speaking { user, speaking });
     }
 }
 
@@ -117,32 +128,21 @@ fn next() -> u64 {
 
 // ---- to the room ----
 
-/// Bits per second for the picture until the network has been measured.
-pub const FIRST_BITRATE: u32 = 2_000_000;
-
-/// Bits per second for the picture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Needs {
-    /// More would not make it better.
-    pub most: u32,
-    /// Slow viewers do not bring it below that; they get no picture then.
-    pub least: u32,
-}
-
 /// What goes through an [`Outgoing`].
 #[derive(Debug, PartialEq)]
 pub enum Media<'a> {
-    Needs(Needs),
-    /// As [`Codec`] says; the time is on a 90 kHz clock.
-    Picture {
-        time: u64,
-        data: &'a [u8],
-    },
+    /// Desired bitrate for bandwidth estimation probing, in bits per second.
+    DesiredBitrate(u64),
+    /// Encoded frame (48 kHz clock for audio, 90 kHz clock for video).
+    Packet { time: u64, data: &'a [u8] },
 }
 
 struct Line {
     id: u64,
-    bitrate: AtomicU32,
+    /// Raw uplink BWE estimate in bps; 0 = unknown.
+    uplink: AtomicU64,
+    /// Raw REMB limit from the slowest viewer in bps; 0 = unknown / unlimited.
+    viewer_limit: AtomicU64,
     keyframe: AtomicBool,
     over: AtomicBool,
     end: Mutex<End>,
@@ -150,10 +150,9 @@ struct Line {
 
 type Take = Box<dyn FnMut(Media<'_>) + Send>;
 
-/// Where the stream comes out.
 #[derive(Default)]
 struct End {
-    needs: Needs,
+    desired: u64,
     take: Option<Take>,
 }
 
@@ -169,7 +168,7 @@ impl Line {
     }
 }
 
-/// The plugin's end of a stream, for any thread. Clones are the same stream.
+/// The plugin's end of a published track, for any thread. Clones are the same track.
 #[derive(Clone)]
 pub struct Outgoing(Arc<Sending>);
 
@@ -185,64 +184,69 @@ impl Drop for Sending {
 }
 
 impl Outgoing {
-    /// To be called before the first picture, and whenever it changes.
-    pub fn needs(&self, needs: Needs) {
+    /// Tells the WebRTC BWE how many bits per second this track would like to reach.
+    pub fn set_desired_bitrate(&self, bps: u64) {
         let mut end = self.0.line.end();
-        end.needs = needs;
+        end.desired = bps;
         if let Some(take) = &mut end.take {
-            take(Media::Needs(needs));
+            take(Media::DesiredBitrate(bps));
         }
     }
 
-    /// Sends one picture, encoded as [`Codec`] says. The time is on a 90 kHz clock
-    /// that never goes back.
-    ///
-    /// While the picture stands still, send nothing, or a few that make it sharper.
-    pub fn picture(&self, time: u64, data: &[u8]) {
+    /// Sends one encoded packet (48 kHz clock for audio, 90 kHz clock for video).
+    pub fn send(&self, time: u64, data: &[u8]) {
         if !data.is_empty() {
-            self.0.line.send(Media::Picture { time, data });
+            self.0.line.send(Media::Packet { time, data });
         }
     }
 
-    /// Bits per second there are for the picture now. Changes often; use less if the
-    /// picture does not need as much.
-    pub fn bitrate(&self) -> u32 {
-        self.0.line.bitrate.load(Relaxed)
+    /// Raw estimated uplink capacity in bits per second, once known.
+    pub fn uplink_bps(&self) -> Option<u64> {
+        let v = self.0.line.uplink.load(Relaxed);
+        (v > 0).then_some(v)
     }
 
-    /// Whether somebody has begun to watch or lost a packet since this was last called.
-    /// Send a keyframe soon then, even if the picture stands still.
+    /// Raw bitrate limit reported by the slowest viewer (REMB), in bits per second.
+    pub fn viewer_limit_bps(&self) -> Option<u64> {
+        let v = self.0.line.viewer_limit.load(Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    /// Whether a receiver needs a keyframe since this was last called.
     pub fn wants_keyframe(&self) -> bool {
         self.0.line.keyframe.swap(false, Relaxed)
     }
 
-    /// Whether the client has ended it. It never begins again.
+    /// Whether the client has ended this track. It never begins again.
     pub fn is_over(&self) -> bool {
         self.0.line.over.load(Relaxed)
     }
 }
 
-/// The client's end of a stream. Dropping it waits for a call that is being made, and
-/// ends the stream.
+/// The client's end of a published track. Dropping it ends the track.
 pub struct Feed(Arc<Line>);
 
 impl Feed {
-    /// Different for every stream of a plugin.
     pub fn id(&self) -> u64 {
         self.0.id
     }
 
-    /// From now on, `take` gets what is sent, on the plugin's threads. The [needs](Needs)
-    /// come first.
+    /// From now on, `take` gets what is sent, on the plugin's threads.
     pub fn attach(&self, mut take: impl FnMut(Media<'_>) + Send + 'static) {
         let mut end = self.0.end();
-        take(Media::Needs(end.needs));
+        if end.desired > 0 {
+            take(Media::DesiredBitrate(end.desired));
+        }
         end.take = Some(Box::new(take));
         self.request_keyframe();
     }
 
-    pub fn set_bitrate(&self, bitrate: u32) {
-        self.0.bitrate.store(bitrate, Relaxed);
+    pub fn set_uplink(&self, bps: Option<u64>) {
+        self.0.uplink.store(bps.unwrap_or(0), Relaxed);
+    }
+
+    pub fn set_viewer_limit(&self, bps: Option<u64>) {
+        self.0.viewer_limit.store(bps.unwrap_or(0), Relaxed);
     }
 
     pub fn request_keyframe(&self) {
@@ -263,17 +267,17 @@ impl Drop for Feed {
 /// What comes out of an [`Incoming`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Received {
-    Picture(Picture),
-    /// Our connection is too slow for the picture, or fast enough again.
+    Packet(Packet),
+    /// Our connection is too slow for this track, or fast enough again.
     Paused(bool),
     /// The last one: the client has ended it, or never begun.
     Ended,
 }
 
-/// As [`Codec`] says.
+/// An encoded audio or video packet.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Picture {
-    /// On a 90 kHz clock, which may start anew.
+pub struct Packet {
+    /// On the track's media clock (48 kHz audio, 90 kHz video).
     pub time: u64,
     pub data: Arc<[u8]>,
     pub keyframe: bool,
@@ -289,21 +293,18 @@ struct Pipe {
     answer: Events<()>,
 }
 
-/// The plugin's end of somebody's stream, for any thread. Dropping it ends it, and waits for
-/// a call that is being made.
+/// The plugin's end of somebody's track, for any thread. Dropping it ends it.
 pub struct Incoming {
     pipe: Arc<Pipe>,
     client: Client,
 }
 
 impl Incoming {
-    /// Different for every stream that is received.
     pub fn id(&self) -> u64 {
         self.pipe.id
     }
 
-    /// Asks the sender for a keyframe, after which the picture can be decoded again. Not too
-    /// often: everybody who watches gets it.
+    /// Asks the sender for a keyframe.
     pub fn request_keyframe(&self) {
         self.pipe.answer.send(());
     }
@@ -321,7 +322,7 @@ impl Drop for Incoming {
     }
 }
 
-/// The client's end of somebody's stream. Dropping it ends the stream.
+/// The client's end of somebody's track. Dropping it ends the track.
 pub struct Sink(Arc<Pipe>);
 
 impl Sink {
@@ -329,7 +330,7 @@ impl Sink {
         self.0.id
     }
 
-    /// From now on, `answer` is called whenever the plugin wants a keyframe, on its threads.
+    /// From now on, `answer` is called whenever the plugin wants a keyframe.
     pub fn attach(&self, mut answer: impl FnMut() + Send + 'static) {
         self.0.answer.replace(Some(Box::new(move |()| answer())));
     }

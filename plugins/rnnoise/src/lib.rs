@@ -1,17 +1,17 @@
-use sleep_plugin::sound::{Block, Kind, Node};
+use sleep_audio_common::{Block, Kind, Node};
 pub mod speech;
 use speech::RnNoise;
 
-sleep_plugin::export!(nodes = NODES);
+sleep_audio_common::export_nodes!(NODES);
 pub const NODES: &[Kind] = &[
     Kind {
-        name: "RNNoise",
-        about: "Лёгкое подавление шума, задержка 10 мс",
+        name: "node.rnnoise.name",
+        about: "node.rnnoise.about",
         ..Kind::mono("rn_noise", |_, _| Ok(Box::new(RnNoise::default())))
     },
     Kind {
-        name: "Только речь",
-        about: "Пропускает исходный звук во время речи и 300 мс после неё",
+        name: "node.only_speech.name",
+        about: "node.only_speech.about",
         ..Kind::mono("only_speech", |_, _| Ok(Box::new(Gate::default())))
     },
 ];

@@ -2,20 +2,16 @@
 //! [`Order`]s, and the program passes what comes back through the client; neither side ever
 //! waits.
 
-use sleep_plugin::{
-    events::Events,
-    sound::{Packet, Work},
-};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::{AudioEngine, AudioEvent, Health, Settings};
+use sleep_i18n::{t, tf};
 use sleep_media_core::PeerEvent;
 use sleep_plugin::stream::{Feed, Sink};
 use sleep_plugin::ui;
@@ -81,15 +77,9 @@ pub(crate) enum Order {
     },
     /// All that the server sends us of what is on request.
     Subscribe(Vec<Track>),
-    Sound(Box<Settings>),
-    /// Keep the audio engine running even outside a room (e.g. while sound settings are open).
-    KeepAudio(bool),
-    /// A plugin wants to know what the nodes do.
-    Watch(Events<Work>),
-    /// A plugin plays encoded packets locally through the incoming pipeline.
-    Play {
-        note: String,
-        packets: mpsc::Receiver<Packet>,
+    Speaking {
+        user: UserId,
+        speaking: bool,
     },
 }
 
@@ -117,8 +107,6 @@ pub enum Update {
     PluginUi(&'static str, ui::Action),
     Invite(String),
     Notice(String),
-    /// How the nodes are that run.
-    Nodes(BTreeMap<Arc<str>, Health>),
 }
 
 /// Something has happened. [`Client::update`](crate::Client::update) makes an [`Update`] of
@@ -169,17 +157,13 @@ pub(crate) struct Backend {
 
 impl Backend {
     /// Signs in to this server if the storage has a token for it.
-    pub fn start(
-        server: String,
-        sound: Settings,
-        storage: Arc<dyn Storage>,
-    ) -> Result<(Self, UnboundedReceiver<Incoming>)> {
+    pub fn start(server: String, storage: Arc<dyn Storage>) -> Result<(Self, UnboundedReceiver<Incoming>)> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (orders, inbox) = unbounded_channel();
         let (updates, update_rx) = unbounded_channel();
         let shared = updates.clone();
         std::thread::Builder::new().name("backend".into()).spawn(move || {
-            runtime.block_on(Actor::new(sound, storage, shared).run(server, inbox));
+            runtime.block_on(Actor::new(storage, shared).run(server, inbox));
         })?;
         Ok((Self { orders, updates }, update_rx))
     }
@@ -235,14 +219,17 @@ impl Api {
         }
         let response = request.send().await.map_err(|e| {
             warn!("request failed: {e}");
-            CallError::Other(anyhow!("Сервер недоступен"))
+            CallError::Other(anyhow!(t("error.server_unreachable")))
         })?;
         if response.status() == StatusCode::UNAUTHORIZED && !self.token.is_empty() {
             return Err(CallError::Unauthorized);
         }
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.json::<ApiError>().await.map_or_else(|_| status.to_string(), |e| e.error);
+            let text = response
+                .json::<ApiError>()
+                .await
+                .map_or_else(|_| status.to_string(), |e| server_error(e.code, e.error));
             return Err(CallError::Other(anyhow!(text)));
         }
         Ok(response)
@@ -260,6 +247,36 @@ impl Api {
 }
 
 const NO_BODY: Option<&()> = None;
+
+fn server_error(code: Option<ErrorCode>, fallback: String) -> String {
+    match code {
+        Some(ErrorCode::Forbidden) => t("error.forbidden"),
+        Some(ErrorCode::Internal) => t("error.internal"),
+        Some(ErrorCode::NotFound) => t("error.not_found"),
+        Some(ErrorCode::UsernameTaken) => t("error.username_taken"),
+        Some(ErrorCode::InviteRequired) => t("error.invite_required"),
+        Some(ErrorCode::BadUsername) => t("error.bad_username"),
+        Some(ErrorCode::BadPassword) => t("error.bad_password"),
+        Some(ErrorCode::Unauthorized) => t("error.unauthorized"),
+        Some(ErrorCode::RateLimited) => t("error.rate_limited"),
+        Some(ErrorCode::WrongCredentials) => t("error.wrong_credentials"),
+        Some(ErrorCode::BadName) => t("error.bad_name"),
+        Some(ErrorCode::BadMessage) => tf("error.bad_message", &[("max", &MAX_MESSAGE_CHARS)]),
+        Some(ErrorCode::NotTextChannel) => t("error.not_text_channel"),
+        Some(ErrorCode::BadCommand) => t("error.bad_command"),
+        Some(ErrorCode::NoVoiceChannel) => t("error.no_voice_channel"),
+        Some(ErrorCode::InvalidTracks) => t("error.invalid_tracks"),
+        Some(ErrorCode::Unknown) | None => fallback,
+    }
+}
+
+fn voice_close_reason(code: Option<VoiceCloseReason>, fallback: String) -> String {
+    match code {
+        Some(VoiceCloseReason::JoinedElsewhere) => t("error.joined_elsewhere"),
+        Some(VoiceCloseReason::ChannelDeleted) => t("error.channel_deleted"),
+        Some(VoiceCloseReason::Unknown) | None => fallback,
+    }
+}
 
 enum CallError {
     /// The session was revoked or has expired.
@@ -284,7 +301,6 @@ enum Internal {
         generation: u64,
         event: PeerEvent,
     },
-    Audio(AudioEvent),
     /// The pause after a lost connection is over.
     Rejoin(u64),
 }
@@ -297,14 +313,9 @@ struct Login {
 }
 
 struct Actor {
-    sound: Settings,
     storage: Arc<dyn Storage>,
     muted: bool,
     deafened: bool,
-    keep_audio: bool,
-    watchers: Vec<Events<Work>>,
-    /// Runs on demand: in a room or while sound settings are open.
-    audio: Option<Arc<AudioEngine>>,
     updates: UnboundedSender<Incoming>,
     internal: UnboundedSender<Internal>,
     inbox: UnboundedReceiver<Internal>,
@@ -320,17 +331,13 @@ struct Actor {
 }
 
 impl Actor {
-    fn new(sound: Settings, storage: Arc<dyn Storage>, updates: UnboundedSender<Incoming>) -> Self {
+    fn new(storage: Arc<dyn Storage>, updates: UnboundedSender<Incoming>) -> Self {
         let (internal, inbox) = unbounded_channel();
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
         Self {
-            sound,
             storage,
             muted: false,
             deafened: false,
-            keep_audio: false,
-            watchers: vec![],
-            audio: None,
             updates,
             internal,
             inbox,
@@ -416,23 +423,10 @@ impl Actor {
                 }
             }
             Order::Subscribe(tracks) => self.to_server(ClientCommand::VoiceSubscribe { tracks }),
-            Order::KeepAudio(keep) => {
-                self.keep_audio = keep;
-                self.apply_audio();
-            }
-            Order::Watch(watcher) => {
-                self.watchers.retain(Events::is_heard);
-                self.watchers.push(watcher);
-                self.apply_audio();
-            }
-            Order::Play { note, packets } => {
-                if let Some(audio) = &self.audio {
-                    audio.play(note, packets);
+            Order::Speaking { user, speaking } => {
+                if self.voice.is_some() {
+                    self.update(Update::Speaking { user, speaking });
                 }
-            }
-            Order::Sound(sound) => {
-                self.sound = *sound;
-                self.apply_audio();
             }
         }
     }
@@ -477,7 +471,6 @@ impl Actor {
             Command::SetMuted { muted, deafened } => {
                 (self.muted, self.deafened) = (muted, deafened);
                 self.update(Update::Muted { muted, deafened });
-                self.apply_audio();
                 self.announce();
             }
         }
@@ -521,7 +514,7 @@ impl Actor {
                     Internal::SignedIn(api)
                 }
                 Err(CallError::Unauthorized) => {
-                    Internal::Reply(Update::SignedOut(Some("Неверный логин или пароль".into())))
+                    Internal::Reply(Update::SignedOut(Some(t("error.wrong_credentials"))))
                 }
                 Err(CallError::Other(e)) => Internal::Reply(Update::SignedOut(Some(e.to_string()))),
             });
@@ -561,7 +554,7 @@ impl Actor {
             Internal::Expired => {
                 if self.login.is_some() {
                     self.forget_token();
-                    self.sign_out(Some("Сессия истекла, войдите снова".into()));
+                    self.sign_out(Some(t("error.session_expired")));
                 }
             }
             Internal::Socket(socket) => {
@@ -576,7 +569,6 @@ impl Actor {
                 }
             }
             Internal::Event(event) => self.server_event(event),
-            Internal::Audio(event) => self.audio_event(event),
             Internal::Resolved { generation, result } if generation == self.generation => self.start_voice(result),
             Internal::Peer { generation, event } if generation == self.generation => self.peer_event(event),
             Internal::Rejoin(generation) if generation == self.generation => self.join(),
@@ -599,11 +591,12 @@ impl Actor {
                     v.offered(offer, tracks);
                 }
             }
-            ServerEvent::VoiceClosed { session: s, reason } if session == Some(s) => {
+            ServerEvent::VoiceClosed { session: s, reason, code } if session == Some(s) => {
                 info!("voice closed by the server: {reason}");
                 self.wanted = None;
                 self.end_voice();
-                self.notice(format!("Голосовой канал закрыт: {reason}"));
+                let reason = voice_close_reason(code, reason);
+                self.notice(tf("error.voice_closed", &[("reason", &reason)]));
             }
             ServerEvent::TrackPaused { track, paused } => {
                 if let Some(v) = &self.voice {
@@ -611,11 +604,11 @@ impl Actor {
                 }
             }
             ServerEvent::VoiceOffer { .. } | ServerEvent::VoiceClosed { .. } => {}
-            ServerEvent::Error { message } => self.notice(message),
+            ServerEvent::Error { message, code } => self.notice(server_error(code, message)),
             event => {
                 if let ServerEvent::Ready { me, protocol, .. } = &event {
                     if *protocol != PROTOCOL_VERSION {
-                        return self.sign_out(Some("Версии клиента и сервера несовместимы".into()));
+                        return self.sign_out(Some(t("error.incompatible_version")));
                     }
                     if let Some(login) = &mut self.login {
                         login.me = Some(*me);
@@ -642,7 +635,7 @@ impl Actor {
             let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']).to_owned();
             let port = base.port_or_known_default().unwrap_or(443);
             let result = match tokio::net::lookup_host((host, port)).await {
-                Ok(found) => media_address(found.collect()).context("адрес сервера не найден"),
+                Ok(found) => media_address(found.collect()).context(t("error.server_address_not_found")),
                 Err(e) => Err(e.into()),
             };
             let _ = internal.send(Internal::Resolved { generation, result });
@@ -654,25 +647,20 @@ impl Actor {
         let Some(me) = self.login.as_ref().and_then(|l| l.me) else { return };
         let generation = self.generation;
         let internal = self.internal.clone();
-        let graph = &self.sound.graph;
         let started = server.and_then(|server| {
-            Voice::start(server, channel, graph, me, move |event| {
+            Voice::start(server, channel, me, move |event| {
                 drop(internal.send(Internal::Peer { generation, event }))
             })
         });
         match started {
-            Ok((voice, offer, tracks)) => {
+            Ok((voice, offer)) => {
                 self.voice = Some(voice);
-                self.apply_audio();
-                if let Some(voice) = &mut self.voice {
-                    voice.audio.clone_from(&self.audio);
-                }
-                self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer, tracks });
+                self.to_server(ClientCommand::VoiceJoin { channel_id: channel, offer, tracks: BTreeMap::new() });
             }
             Err(e) => {
                 self.wanted = None;
                 self.update(Update::Voice(None));
-                self.notice(format!("Не удалось войти в канал: {e:#}"));
+                self.notice(tf("error.join_failed", &[("error", &format!("{e:#}"))]));
             }
         }
     }
@@ -683,7 +671,6 @@ impl Actor {
         self.connected = None;
         self.voice = None;
         self.update(Update::Voice(None));
-        self.apply_audio();
     }
 
     fn peer_event(&mut self, event: PeerEvent) {
@@ -698,9 +685,8 @@ impl Actor {
                     self.to_server(ClientCommand::VoiceAnswer { session, answer });
                 }
             }
-            PeerEvent::Media { mid, video: false, frame, .. } => voice.sound(mid, frame),
             PeerEvent::Media { mid, frame, contiguous, keyframe, .. } => {
-                voice.picture(mid, frame, contiguous, keyframe)
+                voice.media(mid, frame, contiguous, keyframe)
             }
             PeerEvent::KeyframeRequested(mid) => voice.keyframe_requested(mid),
             PeerEvent::Bandwidth(bps) => voice.bandwidth(bps),
@@ -711,7 +697,7 @@ impl Actor {
                 let Some(channel) = self.wanted else { return };
                 let lasted = self.connected.map(|at| at.elapsed());
                 if lasted.is_none() && self.rejoin_pause.is_zero() {
-                    self.notice("Нет связи с голосовым сервером, пробую ещё раз");
+                    self.notice(t("error.voice_unreachable"));
                 }
                 let pause = next_pause(self.rejoin_pause, lasted);
                 self.rejoin_pause = pause;
@@ -725,54 +711,6 @@ impl Actor {
                     let _ = internal.send(Internal::Rejoin(generation));
                 });
             }
-        }
-    }
-
-    fn audio_settings(&self) -> Settings {
-        Settings {
-            muted: self.muted || self.deafened,
-            deafened: self.deafened,
-            watchers: self.watchers.clone(),
-            ..self.sound.clone()
-        }
-    }
-
-    fn apply_audio(&mut self) {
-        self.watchers.retain(Events::is_heard);
-        if self.voice.is_none() && !self.keep_audio {
-            self.audio = None;
-            return self.update(Update::Nodes(BTreeMap::new()));
-        }
-        let settings = self.audio_settings();
-        if self.voice.as_mut().is_some_and(|v| v.set_exits(&settings.graph)) {
-            self.publish();
-        }
-        if let Some(audio) = &self.audio {
-            return audio.apply(settings);
-        }
-        let internal = self.internal.clone();
-        match AudioEngine::start(settings, move |e| drop(internal.send(Internal::Audio(e)))) {
-            Ok(engine) => self.audio = Some(engine.into()),
-            Err(e) => self.notice(format!("Звук: {e}")),
-        }
-    }
-
-    fn audio_event(&self, event: AudioEvent) {
-        match event {
-            AudioEvent::Packet { exit, time, data } => {
-                if let Some(voice) = &self.voice {
-                    voice.send(&exit, time, data);
-                }
-            }
-            AudioEvent::Speaking { source, speaking } => {
-                if self.voice.is_some()
-                    && let Some(user) = source.map(UserId).or_else(|| self.login.as_ref()?.me)
-                {
-                    self.update(Update::Speaking { user, speaking });
-                }
-            }
-            AudioEvent::NodeError(e) => self.notice(format!("Отключилось: {e}")),
-            AudioEvent::Nodes(nodes) => self.update(Update::Nodes(nodes)),
         }
     }
 
@@ -794,8 +732,8 @@ impl Actor {
     fn stream(&mut self, spec: TrackSpec, feed: Option<Feed>) {
         let Some(voice) = &mut self.voice else { return };
         match feed {
-            Some(feed) => voice.stream(spec, feed),
-            None => voice.stop_streaming(&spec.name),
+            Some(feed) => voice.publish(spec, feed),
+            None => voice.unpublish(&spec.name),
         }
         self.publish();
     }

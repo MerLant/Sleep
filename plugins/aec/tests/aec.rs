@@ -1,4 +1,4 @@
-use sleep_plugin::sound::{Block, CHUNK, SAMPLE_RATE, Source};
+use sleep_audio_common::{Block, CHUNK, SAMPLE_RATE, Source};
 use sleep_plugin_aec::NODES;
 
 fn rms(samples: &[f32]) -> f32 {

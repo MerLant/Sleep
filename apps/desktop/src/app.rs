@@ -1,7 +1,6 @@
 //! The window: state, input handling and event processing. Layout is in
 //! [`view`].
 
-mod nodes;
 mod plugin_ui;
 #[cfg(debug_assertions)]
 mod script;
@@ -15,10 +14,10 @@ use gpui::{AppContext, Context, Entity, ListAlignment, ListState, PathPromptOpti
 use gpui_component::input::{InputEvent, InputState};
 use sleep_client::backend::{Credentials, HistoryRequest};
 use sleep_client::{Client, Command, Incoming, Update};
+use sleep_i18n::{locale, t, tf};
 use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use self::nodes::NodesPage;
 use self::plugin_ui::PluginUi;
 use crate::confirm::Confirm;
 use crate::plugins;
@@ -49,7 +48,6 @@ enum Center {
 #[derive(Default, PartialEq, Clone, Copy)]
 enum Tab {
     #[default]
-    Sound,
     Plugins,
     Account,
 }
@@ -142,7 +140,6 @@ pub struct AppView {
 
     /// Of the window, so that it hears Escape.
     focus: gpui::FocusHandle,
-    nodes: NodesPage,
     plugin_ui: PluginUi,
     /// Folders with a plugin, allowed to run or not.
     plugins: Vec<Installed>,
@@ -178,12 +175,14 @@ impl AppView {
                     .default_value(client.settings().server.clone())
             }),
             username: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Логин").default_value(client.settings().username.clone())
+                InputState::new(window, cx)
+                    .placeholder(t("sign_in.username"))
+                    .default_value(client.settings().username.clone())
             }),
-            password: cx.new(|cx| InputState::new(window, cx).placeholder("Пароль").masked(true)),
-            invite: cx.new(|cx| InputState::new(window, cx).placeholder("Код приглашения")),
-            message: cx.new(|cx| InputState::new(window, cx).placeholder("Сообщение")),
-            channel: cx.new(|cx| InputState::new(window, cx).placeholder("Название, затем Enter")),
+            password: cx.new(|cx| InputState::new(window, cx).placeholder(t("sign_in.password")).masked(true)),
+            invite: cx.new(|cx| InputState::new(window, cx).placeholder(t("sign_in.invite_placeholder"))),
+            message: cx.new(|cx| InputState::new(window, cx).placeholder(t("chat.message_placeholder"))),
+            channel: cx.new(|cx| InputState::new(window, cx).placeholder(t("channels.name_placeholder"))),
         };
         let mut subscriptions = vec![];
         for field in [&fields.server, &fields.username, &fields.password, &fields.invite] {
@@ -245,12 +244,11 @@ impl AppView {
             fields,
             registering: false,
             center: Center::Content,
-            tab: Tab::Sound,
+            tab: Tab::Plugins,
             notice: None,
             notice_task: None,
             list,
             focus: cx.focus_handle(),
-            nodes: NodesPage::default(),
             plugin_ui: PluginUi::default(),
             plugins: vec![],
             offers: VecDeque::new(),
@@ -306,7 +304,6 @@ impl AppView {
             Update::PluginUi(plugin, action) => self.ui_action(plugin, action, cx),
             Update::Invite(code) => self.session.invite = Some(code),
             Update::Notice(text) => self.notify(text, cx),
-            Update::Nodes(nodes) => self.nodes.health = nodes,
             // All there is to it has been done by the client.
             Update::Online(_)
             | Update::VoiceConnected
@@ -414,7 +411,10 @@ impl AppView {
             self.fields.message.update(cx, |s, cx| s.set_value(draft, window, cx));
         }
         let topic = channel.and_then(|id| self.client.model.channel(id));
-        let hint = topic.map_or("Сообщение".into(), |c| format!("Сообщение в «{}»", c.name));
+        let hint = topic.map_or_else(
+            || t("chat.message_placeholder"),
+            |c| tf("chat.message_in", &[("channel", &c.name)]),
+        );
         self.fields.message.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         self.load_history(false);
     }
@@ -461,7 +461,7 @@ impl AppView {
             register: self.registering.then(|| read(&self.fields.invite)),
         };
         if credentials.username.is_empty() || credentials.password.is_empty() {
-            self.stage = Stage::SignedOut(Some("Введите логин и пароль".into()));
+            self.stage = Stage::SignedOut(Some(t("sign_in.enter_credentials")));
             return cx.notify();
         }
         self.stage = Stage::SigningIn;
@@ -521,7 +521,7 @@ impl AppView {
         if self.client.model.in_room(channel) {
             return;
         }
-        if self.client.plugins.streaming() {
+        if self.client.plugins.confirm_leave().is_some() {
             self.session.pending.ask(Pending::Move(channel));
             return;
         }
@@ -563,7 +563,7 @@ impl AppView {
         self.forbid_plugin(name);
         self.updated.retain(|p| p != name);
         if let Err(e) = plugins::uninstall(name) {
-            self.notify(format!("Плагин «{name}» не удалился: {e:#}"), cx);
+            self.notify(tf("plugins.remove_failed", &[("name", &name), ("error", &format!("{e:#}"))]), cx);
         }
         self.plugins = plugins::list();
     }
@@ -573,7 +573,7 @@ impl AppView {
         let switched = plugins::directory().map_err(|e| e.to_string());
         match switched.and_then(|all| self.client.switch_on(&all.join(&name))) {
             Ok(()) => self.plugins_changed(),
-            Err(e) => self.notify(format!("Плагин «{name}» не загрузился: {e}"), cx),
+            Err(e) => self.notify(tf("plugins.load_failed", &[("name", &name), ("error", &e)]), cx),
         }
     }
 
@@ -582,7 +582,7 @@ impl AppView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Установить".into()),
+            prompt: Some(t("plugins.install").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(files))) = chosen.await {
@@ -623,7 +623,9 @@ impl AppView {
     /// Installs the plugin that is asked about, and runs it.
     fn accept_plugin(&mut self, cx: &mut Context<Self>) {
         let Some(mut offer) = self.offers.pop_front() else { return };
-        self.installing = Some(offer.package.manifest.name.clone());
+        let lang = locale();
+        let display_name = offer.package.manifest.name_for(&lang).to_owned();
+        self.installing = Some(display_name.clone());
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let outcome = plugins::install(&mut offer.package);
@@ -641,7 +643,10 @@ impl AppView {
                         this.updated.push(manifest.id);
                         this.restarting = true;
                     }
-                    Err(e) => this.notify(format!("Плагин «{}» не установился: {e:#}", manifest.name), cx),
+                    Err(e) => this.notify(
+                        tf("plugins.install_failed", &[("name", &display_name), ("error", &format!("{e:#}"))]),
+                        cx,
+                    ),
                 }
                 this.plugins = plugins::list();
                 cx.notify();
@@ -662,7 +667,7 @@ impl AppView {
         });
         match opened {
             Ok(dir) => cx.open_with_system(&dir),
-            Err(e) => self.notify(format!("Папка плагинов: {e}"), cx),
+            Err(e) => self.notify(tf("plugins.folder_error", &[("error", &e)]), cx),
         }
     }
 
@@ -670,5 +675,24 @@ impl AppView {
         self.plugins = plugins::list();
         self.session.pending.cancel();
         self.center = Center::Settings;
+    }
+
+    fn set_locale(&mut self, next: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.client.settings().locale == next {
+            return;
+        }
+        self.client.set_locale(next);
+        self.fields.username.update(cx, |s, cx| s.set_placeholder(t("sign_in.username"), window, cx));
+        self.fields.password.update(cx, |s, cx| s.set_placeholder(t("sign_in.password"), window, cx));
+        self.fields.invite.update(cx, |s, cx| s.set_placeholder(t("sign_in.invite_placeholder"), window, cx));
+        self.fields.channel.update(cx, |s, cx| s.set_placeholder(t("channels.name_placeholder"), window, cx));
+        let topic = self.session.selected.and_then(|id| self.client.model.channel(id));
+        let hint = topic.map_or_else(
+            || t("chat.message_placeholder"),
+            |c| tf("chat.message_in", &[("channel", &c.name)]),
+        );
+        self.fields.message.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        self.plugins = plugins::list();
+        cx.notify();
     }
 }

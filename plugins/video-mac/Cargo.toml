@@ -30,6 +30,7 @@ objc2-core-video.workspace = true
 objc2-foundation.workspace = true
 objc2-screen-capture-kit.workspace = true
 objc2-video-toolbox.workspace = true
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true
 sleep-video-common.workspace = true
 sleep-video-audio.workspace = true

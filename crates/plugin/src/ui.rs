@@ -14,7 +14,56 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::Client;
 use crate::events::Events;
-use crate::sound::{Control, Param};
+use crate::i18n::Catalog;
+
+/// Two that are alike may seem to differ, but never the other way round.
+#[allow(unpredictable_function_pointer_comparisons)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Control {
+    /// The value is 0 or 1.
+    Switch,
+    Range {
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: &'static str,
+    },
+    /// One of several things with names, which may come and go, such as devices. The value is
+    /// what [`chosen`] makes of the name, or 0 for `none` of them.
+    Choice {
+        none: &'static str,
+        /// Called whenever it is drawn, so it must be quick.
+        names: fn() -> Vec<String>,
+    },
+}
+
+/// The value of a [choice](Control::Choice). The same for the same name, always.
+pub fn chosen(name: &str) -> f32 {
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    // As many bits as an f32 keeps, and never 0.
+    (hash >> 9 | 1 << 22) as f32
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Param {
+    /// Identifies the value in settings; never changes.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub initial: f32,
+    pub control: Control,
+}
+
+impl Param {
+    /// Makes any stored value usable.
+    pub fn repair(&self, value: Option<f32>) -> f32 {
+        let value = value.filter(|v| v.is_finite()).unwrap_or(self.initial);
+        match self.control {
+            Control::Switch => f32::from(value != 0.0),
+            Control::Range { min, max, .. } => value.max(min).min(max),
+            Control::Choice { .. } => value,
+        }
+    }
+}
 
 // ---- what a plugin asks for ----
 
@@ -87,6 +136,56 @@ pub enum Input {
     Files(Vec<PathBuf>),
     /// On a canvas, in its own coordinates.
     Pointer { pointer: Pointer, x: f32, y: f32 },
+    /// A user action in a [`What::Graph`] editor.
+    Graph(GraphChange),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphPort {
+    pub node: String,
+    pub number: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphWire {
+    pub from: GraphPort,
+    pub to: GraphPort,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphCard {
+    pub id: String,
+    pub title: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub pinned: Option<usize>,
+    pub faded: bool,
+    pub selected: bool,
+    pub body: Vec<View>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphKind {
+    pub id: String,
+    pub name: String,
+    pub about: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Graph {
+    pub cards: Vec<GraphCard>,
+    pub wires: Vec<GraphWire>,
+    pub kinds: Vec<GraphKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraphChange {
+    Connect(GraphWire),
+    Disconnect(GraphWire),
+    Add { kind: String, into: Option<GraphWire> },
+    Put { node: String, into: GraphWire },
+    Remove(String),
+    Select(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,12 +245,6 @@ pub enum Region {
     /// The field for a new message.
     Field,
     Settings,
-    /// The nodes and wires, in the settings.
-    Graph,
-    /// The settings of a node of this [kind](crate::sound::Kind::id).
-    Node(String),
-    /// The card of the node with this id in the graph. There is room for three short lines.
-    Card(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +341,8 @@ pub enum What {
         size: (f32, f32),
         shapes: Arc<[Shape]>,
     },
+    /// Interactive node graph editor. Reports user edits via [`Input::Graph`].
+    Graph(Graph),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -519,10 +614,19 @@ pub fn control(id: impl Into<String>, value: f32, control: Control) -> View {
 
 /// A control with its name, for the parameter of a node or the like.
 pub fn param(param: &Param, value: f32) -> View {
-    let control = control(param.id, value, param.control);
-    match param.control {
-        Control::Choice { .. } => column([text(param.name), control]),
-        _ => row([text(param.name).cut().grow(), control]),
+    param_named(param.id, param.name, value, param.control)
+}
+
+/// Like [`param`], resolving `param.name` through `catalog`.
+pub fn param_with(param: &Param, value: f32, catalog: &Catalog) -> View {
+    param_named(param.id, catalog.t(param.name), value, param.control)
+}
+
+fn param_named(id: &str, name: &str, value: f32, c: Control) -> View {
+    let control = control(id, value, c);
+    match c {
+        Control::Choice { .. } => column([text(name), control]),
+        _ => row([text(name).cut().grow(), control]),
     }
     .text_size(12.0)
 }
@@ -539,6 +643,11 @@ pub fn field(id: impl Into<String>, text: impl Into<String>, placeholder: impl I
 /// With an id, it reports the [pointer](Input::Pointer).
 pub fn canvas(size: (f32, f32), shapes: impl Into<Arc<[Shape]>>) -> View {
     What::Canvas { size, shapes: shapes.into() }.into()
+}
+
+/// Interactive node graph editor. Reports user actions via [`Input::Graph`].
+pub fn graph(id: impl Into<String>, graph: Graph) -> View {
+    View::from(What::Graph(graph)).id(id)
 }
 
 /// A title with something below it.
@@ -678,6 +787,11 @@ impl View {
     pub fn walk<'a>(&'a self, visit: &mut impl FnMut(&'a Self)) {
         visit(self);
         self.children().iter().for_each(|c| c.walk(visit));
+        if let What::Graph(graph) = &self.what {
+            for card in &graph.cards {
+                card.body.iter().for_each(|b| b.walk(visit));
+            }
+        }
     }
 
     /// The text of a button or a text.

@@ -13,6 +13,7 @@ use serde_json::Value;
 const ALLOWED: &[(&str, &[&str])] = &[
     // Knows nobody.
     ("sleep-graph", &[]),
+    ("sleep-i18n", &[]),
     ("sleep-protocol", &[]),
     ("sleep-ui", &[]),
     ("sleep-auth", &[]),
@@ -20,19 +21,21 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // What the client and plugins have agreed on.
     ("sleep-plugin", &[]),
     // Runs plugins, and is the only one that opens their libraries.
-    ("sleep-plugin-host", &["sleep-plugin"]),
-    ("sleep-plugin-package", &["sleep-plugin"]),
+    ("sleep-plugin-host", &["sleep-i18n", "sleep-plugin"]),
+    ("sleep-plugin-package", &["sleep-i18n", "sleep-plugin"]),
     ("sleep-plugin-tool", &["sleep-plugin", "sleep-plugin-package"]),
-    // The client. Sound knows what a node is, but not where it comes from.
-    ("sleep-media-audio", &["sleep-graph", "sleep-plugin"]),
-    ("sleep-node-editor", &["sleep-graph", "sleep-ui"]),
+    // Generic graph editor widget (knows nothing of audio).
+    ("sleep-node-editor", &["sleep-graph", "sleep-i18n", "sleep-ui"]),
     // Everything but the window: the base of bots as well.
-    ("sleep-client", &["sleep-media-audio", "sleep-media-core", "sleep-plugin", "sleep-plugin-host", "sleep-protocol"]),
+    (
+        "sleep-client",
+        &["sleep-i18n", "sleep-media-core", "sleep-plugin", "sleep-plugin-host", "sleep-protocol"],
+    ),
     (
         "sleep-desktop",
         &[
             "sleep-client",
-            "sleep-media-audio",
+            "sleep-i18n",
             "sleep-node-editor",
             "sleep-plugin",
             "sleep-plugin-host",
@@ -92,14 +95,17 @@ fn every_crate_uses_only_what_it_may() {
             wrong.push(format!("audio processing belongs in plugins: {name}"));
         }
         let may = match name.as_str() {
-            "sleep-video-audio" => Some(&["sleep-plugin", "sleep-video-common"][..]),
+            "sleep-audio-common" => Some(&["sleep-plugin"][..]),
+            "sleep-plugin-audio-graph" => Some(&["sleep-plugin", "sleep-audio-common", "sleep-graph"][..]),
+            "sleep-video-common" => Some(&["sleep-plugin", "sleep-audio-common"][..]),
+            "sleep-video-audio" => Some(&["sleep-plugin", "sleep-audio-common", "sleep-video-common"][..]),
             "sleep-plugin-watch-mac" | "sleep-plugin-watch-portable" | "sleep-plugin-watch-windows" => {
                 Some(&["sleep-plugin", "sleep-watch-common", "sleep-video-common"][..])
             }
             "sleep-plugin-video-mac" | "sleep-plugin-video-portable" | "sleep-plugin-video-windows" => {
-                Some(&["sleep-plugin", "sleep-video-common", "sleep-video-audio"][..])
+                Some(&["sleep-plugin", "sleep-audio-common", "sleep-video-common", "sleep-video-audio"][..])
             }
-            _ if *is_plugin => Some(&["sleep-plugin"][..]),
+            _ if *is_plugin => Some(&["sleep-plugin", "sleep-audio-common"][..]),
             _ => allowed.get(name.as_str()).copied(),
         };
         let Some(may) = may else {

@@ -2,15 +2,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{Action, Block, CHUNK, MONO, Source};
 use sleep_plugin::state::State;
 use sleep_plugin::ui::{Input, Part, Place};
-use sleep_plugin::{Action as Any, Client, PLUGIN_FILE};
+use sleep_plugin::{Client, PLUGIN_FILE};
+use sleep_plugin_host::loader;
 use sleep_plugin_host::loader::Owned;
-use sleep_plugin_host::{loader, nodes};
 
 /// Builds an example of `sleep-plugin`, and puts it into a folder of its own, as if the
 /// user had installed it.
@@ -30,6 +29,8 @@ fn install(name: &str) -> PathBuf {
 fn a_plugin_that_only_draws_is_loaded() {
     let dir = install("paint");
     let plugin = loader::load(&dir).unwrap();
+    assert!(std::ptr::eq(plugin, loader::load(&dir).unwrap()));
+    assert!(loader::is_in_memory(&plugin.folder));
     let listener = Listener::new(|_| {});
     let client = Client::new(listener.events(), dir.clone(), dir.clone());
     client.set_state(Arc::new(State::default()));
@@ -41,35 +42,6 @@ fn a_plugin_that_only_draws_is_loaded() {
     assert!(before != page(running.run(|p| Ok(p.view())).unwrap()));
     drop((before, running));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_library_is_loaded_and_its_panics_stay_inside() {
-    let dir = install("gain");
-    let plugin = loader::load(&dir).unwrap();
-    assert!(std::ptr::eq(plugin, loader::load(&dir).unwrap()));
-    assert!(loader::is_in_memory(&plugin.folder));
-    // Windows keeps the file of a loaded library.
-    assert!(std::fs::remove_dir_all(&dir).is_ok() || cfg!(windows));
-
-    let (tx, actions) = mpsc::channel();
-    let listener = Listener::new(move |a| drop(tx.send(a)));
-    let client = Client::new(listener.events(), dir.clone(), dir);
-    drop(Owned::new(plugin, || (plugin.exports.open)(client)).unwrap());
-    let Ok(Any::Sound(Action::Offer([gain]))) = actions.try_recv() else { panic!("one node") };
-    assert_eq!((gain.inputs, gain.outputs), (MONO, MONO));
-    assert_eq!((gain.name, gain.params[0].id), ("Усиление", "gain"));
-    let mut node = nodes::create(plugin, gain, Source::Microphone).unwrap();
-    node.configure(&[6.0]);
-    let mut output = [[0.0; CHUNK]];
-    let mut block = Block::new(&[[0.1; CHUNK]], &mut output);
-    node.process(&mut block).unwrap();
-    assert!(block.outputs[0].iter().all(|s| (s - 0.19953).abs() < 1e-4));
-
-    // It relies on getting a value. Its panic is not one of ours, and would abort the
-    // process if it got out.
-    node.configure(&[]);
-    node.process(&mut block).unwrap();
 }
 
 /// Compiles something that may not be a plugin at all.
@@ -88,7 +60,7 @@ fn compile(name: &str, source: &str) -> PathBuf {
 #[test]
 fn what_is_no_plugin_of_this_version_is_refused() {
     let old = "#[unsafe(no_mangle)] pub static SLEEP_PLUGIN: [u64; 8] = [0; 8];";
-    for (name, source, expected) in [("old", old, "пересобрать"), ("foreign", "", "это не плагин")]
+    for (name, source, expected) in [("old", old, "rebuilt"), ("foreign", "", "this is not a Sleep plugin")]
     {
         let dir = compile(name, source);
         let refused = |result: Result<&loader::Plugin, String>| result.err().unwrap();

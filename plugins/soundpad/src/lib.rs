@@ -8,8 +8,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param};
-use sleep_plugin::sound::{Role, Route};
+use sleep_audio_common::{Block, CHUNK, Control, Kind, MONO, Node, Param, Role, Route};
 
 use crate::page::Page;
 
@@ -17,20 +16,20 @@ const ID: &str = "soundpad";
 
 const PARAMS: &[Param] = &[Param {
     id: "volume",
-    name: "Громкость звуков",
+    name: "node.soundpad.volume",
     initial: 50.0,
     control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
 }];
 
 sleep_plugin::export!(|client| {
-    client.sound().offer(NODES);
-    Ok(Box::new(Page::new(client)))
+    let offered = sleep_audio_common::offer(&client, NODES);
+    Ok(Box::new(Page::new(client, offered)))
 });
 
 const NODES: &[Kind] = &[Kind {
     id: ID,
-    name: "Саундпад",
-    about: "Включает звуки в голосовой канал",
+    name: "node.soundpad.name",
+    about: "node.soundpad.about",
     inputs: &[],
     outputs: MONO,
     params: PARAMS,

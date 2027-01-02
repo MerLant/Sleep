@@ -25,6 +25,7 @@ sleep-video-common.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true
+sleep-audio-common.workspace = true
 sleep-video-audio.workspace = true
 
 [dev-dependencies]

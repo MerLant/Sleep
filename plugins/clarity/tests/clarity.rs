@@ -1,7 +1,7 @@
-use sleep_plugin::sound::{Block, Source};
+use sleep_audio_common::{Block, Source};
 #[test]
 fn removes_rumble_and_lifts_consonants() {
-    use sleep_plugin::sound::CHUNK;
+    use sleep_audio_common::CHUNK;
     for (hz, expected) in [(30.0, -17.0), (300.0, -4.0), (3500.0, 5.0)] {
         let mut node = (sleep_plugin_clarity::NODES[0].create)("".as_ref(), Source::Microphone).unwrap();
         node.configure(&[100.0]);

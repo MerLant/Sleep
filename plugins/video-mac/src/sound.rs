@@ -15,7 +15,7 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
     SCStreamOutputType,
 };
-use sleep_plugin::sound::SAMPLE_RATE;
+use sleep_audio_common::SAMPLE_RATE;
 use sleep_video_audio::Sink;
 use sleep_video_common::programs::{App, Listen};
 
@@ -77,7 +77,7 @@ fn filter(listen: &Listen) -> Result<Retained<SCContentFilter>, String> {
     // SAFETY: calls on live objects.
     unsafe {
         // Any will do: programs are heard wherever their windows are.
-        let display = content.displays().firstObject().ok_or("нет экрана")?;
+        let display = content.displays().firstObject().ok_or("no display")?;
         let new = SCContentFilter::alloc();
         let Listen::App(wanted) = listen else {
             // The configuration leaves out this process, but not our others.
@@ -92,7 +92,7 @@ fn filter(listen: &Listen) -> Result<Retained<SCContentFilter>, String> {
         let is_wanted = |a: &Retained<SCRunningApplication>| a.applicationName().to_string() == *wanted;
         let apps: Vec<_> = content.applications().iter().filter(is_wanted).collect();
         if apps.is_empty() {
-            return Err("программа закрыта".into());
+            return Err("application closed".into());
         }
         Ok(SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
             new,

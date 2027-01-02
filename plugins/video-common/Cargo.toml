@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true
 
 [dev-dependencies]

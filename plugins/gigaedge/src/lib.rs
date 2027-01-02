@@ -15,7 +15,7 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 
 use libloading::{Library, Symbol};
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, Node, Param, SAMPLE_RATE};
+use sleep_audio_common::{Block, CHUNK, Control, Kind, Node, Param, SAMPLE_RATE};
 
 use crate::leveller::Leveller;
 
@@ -28,22 +28,22 @@ const LIBRARY: &str = if cfg!(target_os = "macos") {
 };
 const MODEL: &str = "quality48/model.onnx";
 
-sleep_plugin::export!(nodes = NODES);
+sleep_audio_common::export_nodes!(NODES);
 
 const NODES: &[Kind] = &[
     Kind {
-        name: "GigaEdge Enhance",
-        about: "Нейросетевое подавление шума, задержка 36 мс",
+        name: "node.gigaedge.name",
+        about: "node.gigaedge.about",
         ..Kind::mono("giga_edge", |directory, _| Ok(Box::new(Denoiser::new(directory)?)))
     },
     Kind {
-        name: "Громкость (GigaEdge)",
-        about: "Выравнивает громкость голоса",
+        name: "node.loudness.name",
+        about: "node.loudness.about",
         params: &[Param {
             id: "target",
-            name: "Целевая громкость",
+            name: "node.loudness.target",
             initial: -15.0,
-            control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "дБ" },
+            control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "unit.db" },
         }],
         ..Kind::mono("loudness", |directory, _| Ok(Box::new(Loudness::new(directory)?)))
     },
@@ -127,7 +127,7 @@ unsafe fn function<T: Copy>(library: &Library, name: &str) -> Result<T, String> 
 
 /// Positive codes mean that the library is still collecting input.
 fn check(what: &str, code: c_int) -> Result<(), String> {
-    if code < 0 { Err(format!("{what}: код {code}")) } else { Ok(()) }
+    if code < 0 { Err(format!("{what}: code {code}")) } else { Ok(()) }
 }
 
 /// Calls a processing function and appends what it returns to `out`.
@@ -146,7 +146,7 @@ fn collect(
         // SAFETY: the API hands over ownership of the buffer.
         unsafe { free(data.cast()) };
     }
-    check("обработка", code)
+    check("process", code)
 }
 
 /// Neural noise suppression, `quality48`.
@@ -185,13 +185,13 @@ impl Denoiser {
                 input: vec![],
                 output: VecDeque::new(),
             };
-            check("модель", init(config.path.as_ptr(), &mut new.model))?;
-            check("контекст", create(new.model, &mut new.context, SAMPLE_RATE, SAMPLE_RATE))?;
+            check("model", init(config.path.as_ptr(), &mut new.model))?;
+            check("context", create(new.model, &mut new.context, SAMPLE_RATE, SAMPLE_RATE))?;
             let mut hop = 0;
-            check("размер кадра", frame(new.model, &mut hop))?;
+            check("frame size", frame(new.model, &mut hop))?;
             new.hop = hop as usize;
             if new.hop == 0 {
-                return Err("пустой размер кадра".into());
+                return Err("empty frame size".into());
             }
             Ok(new)
         }
@@ -295,8 +295,8 @@ impl Limiter {
                 process: function(library, "GigaEdgeEnhanceAudioProcessChunkFp")?,
                 free: function(library, "GigaEdgeEnhanceAudioProcessFree")?,
             };
-            check("ограничитель", init(c"".as_ptr(), &mut new.handle))?;
-            check("ограничитель", add(new.handle))?;
+            check("limiter", init(c"".as_ptr(), &mut new.handle))?;
+            check("limiter", add(new.handle))?;
             Ok(new)
         }
     }
@@ -323,7 +323,7 @@ impl Config {
         let model = model.canonicalize().map_err(|e| e.to_string())?;
         let unique = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
         let file = std::env::temp_dir().join(format!("sleep-gigaedge-{}-{unique}.yaml", std::process::id()));
-        let path = c_path(&file).ok_or_else(|| format!("библиотека не поймёт путь {}", file.display()))?;
+        let path = c_path(&file).ok_or_else(|| format!("library cannot read path {}", file.display()))?;
         let yaml = format!(
             "model:\n  model_path: '{}'\n\
              feature_params:\n  sampling_freq: 48000\n  frame_size_ms: 32\n  frame_stride_ms: 16\n  window_type: hanning\n\

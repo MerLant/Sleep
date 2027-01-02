@@ -2,7 +2,7 @@
 use rtrb::Consumer;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
-use sleep_plugin::sound::CHUNK;
+use sleep_audio_common::CHUNK;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const RANGE: f64 = 0.003;

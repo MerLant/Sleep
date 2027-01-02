@@ -15,5 +15,5 @@ pub mod showing;
 
 /// A panic becomes an error.
 pub fn attempt<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("паника в плагине".into()))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("plugin panicked".into()))
 }

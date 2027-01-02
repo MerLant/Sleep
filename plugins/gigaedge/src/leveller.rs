@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::loudness::{Weighting, factor, lufs};
-use sleep_plugin::sound::{CHUNK, Samples};
+use sleep_audio_common::{CHUNK, Samples};
 
 /// Finds the gain that brings speech to the target.
 #[derive(Default)]

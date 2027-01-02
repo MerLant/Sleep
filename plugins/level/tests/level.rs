@@ -1,4 +1,4 @@
-use sleep_plugin::sound::{CHUNK, Node};
+use sleep_audio_common::{CHUNK, Node};
 use sleep_plugin_level::Level;
 
 fn level(target: f32) -> Level {

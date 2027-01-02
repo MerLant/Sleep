@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use sleep_plugin::sound::SAMPLE_RATE;
+use sleep_audio_common::SAMPLE_RATE;
 use sleep_video_audio::Sink;
 use sleep_video_common::programs::{App, Listen};
 use windows::Win32::Foundation::CloseHandle;
@@ -106,7 +106,7 @@ pub fn apps() -> Result<Vec<App>, String> {
     let mut candidates = processes_with_windows();
     // On a thread of its own, as this one may use COM in another way. Without
     // speakers there are none.
-    let players = std::thread::spawn(players).join().map_err(|_| "паника в плагине")?;
+    let players = std::thread::spawn(players).join().map_err(|_| "plugin panicked")?;
     candidates.extend(players.unwrap_or_default());
     let names = programs(&processes().map_err(text)?, &candidates, std::process::id(), shell_process());
     Ok(names.into_iter().map(|name| App { id: name.clone(), name }).collect())
@@ -184,16 +184,16 @@ impl Source {
                 Some(&raw const *variant),
                 &handler,
             )
-            .map_err(|e| format!("нужна Windows 10 версии 2004 или новее: {}", text(e)))?;
+            .map_err(|e| format!("Windows 10 version 2004 or newer is required: {}", text(e)))?;
             if done.recv_timeout(ACTIVATION_TIMEOUT).is_err() {
                 // It may still read them.
                 std::mem::forget(Box::new(params));
-                return Err("система не ответила".into());
+                return Err("system did not respond".into());
             }
             let (mut result, mut client) = (Default::default(), None::<IUnknown>);
             operation.GetActivateResult(&mut result, &mut client).map_err(text)?;
             result.ok().map_err(text)?;
-            client.ok_or("система не ответила")?.cast().map_err(text)
+            client.ok_or("system did not respond")?.cast().map_err(text)
         }
     }
 
@@ -231,7 +231,7 @@ fn open(listen: &Listen) -> Result<Vec<Source>, String> {
     };
     let roots = roots(&processes().map_err(text)?, std::slice::from_ref(name));
     if roots.is_empty() {
-        return Err("программа закрыта".into());
+        return Err("application closed".into());
     }
     roots.into_iter().map(|id| Source::open(id, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)).collect()
 }
@@ -280,6 +280,6 @@ pub fn start(listen: Listen, sink: Sink) -> Result<Box<dyn Send>, String> {
         drop(sources);
     });
     let capture = Capture { stop: Some(stop), thread: Some(thread.map_err(|e| e.to_string())?) };
-    opened.recv().map_err(|_| "паника в плагине".to_owned())??;
+    opened.recv().map_err(|_| "plugin panicked".to_owned())??;
     Ok(Box::new(capture))
 }

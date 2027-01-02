@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use sleep_audio_common::{Block, CHUNK, Node, NodeOffer, SAMPLE_RATE, Source, TOPIC_NODES};
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{self, Block, CHUNK, Node, SAMPLE_RATE, Source};
+use sleep_plugin::ext;
 use sleep_plugin::{Action, Client};
 use sleep_plugin_gigaedge::SLEEP_PLUGIN;
 
@@ -18,10 +19,14 @@ fn installed() -> PathBuf {
 fn node(id: &str) -> Box<dyn Node> {
     let (tx, actions) = mpsc::channel();
     let listener = Listener::new(move |a| drop(tx.send(a)));
-    (SLEEP_PLUGIN.exports.open)(Client::new(listener.events(), installed(), PathBuf::new())).unwrap();
-    let Ok(Action::Sound(sound::Action::Offer(kinds))) = actions.try_recv() else { panic!("nodes are offered") };
-    let kind = kinds.iter().find(|k| k.id == id).unwrap();
-    (kind.create)(&installed(), Source::Microphone).unwrap()
+    let _plugin = (SLEEP_PLUGIN.exports.open)(Client::new(listener.events(), installed(), PathBuf::new())).unwrap();
+    let Ok(Action::Ext(ext::Action::Provide { topic, data, .. })) = actions.try_recv() else {
+        panic!("nodes are offered");
+    };
+    assert_eq!(topic, TOPIC_NODES);
+    let offer = unsafe { data.downcast_ref::<NodeOffer>() };
+    let kind = offer.kinds.iter().find(|k| k.id == id).unwrap();
+    (offer.create)(kind, &installed(), Source::Microphone).unwrap()
 }
 
 fn loudness() -> Box<dyn Node> {
@@ -58,7 +63,7 @@ fn run(node: &mut Box<dyn Node>, seconds: usize, signal: impl Fn(usize) -> f32) 
 fn denoiser_removes_noise_in_real_time() {
     // Rumble, like a fan or a street: random steps through a low-pass.
     let (mut seed, mut level) = (1u32, 0.0f32);
-    let rumble: Vec<f32> = (0..10 * SAMPLE_RATE)
+    let rumble: Vec<f32> = (0..10 * SAMPLE_RATE as usize)
         .map(|_| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             level = level * 0.97 + ((seed >> 16) as f32 / 65536.0 - 0.5) * 0.02;

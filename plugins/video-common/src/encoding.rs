@@ -7,10 +7,20 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use sleep_plugin::stream::Needs;
-
 use crate::capture::{Request, Sink};
 use crate::pace::Pace;
+
+/// Bits per second for a video stream until the network has been measured.
+pub const FIRST_BITRATE: u32 = 2_000_000;
+
+/// Bitrate bounds for a video stream, in bits per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Needs {
+    /// More would not make it better.
+    pub most: u32,
+    /// Slow viewers do not bring it below that; they get no picture then.
+    pub least: u32,
+}
 
 const MIN_BITRATE: u32 = 500_000;
 /// A frame in motion gets few bits. Once the screen is still, the last one is

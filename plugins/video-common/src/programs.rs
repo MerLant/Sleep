@@ -1,5 +1,5 @@
 //! Screen sharing controls. The plugin owns the node and the capture sessions.
-use sleep_plugin::sound::Kind;
+use sleep_audio_common::Kind;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

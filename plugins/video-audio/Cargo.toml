@@ -8,5 +8,6 @@ publish.workspace = true
 [dependencies]
 rtrb.workspace = true
 rubato.workspace = true
+sleep-audio-common.workspace = true
 sleep-plugin.workspace = true
 sleep-video-common.workspace = true

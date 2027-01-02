@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::{Desk, ROOM, WAIT, elements, until};
 use sleep_plugin::events::Listener;
 use sleep_plugin::state::{self, Person, State, Voice};
-use sleep_plugin::stream::{self, Codec, Picture, Received, Sink};
+use sleep_plugin::stream::{self, Codec, Packet, Received, Sink};
 use sleep_plugin::ui::{self, Input, Part, Place, Surface, What};
 use sleep_plugin::{Action, Plugin};
 use sleep_watch_common::watching::{Decoders, Pictures, Viewer, Watcher};
@@ -32,15 +32,15 @@ impl Viewer for TestViewer {
 
 const OPEN: Decoders = &[(Codec::H264, |_, pictures| Ok(Box::new(TestViewer(pictures))))];
 
-fn stream(number: u64, codec: Codec) -> state::Stream {
-    state::Stream { number, codec, note: String::new() }
+fn stream(number: u64, codec: Codec) -> state::Track {
+    state::Track { name: number.to_string(), codec, on_request: true, group: None, note: String::new() }
 }
 
 /// In the same room as we.
-fn ann_sends(desk: &Desk, streams: Vec<state::Stream>) {
+fn ann_sends(desk: &Desk, tracks: Vec<state::Track>) {
     desk.show(|s| {
         sharing(s, &[(ANN, ROOM)]);
-        s.people[0].voice.as_mut().unwrap().streams = streams;
+        s.people[0].voice.as_mut().unwrap().tracks = tracks;
     });
 }
 
@@ -57,8 +57,7 @@ fn sharing(state: &mut State, who: &[(i64, i64)]) {
             speaking: false,
             muted: false,
             deafened: false,
-            streams: vec![stream(3, Codec::H264)],
-            audio: vec![],
+            tracks: vec![stream(3, Codec::H264)],
         };
     let person =
         |(id, room): &(i64, i64)| Person {
@@ -86,7 +85,7 @@ fn surface_of(parts: &[Part]) -> Option<Surface> {
 /// The button of the stream that is open.
 fn watched(watcher: &mut Watcher) -> Option<String> {
     let parts = watcher.view();
-    let open = |tip: &String| ["Закрыть стрим", "Вернуться к стриму"].iter().any(|start| tip.starts_with(start));
+    let open = |tip: &String| ["Close stream", "Return to stream"].iter().any(|start| tip.starts_with(start));
     let buttons = elements(&parts).into_iter().filter(|(id, _)| id.starts_with("watch:"));
     let mut open = buttons.filter(|(_, view)| view.tooltip.as_ref().is_some_and(open));
     open.next().map(|(id, _)| id.to_owned())
@@ -110,7 +109,7 @@ fn leaves(desk: &Desk, sink: &Sink) -> bool {
 }
 
 fn send(sink: &Sink, data: u8, keyframe: bool, contiguous: bool) {
-    sink.send(Received::Picture(Picture { time: 0, data: [data].into(), keyframe, contiguous }));
+    sink.send(Received::Packet(Packet { time: 0, data: [data].into(), keyframe, contiguous }));
 }
 
 #[test]
@@ -123,7 +122,7 @@ fn a_stream_is_shown_until_one_side_ends_it() {
     assert_eq!(regions(&watcher.view()).len(), 2);
     click(&mut watcher, "watch:7:3");
     let (user, number, sink) = desk.sink();
-    assert!(user == ANN && number == 3 && shows_stage(&desk));
+    assert!(user == ANN && number == "3" && shows_stage(&desk));
     let (tx, asked) = channel();
     sink.attach(move || tx.send(()).unwrap_or_default());
 
@@ -253,12 +252,12 @@ fn every_stream_of_a_person_has_a_button() {
     assert_eq!(watcher.view().len(), 2);
     click(&mut watcher, "watch:7:4");
     let (user, number, sink) = desk.sink();
-    assert!((user, number) == (ANN, 4) && shows_stage(&desk));
+    assert!((user, number.as_str()) == (ANN, "4") && shows_stage(&desk));
     // The other one takes its place.
     click(&mut watcher, "watch:7:3");
     assert!(leaves(&desk, &sink));
     let (_, number, _sink) = desk.sink();
-    assert_eq!(number, 3);
+    assert_eq!(number, "3");
     click(&mut watcher, "watch:7:9");
     assert_eq!(watched(&mut watcher).as_deref(), Some("watch:7:3"));
 }

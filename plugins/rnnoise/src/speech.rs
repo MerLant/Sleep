@@ -1,5 +1,5 @@
 use nnnoiseless::DenoiseState;
-use sleep_plugin::sound::CHUNK;
+use sleep_audio_common::CHUNK;
 /// Light noise suppression and a speech detector in one network.
 pub struct RnNoise {
     state: Box<DenoiseState<'static>>,
