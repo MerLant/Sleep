@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 
 use common::Heard;
 use sleep_plugin::sound::CHUNK;
-use sleep_plugin_kit::programs::{Listen, Listening, Sounds};
 use sleep_video_audio::{Sink, Sources, node};
+use sleep_video_common::programs::{Listen, Listening, Sounds};
 use std::sync::Arc;
 const NODE: &sleep_plugin::sound::Kind = &node("test");
 

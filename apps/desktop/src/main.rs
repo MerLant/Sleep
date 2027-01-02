@@ -12,8 +12,8 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("warn,sleep=info,sleep_client=info,sleep_desktop=info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let mut settings = storage::load();
-    let notices = plugins::start(&mut settings);
+    let settings = storage::load();
+    let notices = plugins::start(&settings);
     let (client, updates) = Client::start(settings, storage::Disk)?;
 
     let application = gpui_platform::application().with_assets(assets::Assets);

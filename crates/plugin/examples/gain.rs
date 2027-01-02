@@ -1,26 +1,19 @@
 //! The smallest plugin: makes a sound louder or quieter.
 
-use sleep_plugin::sound::{Block, Control, Kind, MONO, Node, Param};
+use sleep_plugin::sound::{Block, Control, Kind, Node, Param};
 
-sleep_plugin::export!(|client| {
-    client.sound().offer(NODES);
-    Ok(Box::new(()))
-});
+sleep_plugin::export!(nodes = NODES);
 
 const NODES: &[Kind] = &[Kind {
-    id: "example_gain",
     name: "Усиление",
     about: "Пример плагина",
-    inputs: MONO,
-    outputs: MONO,
     params: &[Param {
         id: "gain",
         name: "Усиление",
         initial: 0.0,
         control: Control::Range { min: -20.0, max: 20.0, step: 1.0, unit: "дБ" },
     }],
-    recorded: false,
-    create: |_, _| Ok(Box::new(Gain(1.0))),
+    ..Kind::mono("example_gain", |_, _| Ok(Box::new(Gain(1.0))))
 }];
 
 struct Gain(f32);

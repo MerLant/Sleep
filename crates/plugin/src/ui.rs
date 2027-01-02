@@ -23,6 +23,7 @@ pub struct Ui<'a>(pub(crate) &'a Client);
 
 pub enum Action {
     Redraw,
+    Monitor(Option<crate::sound::Check>),
     Notify(String),
     Open(String),
     Close,
@@ -36,38 +37,43 @@ impl Ui<'_> {
     /// For an animation, call it from `view`: that gives up to 60 pictures per second, and
     /// none while the window is hidden.
     pub fn redraw(&self) {
-        self.0.ask(Action::Redraw);
+        self.0.send_ui(Action::Redraw);
+    }
+
+    /// Only while the sound graph is open. The host blocks transmission.
+    pub fn monitor(&self, check: Option<crate::sound::Check>) {
+        self.0.send_ui(Action::Monitor(check));
     }
 
     /// Shows a message for some seconds.
     pub fn notify(&self, text: impl Into<String>) {
-        self.0.ask(Action::Notify(text.into()));
+        self.0.send_ui(Action::Notify(text.into()));
     }
 
     /// Opens one of the plugin's own [pages](Place::Page).
     pub fn open(&self, page: impl Into<String>) {
-        self.0.ask(Action::Open(page.into()));
+        self.0.send_ui(Action::Open(page.into()));
     }
 
     /// Closes the page, if it is one of the plugin's.
     pub fn close(&self) {
-        self.0.ask(Action::Close);
+        self.0.send_ui(Action::Close);
     }
 
     /// Closes whatever page is open, so that the [stage](Place::Stage) is in sight.
     pub fn show_stage(&self) {
-        self.0.ask(Action::ShowStage);
+        self.0.send_ui(Action::ShowStage);
     }
 
     /// Goes to this room, as if the user had clicked on it: they may be asked first.
     pub fn join(&self, room: i64) {
-        self.0.ask(Action::Join(room));
+        self.0.send_ui(Action::Join(room));
     }
 
     /// Lets the user choose files. They come as [`Input::Files`] with this id, unless
     /// the user changes their mind.
     pub fn choose_files(&self, id: impl Into<String>, prompt: impl Into<String>) {
-        self.0.ask(Action::ChooseFiles { id: id.into(), prompt: prompt.into() });
+        self.0.send_ui(Action::ChooseFiles { id: id.into(), prompt: prompt.into() });
     }
 }
 
@@ -552,7 +558,17 @@ macro_rules! style_properties {
     ($($(#[$doc:meta])* $name:ident: $ty:ty),* $(,)?) => {$(
         $(#[$doc])*
         pub fn $name(mut self, value: $ty) -> Self {
-            self.style.$name = Some(value);
+            self.style.$name = value.into();
+            self
+        }
+    )*};
+}
+
+macro_rules! style_flags {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$doc])*
+        pub fn $name(mut self) -> Self {
+            self.style.$name = true;
             self
         }
     )*};
@@ -626,18 +642,19 @@ impl View {
         /// Of icons, too.
         text_size: f32,
         opacity: f32,
+        /// Between the children.
+        gap: f32,
+        radius: f32,
     }
 
-    /// Takes the room that is left in the row or column.
-    pub fn grow(mut self) -> Self {
-        self.style.grow = true;
-        self
-    }
-
-    /// What does not fit can be scrolled to. Needs a height, or to [grow](Self::grow).
-    pub fn scroll(mut self) -> Self {
-        self.style.scroll = true;
-        self
+    style_flags! {
+        /// Takes the room that is left in the row or column.
+        grow,
+        /// What does not fit can be scrolled to. Needs a height, or to [grow](Self::grow).
+        scroll,
+        bold,
+        /// Keeps text on one line, and cuts it where the room ends.
+        cut,
     }
 
     pub fn padding(self, all: f32) -> Self {
@@ -646,28 +663,6 @@ impl View {
 
     pub fn paddings(mut self, sides: f32, ends: f32) -> Self {
         self.style.padding = (sides, ends);
-        self
-    }
-
-    /// Between the children.
-    pub fn gap(mut self, gap: f32) -> Self {
-        self.style.gap = gap;
-        self
-    }
-
-    pub fn radius(mut self, radius: f32) -> Self {
-        self.style.radius = radius;
-        self
-    }
-
-    pub fn bold(mut self) -> Self {
-        self.style.bold = true;
-        self
-    }
-
-    /// Keeps text on one line, and cuts it where the room ends.
-    pub fn cut(mut self) -> Self {
-        self.style.cut = true;
         self
     }
 

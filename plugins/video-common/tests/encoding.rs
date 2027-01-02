@@ -1,4 +1,4 @@
-use sleep_plugin_kit::encoding::fit;
+use sleep_video_common::encoding::fit;
 
 #[test]
 fn fit_keeps_aspect_and_evenness() {

@@ -27,7 +27,14 @@ fn store() -> Result<Store> {
 
 /// Loads nothing.
 pub fn list() -> Vec<Installed> {
-    store().map(|s| s.list()).unwrap_or_default()
+    let mut list = store().map(|s| s.list()).unwrap_or_default();
+    list.retain(|p| !builtin(&p.folder));
+    list.extend(OURS.map(|(folder, title, _)| Installed {
+        folder: folder.into(),
+        title: title.into(),
+        about: "Встроенный плагин".into(),
+    }));
+    list
 }
 
 /// A package the user is asked about.
@@ -41,6 +48,7 @@ pub struct Offer {
 pub fn open(file: &Path) -> Result<Offer> {
     let package = Package::open(file)?;
     package.check_platform()?;
+    anyhow::ensure!(!builtin(&package.manifest.id), "Это имя занято встроенным плагином");
     let installed = store()?.version(&package.manifest.id);
     Ok(Offer { package, installed })
 }
@@ -61,15 +69,22 @@ fn load(name: &str) -> Result<()> {
 }
 
 /// Come with the client: the microphone and the speakers, and what goes through the room.
-const OURS: [(&str, Exports); 2] =
-    [("devices", sleep_plugin_devices::PLUGIN), ("channel", sleep_plugin_channel::PLUGIN)];
+const OURS: [(&str, &str, Exports); 2] = [
+    ("devices", "Микрофон и динамики", sleep_plugin_devices::PLUGIN),
+    ("channel", "Звук канала", sleep_plugin_channel::PLUGIN),
+];
 
-/// Loads what the user has agreed to. Returns what they should know.
-pub fn start(settings: &mut Settings) -> Vec<String> {
-    for (name, plugin) in OURS {
+pub fn builtin(id: &str) -> bool {
+    OURS.iter().any(|(name, ..)| *name == id)
+}
+
+pub fn defaults() -> Settings {
+    Settings { plugins: OURS.map(|(name, ..)| name.to_owned()).into(), ..Default::default() }
+}
+
+pub fn start(settings: &Settings) -> Vec<String> {
+    for (name, _, plugin) in OURS {
         loader::add(name, plugin);
-        settings.plugins.retain(|p| p != name);
-        settings.plugins.insert(0, name.into());
     }
     let mut notices = store().map(|s| s.finish()).unwrap_or_default();
     for name in &settings.plugins {

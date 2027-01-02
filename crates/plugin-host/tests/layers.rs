@@ -8,9 +8,6 @@ use std::process::Command;
 
 use serde_json::Value;
 
-/// All that a plugin may use of ours.
-const PLUGIN: &[&str] = &["sleep-plugin", "sleep-plugin-kit"];
-
 /// Crates of the client and the server with those of ours that they may use. Tests and
 /// examples may use more.
 const ALLOWED: &[(&str, &[&str])] = &[
@@ -22,8 +19,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("sleep-media-core", &[]),
     // What the client and plugins have agreed on.
     ("sleep-plugin", &[]),
-    // For plugins only: nothing of the client may use it.
-    ("sleep-plugin-kit", &["sleep-plugin"]),
     // Runs plugins, and is the only one that opens their libraries.
     ("sleep-plugin-host", &["sleep-plugin"]),
     ("sleep-plugin-package", &["sleep-plugin"]),
@@ -96,25 +91,18 @@ fn every_crate_uses_only_what_it_may() {
     let allowed: BTreeMap<_, _> = ALLOWED.iter().copied().collect();
     let mut wrong = vec![];
     for Crate { name, is_plugin, uses, .. } in &crates {
-        if name == "sleep-plugin-kit" {
-            for dep in ["nnnoiseless", "rubato", "rtrb", "cpal", "opus"] {
-                if uses.contains(dep) {
-                    wrong.push(format!("audio processing belongs in plugins: {name} uses {dep}"));
-                }
-            }
+        if !is_plugin && ["nnnoiseless", "rubato", "rtrb", "cpal", "opus"].iter().any(|d| uses.contains(*d)) {
+            wrong.push(format!("audio processing belongs in plugins: {name}"));
         }
         let may = match name.as_str() {
-            "sleep-plugin-level"
-            | "sleep-plugin-gigaedge"
-            | "sleep-plugin-rnnoise"
-            | "sleep-plugin-clarity"
-            | "sleep-plugin-devices"
-            | "sleep-plugin-meter"
-            | "sleep-plugin-channel" => Some(&["sleep-plugin"][..]),
-            "sleep-plugin-video-mac" | "sleep-plugin-video-portable" | "sleep-plugin-video-windows" => {
-                Some(&["sleep-plugin", "sleep-plugin-kit", "sleep-video-audio"][..])
+            "sleep-video-audio" => Some(&["sleep-plugin", "sleep-video-common"][..]),
+            "sleep-plugin-watch-mac" | "sleep-plugin-watch-portable" | "sleep-plugin-watch-windows" => {
+                Some(&["sleep-plugin", "sleep-watch-common", "sleep-video-common"][..])
             }
-            _ if *is_plugin => Some(PLUGIN),
+            "sleep-plugin-video-mac" | "sleep-plugin-video-portable" | "sleep-plugin-video-windows" => {
+                Some(&["sleep-plugin", "sleep-video-common", "sleep-video-audio"][..])
+            }
+            _ if *is_plugin => Some(&["sleep-plugin"][..]),
             _ => allowed.get(name.as_str()).copied(),
         };
         let Some(may) = may else {

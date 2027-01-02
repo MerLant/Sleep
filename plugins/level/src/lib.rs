@@ -3,27 +3,20 @@
 pub mod loudness;
 
 use crate::loudness::{Weighting, factor, lufs};
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, Node, Param};
 
-sleep_plugin::export!(|client| {
-    client.sound().offer(NODES);
-    Ok(Box::new(()))
-});
+sleep_plugin::export!(nodes = NODES);
 
 const NODES: &[Kind] = &[Kind {
-    id: "level",
     name: "Ровная громкость",
     about: "Тихих делает громче, громких тише, смягчает крики",
-    inputs: MONO,
-    outputs: MONO,
     params: &[Param {
         id: "target",
         name: "Целевая громкость",
         initial: -20.0,
         control: Control::Range { min: -30.0, max: -12.0, step: 1.0, unit: "дБ" },
     }],
-    recorded: false,
-    create: |_, _| Ok(Box::<Level>::default()),
+    ..Kind::mono("level", |_, _| Ok(Box::<Level>::default()))
 }];
 
 /// Only speech counts, so pauses are not raised to the loudness of speech.

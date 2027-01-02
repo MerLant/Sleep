@@ -19,8 +19,8 @@ use objc2_core_video::{
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::*;
-use sleep_plugin_kit::annexb::{NAL_PPS, NAL_SPS, nal_type, nals};
-use sleep_plugin_kit::watching::{self, Pictures};
+use sleep_video_common::annexb::{NAL_PPS, NAL_SPS, nal_type, nals};
+use sleep_watch_common::watching::{self, Pictures};
 
 use crate::toolbox::{check, converter, created};
 use crate::view::{Layer, View};

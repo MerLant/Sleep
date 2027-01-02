@@ -12,9 +12,30 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use opus::{Channels, Decoder};
-use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, SPEAKERS, Slot, Track, VOICE, Wire};
+use sleep_media_audio::graph::{Graph, Port, Slot, Track, Wire};
 use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Player, Settings, add_nodes};
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param, Source};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO_OR_STEREO, Node, Param, Source};
+use sleep_plugin::sound::{Role, Route};
+
+pub const MICROPHONE: &str = "in";
+pub const ROOM: &str = "out";
+pub const SPEAKERS: &str = "speakers";
+pub const PEOPLE: &str = "people";
+pub const STREAMS: &str = "streams";
+pub const VOICE: &str = "voice";
+pub const ON_REQUEST: &str = "on_request";
+
+pub fn preset(g: &mut Graph, extra: &[&Kind]) {
+    install();
+    let mut kinds: Vec<_> = NODES.iter().chain(sleep_plugin_channel::NODES).collect();
+    kinds.extend_from_slice(extra);
+    g.install(&kinds);
+}
+pub fn direct() -> Graph {
+    let mut g = Graph::default();
+    preset(&mut g, &[]);
+    g
+}
 
 /// 20 ms: one packet.
 pub const FRAME: usize = 2 * CHUNK;
@@ -131,36 +152,24 @@ pub fn beep(text: &'static str) {
     BEEP.set(Some(text));
 }
 
-struct Microphone;
-
-impl Node for Microphone {
-    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
-        block.outputs[0] = SAID.get();
-        Ok(())
-    }
+fn microphone(block: &mut Block<'_>) -> Result<(), String> {
+    block.outputs[0] = SAID.get();
+    Ok(())
 }
 
-struct Speakers;
-
-impl Node for Speakers {
-    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
-        let [mono, left, right] = block.inputs else { panic!("three inputs") };
-        PLAYED.with_borrow_mut(|sides| {
-            for (side, own) in sides.iter_mut().zip([left, right]) {
-                side.iter_mut().zip(own.iter().zip(mono)).for_each(|(s, (o, m))| *s += (o + m) * block.volume);
-            }
-        });
-        Ok(())
-    }
+fn speakers(block: &mut Block<'_>) -> Result<(), String> {
+    let [mono, left, right] = block.inputs else { panic!("three inputs") };
+    PLAYED.with_borrow_mut(|sides| {
+        for (side, own) in sides.iter_mut().zip([left, right]) {
+            side.iter_mut().zip(own.iter().zip(mono)).for_each(|(s, (o, m))| *s += (o + m) * block.volume);
+        }
+    });
+    Ok(())
 }
 
-struct Broken;
-
-impl Node for Broken {
-    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
-        block.outputs[0] = [9.0; CHUNK];
-        Err("сломался".into())
-    }
+fn broken(block: &mut Block<'_>) -> Result<(), String> {
+    block.outputs[0] = [9.0; CHUNK];
+    Err("сломался".into())
 }
 
 pub static SLOW_MAY_START: Mutex<Option<Receiver<()>>> = Mutex::new(None);
@@ -169,31 +178,32 @@ const fn percent(id: &'static str, max: f32) -> Param {
     Param { id, name: "", initial: 50.0, control: Control::Range { min: 0.0, max, step: 1.0, unit: "" } }
 }
 
-const PLAIN: Kind = Kind {
-    id: "",
-    name: "",
-    about: "",
-    inputs: MONO,
-    outputs: MONO,
-    params: &[],
-    recorded: false,
-    create: |_, _| Err("никак".into()),
-};
+pub const PLAIN: Kind = Kind::mono("", |_, _| Err("никак".into()));
 
-struct Gain;
-impl Node for Gain {
-    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
-        for sample in block.through() {
-            *sample *= 0.5;
-        }
-        Ok(())
+fn gain(block: &mut Block<'_>) -> Result<(), String> {
+    for sample in block.through() {
+        *sample *= 0.5;
     }
+    Ok(())
 }
 static NODES: &[Kind] = &[
-    Kind { id: "gain", params: &[percent("strength", 100.0)], create: |_, _| Ok(Box::new(Gain)), ..PLAIN },
-    Kind { id: "half", create: |_, _| Ok(Box::new(Gain)), ..PLAIN },
-    Kind { id: MICROPHONE, inputs: &[], create: |_, _| Ok(Box::new(Microphone)), ..PLAIN },
-    Kind { id: SPEAKERS, inputs: MONO_OR_STEREO, outputs: &[], create: |_, _| Ok(Box::new(Speakers)), ..PLAIN },
+    Kind { id: "gain", params: &[percent("strength", 100.0)], create: |_, _| Ok(Box::new(gain)), ..PLAIN },
+    Kind { id: "half", create: |_, _| Ok(Box::new(gain)), ..PLAIN },
+    Kind {
+        id: MICROPHONE,
+        role: Role::Input(Track::Microphone, Route::Send(0)),
+        inputs: &[],
+        create: |_, _| Ok(Box::new(microphone)),
+        ..PLAIN
+    },
+    Kind {
+        id: SPEAKERS,
+        role: Role::Playback,
+        inputs: MONO_OR_STEREO,
+        outputs: &[],
+        create: |_, _| Ok(Box::new(speakers)),
+        ..PLAIN
+    },
     Kind {
         id: BEEPER,
         name: "Пищалка",
@@ -210,13 +220,13 @@ static NODES: &[Kind] = &[
         create: |_, source| Ok(Box::new(Listener(source, None))),
         ..PLAIN
     },
-    Kind { id: BROKEN, create: |_, _| Ok(Box::new(Broken)), ..PLAIN },
+    Kind { id: BROKEN, create: |_, _| Ok(Box::new(broken)), ..PLAIN },
     Kind { id: REFUSED, ..PLAIN },
     Kind {
         id: SLOW,
         create: |_, _| {
             SLOW_MAY_START.lock().unwrap().take().unwrap().recv().unwrap();
-            Ok(Box::new(Broken))
+            Ok(Box::new(broken))
         },
         ..PLAIN
     },
@@ -254,7 +264,7 @@ pub fn wire(text: &str) -> Wire {
 /// beside it.
 pub fn chain(track: Track, nodes: impl IntoIterator<Item = Slot>) -> Graph {
     let end = if track == MIC { ROOM } else { SPEAKERS };
-    let mut new = Graph::default();
+    let mut new = direct();
     for slot in nodes {
         let id = slot.id.clone();
         let brings = slot.extension().is_some_and(|e| e.inputs.is_empty());
@@ -263,7 +273,16 @@ pub fn chain(track: Track, nodes: impl IntoIterator<Item = Slot>) -> Graph {
             new.wires.push(Wire::between(&id, ROOM));
             continue;
         }
-        let ways = |w: &&Wire| w.to == Port::new(end, 0) && new.after([track.source()]).contains(&&*w.from.node);
+        let ways = |w: &&Wire| {
+            w.to == Port::new(end, 0)
+                && new
+                    .after([match track {
+                        Track::Microphone => MICROPHONE,
+                        Track::People => PEOPLE,
+                        Track::Streams => STREAMS,
+                    }])
+                    .contains(&&*w.from.node)
+        };
         let last = new.wires.iter().find(ways).unwrap().clone();
         new.put_into(&id, &last);
     }
@@ -425,7 +444,7 @@ pub fn pitch(rate: u32, samples: &[f32]) -> f32 {
 
 /// A tone as somebody else would send it.
 pub fn spoken(hz: f32, level: f32, packets: usize) -> Vec<Packet> {
-    let mut sender = Studio::new(always(Graph::default()));
+    let mut sender = Studio::new(always(direct()));
     sender.devices.record(&tone(hz, level, packets * FRAME));
     let sent = sender.packets();
     assert_eq!(sent.len(), packets);

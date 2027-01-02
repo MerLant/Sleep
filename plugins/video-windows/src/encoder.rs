@@ -7,8 +7,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use sleep_plugin_kit::annexb::{NAL_IDR, NAL_SPS, nal_type, nals};
-use sleep_plugin_kit::encoding::{self, EncoderConfig, OnPacket};
+use sleep_video_common::annexb::{NAL_IDR, NAL_SPS, nal_type, nals};
+use sleep_video_common::encoding::{self, EncoderConfig, OnPacket};
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;

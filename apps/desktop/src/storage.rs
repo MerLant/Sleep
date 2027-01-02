@@ -29,7 +29,7 @@ pub fn load() -> Settings {
             if path().is_ok_and(|p| p.exists()) {
                 warn!("ignoring unreadable settings: {e:#}");
             }
-            Settings::default()
+            plugins::defaults()
         }
     }
 }

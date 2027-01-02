@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sleep_plugin_kit::programs::{App, Listen};
+use sleep_video_common::programs::{App, Listen};
 
 /// A process that is connected to PipeWire.
 #[derive(Debug, Default, Clone)]

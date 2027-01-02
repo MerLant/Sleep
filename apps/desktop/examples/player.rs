@@ -33,7 +33,7 @@ use sleep_plugin::state::{Person, State, Stream, Voice};
 use sleep_plugin::stream::{self, Codec, Received, Sink};
 use sleep_plugin::ui::{Input, Picture, Pictures, Place, Surface, What};
 use sleep_plugin::{Action, Client};
-use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig, suggested_bitrate};
+use sleep_video_common::encoding::{Encoder as _, EncoderConfig, suggested_bitrate};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 /// The examples have to encode pictures of their own, not a screen.

@@ -13,8 +13,8 @@ use objc2_core_video::{
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_video_toolbox::*;
-use sleep_plugin_kit::annexb::{NAL_IDR, START_CODE, nal_type};
-use sleep_plugin_kit::encoding::{self, EncoderConfig, OnPacket};
+use sleep_video_common::annexb::{NAL_IDR, START_CODE, nal_type};
+use sleep_video_common::encoding::{self, EncoderConfig, OnPacket};
 
 use crate::toolbox::{check, converter, created};
 

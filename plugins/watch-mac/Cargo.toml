@@ -23,4 +23,5 @@ objc2-core-video.workspace = true
 objc2-foundation.workspace = true
 objc2-video-toolbox.workspace = true
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+sleep-video-common.workspace = true
+sleep-watch-common.workspace = true

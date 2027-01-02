@@ -184,6 +184,9 @@ pub struct TrackSpec {
     /// Only for those who [subscribe](ClientCommand::VoiceSubscribe). Everybody in the
     /// channel gets the others.
     pub on_request: bool,
+    /// Media accompanying the same stream share a group, scoped to this sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Whatever the sender wants the others to know.
     pub note: String,
 }
@@ -193,12 +196,23 @@ pub const MAX_TRACK_NAME: usize = 64;
 pub const MAX_TRACK_NOTE: usize = 1024;
 
 impl TrackSpec {
+    pub fn accompanies(&self, picture: &Self) -> bool {
+        self.on_request
+            && if self.codec.is_video() {
+                self.name == picture.name
+            } else {
+                self.group.is_some() && self.group == picture.group
+            }
+    }
+
     /// Whether somebody may send all of these at once. Video has to be on request: it costs
     /// too much to be sent to those who do not look.
     pub fn all_valid(tracks: &[Self]) -> bool {
         let fine = |t: &Self| {
             let sizes = (1..=MAX_TRACK_NAME).contains(&t.name.len()) && t.note.len() <= MAX_TRACK_NOTE;
-            sizes && (t.on_request || !t.codec.is_video())
+            sizes
+                && t.group.as_ref().is_none_or(|g| (1..=MAX_TRACK_NAME).contains(&g.len()))
+                && (t.on_request || !t.codec.is_video())
         };
         let different: HashSet<_> = tracks.iter().map(|t| &t.name).collect();
         tracks.len() <= MAX_TRACKS && different.len() == tracks.len() && tracks.iter().all(fine)

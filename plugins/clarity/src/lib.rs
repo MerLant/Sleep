@@ -1,25 +1,18 @@
-use sleep_plugin::sound::{Block, Control, Kind, MONO, Node, Param};
+use sleep_plugin::sound::{Block, Control, Kind, Node, Param};
 mod filter;
 use filter::Biquad;
 
-sleep_plugin::export!(|client| {
-    client.sound().offer(NODES);
-    Ok(Box::new(()))
-});
+sleep_plugin::export!(nodes = NODES);
 pub const NODES: &[Kind] = &[Kind {
-    id: "clarity",
     name: "Разборчивость",
     about: "Убирает гул и бубнёж, подчёркивает согласные",
-    inputs: MONO,
-    outputs: MONO,
     params: &[Param {
         id: "strength",
         name: "Сила",
         initial: 50.0,
         control: Control::Range { min: 0.0, max: 100.0, step: 10.0, unit: "%" },
     }],
-    recorded: false,
-    create: |_, _| Ok(Box::new(Clarity::new())),
+    ..Kind::mono("clarity", |_, _| Ok(Box::new(Clarity::new())))
 }];
 /// Equaliser for speech: removes rumble, thins out the boom of a close
 /// microphone and brings consonants forward.

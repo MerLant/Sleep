@@ -1,4 +1,4 @@
-use sleep_plugin_kit::annexb::nals;
+use sleep_video_common::annexb::nals;
 
 #[test]
 fn splits_mixed_start_codes() {

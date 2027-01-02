@@ -21,8 +21,8 @@ use pw::spa::utils::dict::DictRef;
 use pw::stream::{StreamFlags, StreamRc};
 use pw::types::ObjectType;
 use sleep_plugin::sound::SAMPLE_RATE;
-use sleep_plugin_kit::programs::{App, Listen};
 use sleep_video_audio::Sink;
+use sleep_video_common::programs::{App, Listen};
 
 use crate::links::{Graph, Port, Program};
 

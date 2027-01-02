@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param};
+use sleep_plugin::sound::{Role, Route};
 
 use crate::page::Page;
 
@@ -33,7 +34,7 @@ const NODES: &[Kind] = &[Kind {
     inputs: &[],
     outputs: MONO,
     params: PARAMS,
-    recorded: false,
+    role: Role::Source(&[Route::Separate(0, false), Route::Play(0)]),
     create: |_, _| Ok(Box::new(Soundpad::new())),
 }];
 

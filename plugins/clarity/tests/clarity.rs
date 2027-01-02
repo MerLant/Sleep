@@ -10,7 +10,7 @@ fn removes_rumble_and_lifts_consonants() {
             let tone = std::array::from_fn(|i| {
                 0.1 * ((block * CHUNK + i) as f32 * std::f32::consts::TAU * hz / 48000.0).sin()
             });
-            node.process(&mut Block { inputs: &[tone], outputs: &mut out, packets: &mut vec![], volume: 1.0 }).unwrap();
+            node.process(&mut Block::new(&[tone], &mut out)).unwrap();
         }
         let peak = out[0].iter().fold(0.0_f32, |p, s| p.max(s.abs()));
         let gain = 20.0 * (peak / 0.1).log10();

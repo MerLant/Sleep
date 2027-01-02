@@ -37,7 +37,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-sleep-plugin-kit.workspace = true
+sleep-video-common.workspace = true
+sleep-watch-common.workspace = true
 sleep-media-core.workspace = true
 # The example bot speaks to the server by itself.
 futures-util.workspace = true

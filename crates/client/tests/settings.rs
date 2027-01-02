@@ -1,6 +1,6 @@
 use sleep_client::settings::Settings;
 use sleep_client::{Client, Fixed};
-use sleep_media_audio::graph::{self, Wire};
+use sleep_media_audio::graph::Wire;
 use sleep_protocol::UserId;
 
 fn parse(text: &str) -> Settings {
@@ -16,15 +16,10 @@ fn row<'a>(s: &'a Settings, from: &str, to: &str) -> Vec<&'a str> {
     nodes.map(|id| s.sound.slot(id).unwrap().kind()).collect()
 }
 
-fn rows(s: &Settings) -> [Vec<&str>; 2] {
-    [row(s, graph::MICROPHONE, graph::ROOM), row(s, graph::PEOPLE, graph::SPEAKERS)]
-}
-
 #[test]
-fn new_users_get_direct_wires() {
+fn no_nodes_before_plugins_offer_them() {
     let s = parse("");
-    assert!(rows(&s).iter().all(Vec::is_empty));
-    assert!(s.sound.wires.contains(&Wire::between(graph::MICROPHONE, graph::ROOM)));
+    assert!(s.sound.nodes.is_empty() && s.sound.wires.is_empty());
 }
 
 #[test]
@@ -32,7 +27,7 @@ fn a_plugin_that_is_not_allowed_does_not_run() {
     let s = parse("[sound]\nwires = [\"in:0 > pad:0\", \"pad:0 > out:0\"]\n[[sound.nodes]]\nid = \"pad\"\non = true");
     assert!(s.sound.slot("pad").unwrap().on);
     assert!(!s.running().slot("pad").unwrap().on);
-    assert_eq!(row(&s, graph::MICROPHONE, graph::ROOM), ["pad"]);
+    assert_eq!(row(&s, "in", "out"), ["pad"]);
 }
 
 #[test]
@@ -63,13 +58,15 @@ fn volumes_belong_to_a_person_on_a_server() {
 #[test]
 fn wires_and_values_survive_saving() {
     let mut s = parse("plugins = [\"gigaedge\"]");
+    s.sound.wires = vec![Wire::between("in", "out"), Wire::between("people", "speakers")];
+    s.sound.complete();
     let another = s.sound.add("clarity");
-    let first = s.sound.wires.iter().find(|w| w.from.node == graph::MICROPHONE).unwrap().clone();
+    let first = s.sound.wires.iter().find(|w| w.from.node == "in").unwrap().clone();
     s.sound.put_into(&another, &first);
 
     s.sound.nodes[0].values.insert("volume".into(), 70.0);
-    s.sound.disconnect(&Wire::between(graph::PEOPLE, graph::SPEAKERS));
-    s.sound.add(graph::ROOM);
+    s.sound.disconnect(&Wire::between("people", "speakers"));
+    s.sound.add("out");
     assert_eq!(parse(&toml::to_string_pretty(&s).unwrap()), s);
 }
 

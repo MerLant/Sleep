@@ -16,7 +16,7 @@ use objc2_core_media::{
 };
 use objc2_core_video::CVPixelBuffer;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use sleep_plugin_kit::clock::Clock;
+use sleep_watch_common::clock::Clock;
 
 const SECOND: i64 = 1_000_000_000;
 

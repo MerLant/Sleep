@@ -14,9 +14,9 @@ use openh264_plugin::{Encoder, Frame};
 use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
 use sleep_plugin::events::Listener;
 use sleep_plugin::ui::{self, Picture};
-use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig};
-use sleep_plugin_kit::watching::{Pictures, Viewer as _};
 use sleep_protocol::*;
+use sleep_video_common::encoding::{Encoder as _, EncoderConfig};
+use sleep_watch_common::watching::{Pictures, Viewer as _};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
@@ -46,6 +46,7 @@ async fn main() -> Result<()> {
     let (peer, offer, own_voice) = Peer::connect(address)?;
     // What has no note is a voice.
     let spec = |name: &str, codec, note: &str| TrackSpec {
+        group: (!note.is_empty()).then(|| "bot".into()),
         name: name.into(),
         codec,
         on_request: !note.is_empty(),

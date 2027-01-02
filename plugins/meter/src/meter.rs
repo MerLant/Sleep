@@ -15,8 +15,9 @@ pub struct Timing {
     pub peak: f32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct NodeMeter {
+    pub role: sleep_plugin::sound::Role,
     pub timing: Timing,
     /// The loudest sample lately, nominally up to 1.
     pub input: f32,
@@ -57,12 +58,10 @@ impl Clock {
 
 #[derive(Default)]
 struct Gauge {
+    reading: NodeMeter,
     clock: Clock,
     trace: Option<Trace>,
-    delay: Option<Delay>,
     now: Option<Duration>,
-    input: f32,
-    output: f32,
 }
 
 #[derive(Default)]
@@ -78,7 +77,7 @@ fn peak(ports: &[Samples]) -> f32 {
 
 impl Meter {
     pub fn tick(&mut self, track: Track, voices: &[Voice]) {
-        let active = voices.iter().filter(|v| Track::of(v) == track);
+        let active = voices.iter().filter(|v| v.track == track);
         if !active.clone().any(|v| Some(v.id) == self.example) {
             self.example = active.clone().next().map(|v| v.id);
             for gauge in self.gauges.values_mut() {
@@ -93,15 +92,17 @@ impl Meter {
         for voice in active {
             for ran in &voice.nodes {
                 let gauge = self.gauges.entry(ran.node.clone()).or_default();
+                let reading = &mut gauge.reading;
+                reading.role = ran.role;
                 *gauge.now.get_or_insert_default() += ran.took;
                 total += ran.took;
-                gauge.input = gauge.input.max(peak(&ran.inputs));
-                gauge.output = gauge.output.max(peak(&ran.outputs));
+                reading.input = reading.input.max(peak(&ran.inputs));
+                reading.output = reading.output.max(peak(&ran.outputs));
                 if Some(voice.id) == self.example
                     && let (Some(input), Some(output)) = (ran.inputs.first(), ran.outputs.first())
                 {
                     let trace = gauge.trace.get_or_insert_default();
-                    gauge.delay = Some(trace.push(&[loudness(input), loudness(output)]));
+                    reading.delay = Some(trace.push(&[loudness(input), loudness(output)]));
                 }
             }
         }
@@ -116,15 +117,10 @@ impl Meter {
     pub fn report(&mut self, track: Track, readings: &mut Readings) {
         readings.totals.insert(track, self.total.report());
         for (id, g) in &mut self.gauges {
-            readings.add(
-                id.clone(),
-                NodeMeter {
-                    timing: g.clock.report(),
-                    input: std::mem::take(&mut g.input),
-                    output: std::mem::take(&mut g.output),
-                    delay: g.delay,
-                },
-            );
+            g.reading.timing = g.clock.report();
+            readings.add(id.clone(), g.reading);
+            g.reading.input = 0.0;
+            g.reading.output = 0.0;
         }
     }
 }

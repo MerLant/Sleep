@@ -5,6 +5,12 @@ use sleep_media_core::Codec as Rtc;
 use sleep_plugin::stream::Codec as Plugin;
 use sleep_protocol::Codec as Wire;
 
+pub fn audio(codec: sleep_plugin::sound::Codec) -> Wire {
+    match codec {
+        sleep_plugin::sound::Codec::Opus => Wire::Opus,
+    }
+}
+
 pub fn of_plugin(codec: Plugin) -> Wire {
     match codec {
         Plugin::H264 => Wire::H264,

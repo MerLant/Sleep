@@ -10,8 +10,8 @@ use pinray::{
     CaptureEvent, CaptureSession, CaptureSource, CursorMode, FrameData, PinrayError, PixelFormat, SourceId,
     VideoCaptureTarget,
 };
-use sleep_plugin_kit::capture::{self, Kind, Request, Sink, Source};
-use sleep_plugin_kit::encoding::{Encoding, Frames};
+use sleep_video_common::capture::{self, Kind, Request, Sink, Source};
+use sleep_video_common::encoding::{Encoding, Frames};
 
 use crate::codec::{Encoder, Frame};
 

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use openh264_plugin::Frame;
 use sleep_plugin::events::Listener;
 use sleep_plugin::ui::{self, Image, Picture};
-use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
-use sleep_plugin_kit::watching::{Pictures, Viewer};
+use sleep_video_common::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
+use sleep_watch_common::watching::{Pictures, Viewer};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use sleep_plugin_video_windows::gpu::{Gpu, Usage, from_system, to_system};

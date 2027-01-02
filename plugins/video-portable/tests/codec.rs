@@ -2,8 +2,8 @@ use std::sync::{Arc, mpsc};
 
 use sleep_plugin::events::Listener;
 use sleep_plugin::ui::{self, Picture};
-use sleep_plugin_kit::encoding::{Encoder as _, EncoderConfig};
-use sleep_plugin_kit::watching::{Pictures, Viewer as _};
+use sleep_video_common::encoding::{Encoder as _, EncoderConfig};
+use sleep_watch_common::watching::{Pictures, Viewer as _};
 
 use sleep_plugin_video_portable::codec::{Encoder, Frame};
 

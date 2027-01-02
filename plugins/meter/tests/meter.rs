@@ -28,25 +28,22 @@ fn watches_only_while_visible_and_draws_the_right_card() {
     }));
     panel.view();
     let Action::Sound(sound::Action::Watch(watch)) = rx.try_recv().unwrap() else { panic!() };
+    let input = sound::Role::Input(sound::Track::Microphone, sound::Route::Send(0));
+    let output =
+        sound::Role::Exit(&sound::Exit { codec: sound::Codec::Opus, on_request: None, media: &[], monitor: None });
+    let ran = |node: &str, role, took, outputs| Ran { node: node.into(), role, took, inputs: vec![], outputs };
+    let nodes = vec![
+        ran("in", input, Duration::from_micros(20), vec![[0.4; CHUNK]]),
+        ran("out", output, Duration::ZERO, vec![]),
+    ];
+    let work: Work = Arc::new([Voice { id: 0, source: Source::Microphone, track: sound::Track::Microphone, nodes }]);
     for _ in 0..10 {
-        watch.send(Arc::new(Work {
-            voices: vec![Voice {
-                id: 0,
-                source: Source::Microphone,
-                speaks: true,
-                nodes: vec![Ran {
-                    node: "in".into(),
-                    took: Duration::from_micros(20),
-                    inputs: vec![],
-                    outputs: vec![[0.4; CHUNK]],
-                }],
-            }],
-        }));
+        watch.send(work.clone());
     }
     assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Action::Ui(ui::Action::Redraw))));
     let parts = panel.view();
     assert_eq!(parts[0].place, Place::At(Region::Card("in".into()), Side::After));
-    assert_eq!(parts[1].place, Place::At(Region::Graph, Side::After));
+    assert_eq!(parts[2].place, Place::At(Region::Graph, Side::After));
     client.set_state(Default::default());
     assert!(panel.view().is_empty() && !watch.is_heard());
 }

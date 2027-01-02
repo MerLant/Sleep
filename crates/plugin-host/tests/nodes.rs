@@ -4,9 +4,7 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use sleep_plugin::export::Exports;
-use sleep_plugin::sound::{CHUNK, MONO};
-
-use sleep_plugin::sound::{Block, Kind, Node, Source};
+use sleep_plugin::sound::{Block, CHUNK, Kind, Node, Source};
 use sleep_plugin_host::loader::Plugin;
 use sleep_plugin_host::nodes::create;
 
@@ -30,18 +28,9 @@ impl Node for Bad {
     }
 }
 
-static BAD: &Kind = &Kind {
-    id: "bad",
-    name: "",
-    about: "",
-    inputs: MONO,
-    outputs: MONO,
-    params: &[],
-    recorded: false,
-    create: |directory, _| {
-        if directory == Path::new("/refuse") { Err("не хочу".into()) } else { Ok(Box::new(Bad(0.0))) }
-    },
-};
+static BAD: &Kind = &Kind::mono("bad", |directory, _| {
+    if directory == Path::new("/refuse") { Err("не хочу".into()) } else { Ok(Box::new(Bad(0.0))) }
+});
 
 #[test]
 fn failures_are_contained() {
@@ -50,7 +39,7 @@ fn failures_are_contained() {
         let mut node = create(plugin("/bad"), BAD, Source::Microphone).unwrap();
         node.configure(&[how]);
         let mut output = [[0.0; CHUNK]];
-        let mut block = Block { inputs: &[[0.5; CHUNK]], outputs: &mut output, volume: 1.0, packets: &mut vec![] };
+        let mut block = Block::new(&[[0.5; CHUNK]], &mut output);
         assert!(node.process(&mut block).unwrap_err().contains(expected));
     }
 }
@@ -69,16 +58,7 @@ impl Drop for Slow {
 }
 
 static DESTROYED: Mutex<Option<mpsc::Sender<ThreadId>>> = Mutex::new(None);
-static SLOW: &Kind = &Kind {
-    id: "slow",
-    name: "",
-    about: "",
-    inputs: MONO,
-    outputs: MONO,
-    params: &[],
-    recorded: false,
-    create: |_, _| Ok(Box::new(Slow(DESTROYED.lock().unwrap().clone().unwrap()))),
-};
+static SLOW: &Kind = &Kind::mono("slow", |_, _| Ok(Box::new(Slow(DESTROYED.lock().unwrap().clone().unwrap()))));
 
 #[test]
 fn a_node_is_destroyed_on_another_thread() {

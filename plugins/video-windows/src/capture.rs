@@ -5,9 +5,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use sleep_plugin_kit::capture::{self, Kind, Request, Sink, Source};
-use sleep_plugin_kit::encoding::{Encoding, Frames};
-use sleep_plugin_kit::panel::add_pictures;
+use sleep_video_common::capture::{self, Kind, Request, Sink, Source};
+use sleep_video_common::encoding::{Encoding, Frames};
+use sleep_video_common::panel::add_pictures;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;

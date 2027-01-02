@@ -117,6 +117,12 @@ impl AppView {
         match action {
             // Has never left its thread.
             ui::Action::Redraw => {}
+            ui::Action::Monitor(check) => {
+                if self.nodes.visible {
+                    self.nodes.monitor = Some(folder);
+                    self.nodes.check = check;
+                }
+            }
             ui::Action::Notify(text) => self.notify(text, cx),
             ui::Action::Open(page) => {
                 if self.stage == Stage::Main {
@@ -192,6 +198,7 @@ impl AppView {
         };
         let seen = Seen {
             graph: self.nodes.visible,
+            check: self.nodes.check,
             topic: self.session.selected,
             page,
             stage: self.center == Center::Content,

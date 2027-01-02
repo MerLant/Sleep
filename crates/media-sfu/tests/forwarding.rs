@@ -60,8 +60,13 @@ fn track_of(user: i64, name: &str, kind: TrackKind) -> Track {
 const VOICE: &str = "voice";
 
 fn sends(streams: &[&str]) -> Vec<TrackSpec> {
-    let spec =
-        |name: &str, codec, on_request| TrackSpec { name: name.into(), codec, on_request, note: name.to_uppercase() };
+    let spec = |name: &str, codec, on_request| TrackSpec {
+        group: None,
+        name: name.into(),
+        codec,
+        on_request,
+        note: name.to_uppercase(),
+    };
     let both = [(Codec::H264, TrackKind::Video), (Codec::Opus, TrackKind::Audio)];
     let streams = streams.iter().flat_map(|n| both.map(|(codec, kind)| spec(&track_of(1, n, kind).name, codec, true)));
     [spec(VOICE, Codec::Opus, false)].into_iter().chain(streams).collect()
@@ -404,6 +409,7 @@ async fn every_codec_finds_its_way() {
     let a = rig.join(1, 10).await;
     let b = rig.join(2, 10).await;
     let spec = |(codec, ..): &(Codec, _, _, _)| TrackSpec {
+        group: None,
         name: format!("{codec:?}"),
         codec: *codec,
         on_request: true,

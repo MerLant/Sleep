@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(windows)'.dependencies]
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+sleep-video-common.workspace = true
 sleep-video-audio.workspace = true
 # `windows::core::implement` refers to it.
 windows-core.workspace = true
@@ -47,3 +47,6 @@ windows = { workspace = true, features = [
 # The other codec, to check that they understand each other.
 [target.'cfg(windows)'.dev-dependencies]
 openh264.workspace = true
+
+[dev-dependencies]
+sleep-watch-common.workspace = true

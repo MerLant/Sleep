@@ -28,6 +28,7 @@ pub struct Seen {
     pub stage: bool,
     /// The nodes and wires.
     pub graph: bool,
+    pub check: Option<sound::Check>,
 }
 
 struct Running {
@@ -170,15 +171,17 @@ impl Client {
         self.stop_receiving(|model, r| !can_receive(model, r.user, r.stream));
     }
 
-    /// Beside what everybody gets: the pictures that plugins want, and the sounds on request of the
-    /// same people.
+    /// Only the selected pictures and their attached audio.
     fn subscribe(&mut self) {
         let all = self.plugins.receiving.iter().flat_map(|r| {
             let tracks = self.model.voice.get(&r.user).map(|v| &*v.tracks).unwrap_or_default();
-            let wanted = |t: &&TrackSpec| t.on_request && (!t.codec.is_video() || t.name == r.stream.to_string());
+            let name = r.stream.to_string();
+            let picture = tracks.iter().find(|t| t.codec.is_video() && t.name == name);
+            let wanted = move |t: &&TrackSpec| picture.is_some_and(|p| t.accompanies(p));
             tracks.iter().filter(wanted).map(|t| (r.user, t.clone()))
         });
-        let all: Vec<_> = all.collect();
+        let mut seen = std::collections::HashSet::new();
+        let all: Vec<_> = all.filter(|(user, t)| seen.insert((*user, t.name.clone()))).collect();
         if self.plugins.subscribed != all {
             let track = |(user_id, spec): &(UserId, TrackSpec)| Track { user_id: *user_id, name: spec.name.clone() };
             self.backend.send(Order::Subscribe(all.iter().map(track).collect()));
@@ -217,10 +220,13 @@ impl Client {
         match action {
             Action::Ui(action) => return Some(Update::PluginUi(&plugin.folder, action)),
             Action::Sound(action) => self.sound_action(plugin, action),
-            Action::Stream(stream::Action::Start { room, codec, note, feed }) => {
+            Action::Stream(stream::Action::Start { room, codec, note, audio, feed }) => {
                 let number = self.plugins.streamed + 1;
                 let codec = codecs::of_plugin(codec);
-                let spec = TrackSpec { name: number.to_string(), codec, on_request: true, note };
+                let group = audio
+                    .filter(|id| self.settings().usable(id).is_some_and(|e| e.plugin == plugin.folder))
+                    .map(str::to_owned);
+                let spec = TrackSpec { name: number.to_string(), codec, on_request: true, note, group };
                 // The user may add exits at any time.
                 let room_left = self.plugins.streaming.len() < MAX_TRACKS - MAX_EXITS;
                 let fits = room_left && TrackSpec::all_valid(std::slice::from_ref(&spec));
@@ -264,11 +270,10 @@ impl Client {
                 if let Err(e) = sleep_media_audio::add_nodes(&plugin.folder, kinds, create) {
                     return self.backend.notice(format!("Узлы плагина «{}» не добавлены: {e}", plugin.folder));
                 }
-                // Those that are in the graph already can run now.
-                self.change_sound(|graph| {
-                    kinds.iter().for_each(|kind| graph.introduce(kind));
-                    graph.complete();
-                });
+                let running = |e: &&Extension| self.plugins.host(e.plugin).is_some();
+                let enabled: Vec<_> =
+                    sleep_media_audio::extensions().into_iter().filter(running).map(|e| &**e).collect();
+                self.change_sound(|graph| graph.install(&enabled));
             }
             sound::Action::Configure { node, param, value } => {
                 if own(&node) {
@@ -374,6 +379,7 @@ impl Client {
             nodes: vec![],
             wires: self.settings().sound.wires.iter().map(wire).collect(),
             graph: seen.graph,
+            check: seen.check,
         }
     }
 }

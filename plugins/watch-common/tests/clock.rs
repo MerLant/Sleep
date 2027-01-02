@@ -1,4 +1,4 @@
-use sleep_plugin_kit::clock::Clock;
+use sleep_watch_common::clock::Clock;
 
 const SECOND: i64 = 1_000_000_000;
 const FRAME: i64 = SECOND / 60;

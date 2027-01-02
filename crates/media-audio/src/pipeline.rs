@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use sleep_plugin::sound::{Block, Node, Packet, Ran, Samples, Source};
+use sleep_plugin::sound::{Block, Node, Packet, Ran, Role, Samples, Source};
 
 use crate::CHUNK;
 use crate::extension::Extension;
-use crate::graph::{self, Graph, Port, Track, Wire};
+use crate::graph::{Graph, Track};
 
 type Created = Result<Box<dyn Node>, String>;
 
@@ -40,25 +40,19 @@ struct Slot {
     inputs: Vec<Vec<usize>>,
     /// Where the first of its outputs is.
     first: usize,
+    voice: bool,
 }
 
-impl Slot {
-    fn new(id: &str, extension: &'static Extension, source: Source, values: Vec<f32>) -> Self {
+impl State {
+    fn load(extension: &'static Extension, source: Source) -> Self {
         let (tx, rx) = mpsc::channel();
         // If the thread does not start, `tx` is dropped, which is an error, too.
         let _ = std::thread::Builder::new().name("audio-node".into()).spawn(move || tx.send(extension.create(source)));
-        Self { id: id.into(), extension, values, state: State::Loading(rx), inputs: vec![], first: 0 }
+        Self::Loading(rx)
     }
+}
 
-    fn configure(&mut self, values: Vec<f32>) {
-        if self.values != values {
-            if let State::Ready(node) = &mut self.state {
-                node.configure(&values);
-            }
-            self.values = values;
-        }
-    }
-
+impl Slot {
     /// Gives it time to load.
     fn wait(&mut self, patience: Duration) {
         let State::Loading(coming) = &self.state else { return };
@@ -92,6 +86,7 @@ impl Slot {
 /// The nodes of one source, which are not shared with any other.
 pub struct Pipeline {
     pub track: Track,
+    pub speaking: bool,
     pub source: Source,
     /// In an order in which every node comes after those it hears. Only those that
     /// can be heard, or that listen.
@@ -105,43 +100,32 @@ pub struct Pipeline {
 impl Pipeline {
     /// Without any nodes yet.
     pub fn new(track: Track, source: Source) -> Self {
-        Self { track, source, slots: vec![], sounds: vec![], ran: None }
+        Self { track, source, speaking: false, slots: vec![], sounds: vec![], ran: None }
     }
 
     /// Nodes that stay keep their state, wherever they move.
     pub fn configure(&mut self, graph: &Graph) {
-        let plan = Plan::new(self.track, graph);
-        let mut old = std::mem::take(&mut self.slots);
-        let mut firsts = vec![];
-        let mut size = 0;
-        for (_, extension) in &plan.order {
-            firsts.push(size);
-            size += extension.outputs.len();
-        }
-        let place = |port: &Port| {
-            let node = plan.order.iter().position(|(s, _)| s.id == port.node)?;
-            Some(firsts[node] + port.number as usize)
-        };
-        let feeds = |node: &str, input: u32| plan.feeds(node, input).into_iter().filter_map(place).collect::<Vec<_>>();
-        for ((wired, extension), first) in plan.order.iter().zip(&firsts) {
-            let values = extension.values(&wired.values);
-            let kept = old
-                .iter()
-                .position(|s| *s.id == wired.id && s.extension.id == extension.id)
-                .map(|i| old.swap_remove(i));
-            let mut slot = match kept {
-                Some(mut slot) => {
-                    slot.configure(values);
-                    slot
-                }
-                None => Slot::new(&wired.id, extension, self.source, values),
-            };
-            slot.inputs = (0..extension.inputs.len() as u32).map(|i| feeds(&wired.id, i)).collect();
-            slot.first = *first;
-            self.slots.push(slot);
-        }
+        let track = self.track;
+        let sources = graph.nodes.iter().filter_map(|s| {
+            let e = s.extension()?;
+            let of = if let Role::Input(t, _) = e.role { t } else { Track::Microphone };
+            (s.on && e.inputs.is_empty() && of == track).then_some(s.id.as_str())
+        });
+        let live = graph.after(sources);
+        let old = std::mem::take(&mut self.slots);
         self.sounds.clear();
-        self.sounds.resize(size, SILENCE);
+        let mut plan = Plan { graph, live, old, pipeline: self };
+        for slot in &graph.nodes {
+            let Some(e) = slot.extension().filter(|e| slot.on && e.outputs.is_empty()) else { continue };
+            // Nobody is sent back.
+            if track != Track::Microphone && matches!(e.role, Role::Exit(_)) {
+                continue;
+            }
+            if plan.live.contains(&slot.id.as_str()) {
+                plan.visit(&slot.id);
+            }
+        }
+        self.slots.sort_by_key(|s| !s.extension.inputs.is_empty());
     }
 
     /// Gives all nodes time to load.
@@ -166,22 +150,25 @@ impl Pipeline {
             let inputs: Vec<_> = slot.inputs.iter().map(|from| sum(before, from)).collect();
             let outputs = &mut own[..slot.extension.outputs.len()];
             outputs.fill(SILENCE);
-            let is_ours = slot.extension.id == self.track.source();
-            let mut packets = if is_ours { packets.to_vec() } else { vec![] };
+            let is_ours = matches!(slot.extension.role, Role::Input(t,_) if t==self.track);
+            let packets = if is_ours { packets.to_vec() } else { vec![] };
             let start = self.ran.as_ref().map(|_| Instant::now());
-            let result = slot.process(&mut Block { inputs: &inputs, outputs, volume, packets: &mut packets });
+            let mut block = Block { volume, packets, ..Block::new(&inputs, outputs) };
+            let result = slot.process(&mut block);
+            self.speaking |= result.is_none() && slot.voice && block.speaking;
             let took = start.map(|time| time.elapsed()).unwrap_or_default();
             if muted && is_ours {
-                outputs.fill(SILENCE);
+                block.outputs.fill(SILENCE);
             }
-            if slot.extension.id == graph::ROOM {
-                sent.extend(packets.into_iter().map(|p| (slot.id.clone(), p)));
+            if matches!(slot.extension.role, Role::Exit(_)) {
+                sent.extend(block.packets.into_iter().map(|p| (slot.id.clone(), p)));
             }
             if let Some(e) = result {
                 failed(format!("{}: {e}", slot.extension.name));
             }
             if let Some(ran) = self.ran.as_mut().filter(|_| matches!(slot.state, State::Ready(_))) {
-                ran.push(Ran { node: slot.id.clone(), took, inputs, outputs: outputs.to_vec() });
+                let (node, role) = (slot.id.clone(), slot.extension.role);
+                ran.push(Ran { node, role, took, inputs, outputs: outputs.to_vec() });
             }
         }
         sent
@@ -215,59 +202,57 @@ fn sum(sounds: &[Samples], from: &[usize]) -> Samples {
 struct Plan<'a> {
     graph: &'a Graph,
     /// Those that this source gets to.
-    wires: Vec<&'a Wire>,
-    order: Vec<(&'a graph::Slot, &'static Extension)>,
+    live: Vec<&'a str>,
+    old: Vec<Slot>,
+    pipeline: &'a mut Pipeline,
 }
 
-impl<'a> Plan<'a> {
-    fn new(track: Track, graph: &'a Graph) -> Self {
-        // Those that bring sound of their own do it once, with the microphone.
-        let brings = |s: &&graph::Slot| {
-            let of = Track::ALL.into_iter().find(|t| t.source() == s.kind()).unwrap_or(Track::Microphone);
-            s.extension().is_some_and(|e| e.inputs.is_empty()) && of == track
-        };
-        let live = graph.after(graph.nodes.iter().filter(brings).map(|s| s.id.as_str()));
-        let wires = graph.wires.iter().filter(|w| live.contains(&w.from.node.as_str())).collect();
-        let mut new = Self { graph, wires, order: vec![] };
-        for slot in &graph.nodes {
-            // Nobody is sent back.
-            let may = track == Track::Microphone || slot.kind() != graph::ROOM;
-            let listens = may && new.running(&slot.id).is_some_and(|e| e.outputs.is_empty());
-            if listens && new.wires.iter().any(|w| w.to.node == slot.id) {
-                new.visit(&slot.id);
-            }
+impl Plan<'_> {
+    /// Build upstream slots first so their output offsets are already known.
+    fn visit(&mut self, node: &str) -> Option<usize> {
+        if let Some(slot) = self.pipeline.slots.iter().find(|s| &*s.id == node) {
+            return Some(slot.first);
         }
-        new.order.sort_by_key(|(_, e)| !e.inputs.is_empty());
-        new
+        let wired = self.graph.slot(node).filter(|s| s.on)?;
+        let extension = wired.extension()?;
+        let inputs = (0..extension.inputs.len() as u32).map(|i| self.feeds(node, i)).collect();
+        let values = extension.values(&wired.values);
+        let same = |s: &Slot| &*s.id == node && s.extension.id == extension.id;
+        let (id, state) = if let Some(i) = self.old.iter().position(same) {
+            let mut slot = self.old.swap_remove(i);
+            if slot.values != values
+                && let State::Ready(node) = &mut slot.state
+            {
+                node.configure(&values);
+            }
+            (slot.id, slot.state)
+        } else {
+            (node.into(), State::load(extension, self.pipeline.source))
+        };
+        let first = self.pipeline.sounds.len();
+        let voice = match extension.role {
+            Role::Exit(_) => self.graph.note(node).is_empty(),
+            _ => self.pipeline.track != Track::Streams,
+        };
+        self.pipeline.sounds.resize(first + extension.outputs.len(), SILENCE);
+        self.pipeline.slots.push(Slot { id, extension, values, state, inputs, first, voice });
+        Some(first)
     }
 
-    fn running(&self, node: &str) -> Option<&'static Extension> {
-        self.graph.slot(node).filter(|s| s.on).and_then(graph::Slot::extension)
-    }
-
-    /// The outputs that are heard at an input. Nodes that do not run let through.
-    fn feeds(&self, node: &str, input: u32) -> Vec<&'a Port> {
+    /// Missing and disabled nodes pass each input through to the matching output.
+    fn feeds(&mut self, node: &str, input: u32) -> Vec<usize> {
         let mut feeds = vec![];
-        for wire in self.wires.iter().filter(|w| w.to.node == node && w.to.number == input) {
-            if self.running(&wire.from.node).is_some() {
-                feeds.push(&wire.from);
+        for wire in &self.graph.wires {
+            if wire.to.node != node || wire.to.number != input || !self.live.contains(&wire.from.node.as_str()) {
+                continue;
+            }
+            let from = &wire.from;
+            if let Some(first) = self.visit(&from.node) {
+                feeds.push(first + from.number as usize);
             } else {
-                feeds.extend(self.feeds(&wire.from.node, wire.from.number));
+                feeds.extend(self.feeds(&from.node, from.number));
             }
         }
         feeds
-    }
-
-    /// There are no circles among the wires.
-    fn visit(&mut self, node: &str) {
-        let Some(slot) = self.graph.slot(node).filter(|s| s.on) else { return };
-        let Some(extension) = slot.extension() else { return };
-        if self.order.iter().any(|(s, _)| s.id == node) {
-            return;
-        }
-        for input in 0..extension.inputs.len() as u32 {
-            self.feeds(node, input).into_iter().for_each(|port| self.visit(&port.node));
-        }
-        self.order.push((slot, extension));
     }
 }

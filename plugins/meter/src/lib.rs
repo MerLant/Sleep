@@ -10,37 +10,16 @@ use meter::Meter;
 use readings::{Lag, Readings};
 use sleep_plugin::{
     Client, Plugin,
-    sound::{Source, Voice, Watching, Work},
+    sound::{Role, Watching, Work},
     state::Wire,
     ui::{self, Color, Part, Region, Shape},
 };
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 
 sleep_plugin::export!(|client| Ok(Box::new(Panel { client, session: None })));
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Track {
-    Microphone,
-    People,
-    Streams,
-}
-impl Track {
-    const ALL: [Self; 3] = [Self::Microphone, Self::People, Self::Streams];
-    fn of(v: &Voice) -> Self {
-        match v.source {
-            Source::Microphone => Self::Microphone,
-            Source::Person(_) if v.speaks => Self::People,
-            Source::Person(_) => Self::Streams,
-        }
-    }
-    fn source(self) -> &'static str {
-        match self {
-            Self::Microphone => "in",
-            Self::People => "people",
-            Self::Streams => "streams",
-        }
-    }
-}
+pub use sleep_plugin::sound::Track;
+const ALL: [Track; 3] = [Track::Microphone, Track::People, Track::Streams];
 
 struct Panel {
     client: Client,
@@ -55,7 +34,7 @@ struct Session {
 
 impl Session {
     fn start(client: Client, wires: Vec<Wire>) -> Self {
-        let (send, work) = mpsc::sync_channel::<(u64, Arc<Work>)>(20);
+        let (send, work) = mpsc::sync_channel::<(u64, Work)>(20);
         let (report, reports) = mpsc::sync_channel(1);
         let mut tick = 0;
         let watch = client.sound().watch(move |block| {
@@ -63,16 +42,16 @@ impl Session {
             let _ = send.try_send((tick, block));
         });
         std::thread::spawn(move || {
-            let mut meters = Track::ALL.map(|track| (track, Meter::default()));
+            let mut meters = ALL.map(|track| (track, Meter::default()));
             let mut last = 0;
             for (tick, block) in work {
                 // Never compare across lost blocks.
                 if tick != last + 1 {
-                    meters = Track::ALL.map(|track| (track, Meter::default()));
+                    meters = ALL.map(|track| (track, Meter::default()));
                 }
                 last = tick;
                 for (track, meter) in &mut meters {
-                    meter.tick(*track, &block.voices);
+                    meter.tick(*track, &block);
                 }
                 if tick % 10 != 0 {
                     continue;
@@ -127,12 +106,25 @@ impl Plugin for Panel {
             lines.push(ui::canvas((120.0, 3.0), bars));
             parts.push(Part::after(Region::Card(id.to_string()), ui::column(lines).gap(2.0)));
         }
-        for (track, name, end) in [
-            (Track::Microphone, "Ваш голос", "out"),
-            (Track::People, "Голоса собеседников", "speakers"),
-            (Track::Streams, "Стримы", "speakers"),
-        ] {
-            let Some(way) = readings.way(&state.wires, track, end) else { continue };
+        for (source, node) in &readings.nodes {
+            let Role::Input(track, _) = node.role else { continue };
+            let name = match track {
+                Track::Microphone => "Ваш голос",
+                Track::People => "Голоса собеседников",
+                Track::Streams => "Стримы",
+            };
+            let ways = readings.nodes.iter().filter(|(_, n)| {
+                matches!(
+                    (track, n.role),
+                    (Track::Microphone, Role::Exit(_)) | (Track::People | Track::Streams, Role::Playback)
+                )
+            });
+            let Some(way) = ways
+                .filter_map(|(end, _)| readings.way(&state.wires, track, source, end))
+                .find(|w| w.lag != Lag::Nowhere)
+            else {
+                continue;
+            };
             let late = match way.lag {
                 Lag::Known { shortest, longest } if shortest != longest => {
                     format!("задержка {}–{} мс", number(shortest), number(longest))

@@ -35,10 +35,6 @@ pub struct Offer {
     pub codec: Codec,
     /// Without it, nothing is heard.
     pub sound: Option<Sound>,
-    /// Names with the largest width and height. At first, the first one is chosen.
-    pub sizes: &'static [(&'static str, (u32, u32))],
-    /// Frames per second. At first, the last one is chosen.
-    pub rates: &'static [u32],
     /// More to set. The values come in [`Request::options`]: see [`option`].
     pub options: &'static [Param],
 }
@@ -177,8 +173,10 @@ fn write(file: &Path, values: &Values) {
     }
 }
 
-pub const SIZES: &[(&str, (u32, u32))] = &[("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("4K", (3840, 2160))];
-pub const RATES: &[u32] = &[30, 60];
+/// Names with the largest width and height. The first is the default.
+const SIZES: &[(&str, (u32, u32))] = &[("1080p", (1920, 1080)), ("1440p", (2560, 1440)), ("4K", (3840, 2160))];
+/// Frames per second. The last is the default.
+const RATES: &[u32] = &[30, 60];
 
 const ADAPTIVE: Param =
     Param { id: "adaptive", name: "Подстраивать под сеть", initial: 1.0, control: Control::Switch };
@@ -216,11 +214,11 @@ struct Basics {
 impl Basics {
     fn open(offer: Offer, values: &Values, shown: Option<&Request>) -> Self {
         let value = |name: &str| values.get(name).map(String::as_str);
-        let size = offer.sizes.iter().position(|(name, size)| match shown {
+        let size = SIZES.iter().position(|(name, size)| match shown {
             Some(shown) => *size == (shown.max_width, shown.max_height),
             None => value("size") == Some(name),
         });
-        let rate = offer.rates.iter().position(|r| match shown {
+        let rate = RATES.iter().position(|r| match shown {
             Some(shown) => *r == shown.fps,
             None => value("rate") == Some(&r.to_string()),
         });
@@ -245,7 +243,7 @@ impl Basics {
             shown: shown.map(|s| s.source.clone()),
             levels: everything.into_iter().chain(apps).collect(),
             size: size.unwrap_or(0),
-            rate: rate.unwrap_or(offer.rates.len().saturating_sub(1)),
+            rate: rate.unwrap_or(RATES.len() - 1),
             options: offer.options.iter().map(|p| option(shown.map_or(values, |s| &s.options), p)).collect(),
             adaptive: shown.map_or(value(ADAPTIVE.id) != Some("off"), |s| s.adaptive),
         };
@@ -398,8 +396,8 @@ impl Basics {
                 section(what, [sources.grow().scroll(), look]).grow().min_height(340.0)
             }
         };
-        let sizes = self.offer.sizes.iter().enumerate();
-        let rates = self.offer.rates.iter().enumerate();
+        let sizes = SIZES.iter().enumerate();
+        let rates = RATES.iter().enumerate();
         let quality = wrap([
             wrap(sizes.map(|(i, (name, _))| choice(format!("size:{i}"), *name, i == self.size))),
             wrap(rates.map(|(i, r)| choice(format!("rate:{i}"), format!("{r} к/с"), i == self.rate))),
@@ -438,8 +436,8 @@ impl Basics {
                     self.adaptive = value != 0.0;
                 }
             }
-            ("size", i) => self.size = index(i, self.offer.sizes.len()).unwrap_or(self.size),
-            ("rate", i) => self.rate = index(i, self.offer.rates.len()).unwrap_or(self.rate),
+            ("size", i) => self.size = index(i, SIZES.len()).unwrap_or(self.size),
+            ("rate", i) => self.rate = index(i, RATES.len()).unwrap_or(self.rate),
             _ => {
                 let option = self.offer.options.iter().position(|p| p.id == id);
                 if let (Some(i), Input::Value(value)) = (option, input) {
@@ -450,12 +448,12 @@ impl Basics {
     }
 
     fn request(&self) -> Option<Request> {
-        let (_, (max_width, max_height)) = *self.offer.sizes.get(self.size)?;
+        let (_, (max_width, max_height)) = *SIZES.get(self.size)?;
         Some(Request {
             source: self.source.clone()?,
             max_width,
             max_height,
-            fps: *self.offer.rates.get(self.rate)?,
+            fps: *RATES.get(self.rate)?,
             adaptive: self.adaptive,
             options: self.options().collect(),
         })
@@ -485,8 +483,8 @@ impl Basics {
             })
             .collect();
         let apps = (!apps.is_empty()).then(|| ("apps", apps.join("\n")));
-        let size = self.offer.sizes.get(self.size).map(|(name, _)| ("size", (*name).to_owned()));
-        let rate = self.offer.rates.get(self.rate).map(|r| ("rate", r.to_string()));
+        let size = SIZES.get(self.size).map(|(name, _)| ("size", (*name).to_owned()));
+        let rate = RATES.get(self.rate).map(|r| ("rate", r.to_string()));
         let adaptive = Some((ADAPTIVE.id, if self.adaptive { "on" } else { "off" }.to_owned()));
         [everything, apps, size, rate, adaptive]
             .into_iter()

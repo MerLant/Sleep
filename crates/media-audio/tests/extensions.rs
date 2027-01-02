@@ -1,7 +1,7 @@
 mod common;
 
 use common::{BEEPER, install};
-use sleep_media_audio::{Control, Extension, MONO, Param, Values, add_nodes};
+use sleep_media_audio::{Control, Extension, Param, Values, add_nodes};
 use sleep_plugin::sound::Kind;
 
 #[test]
@@ -19,16 +19,7 @@ fn bad_values_are_repaired() {
 #[test]
 fn an_id_is_taken_once() {
     install();
-    const KIND: Kind = Kind {
-        id: "taken",
-        name: "",
-        about: "",
-        inputs: MONO,
-        outputs: MONO,
-        params: &[],
-        recorded: false,
-        create: |_, _| Err("не нужно".into()),
-    };
+    const KIND: Kind = Kind::mono("taken", |_, _| Err("не нужно".into()));
     let add = |plugin, kinds| add_nodes(plugin, kinds, |_, _| Err("не нужно".into()));
     assert_eq!(add("first", &[KIND]), Ok(()));
     // Again, with something new.

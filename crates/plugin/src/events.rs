@@ -14,6 +14,16 @@ impl<E> Clone for Events<E> {
 }
 
 impl<E> Events<E> {
+    pub(crate) fn new(callback: Option<Callback<E>>) -> Self {
+        Self(Arc::new(Mutex::new(callback)))
+    }
+
+    pub(crate) fn replace(&self, callback: Option<Callback<E>>) {
+        // Release the lock before dropping the old callback.
+        let old = std::mem::replace(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner), callback);
+        drop(old);
+    }
+
     pub fn send(&self, event: E) {
         if let Some(callback) = &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
             callback(event);
@@ -45,7 +55,7 @@ pub struct Listener<E>(Events<E>);
 
 impl<E> Listener<E> {
     pub fn new(callback: impl FnMut(E) + Send + 'static) -> Self {
-        Self(Events(Arc::new(Mutex::new(Some(Box::new(callback))))))
+        Self(Events::new(Some(Box::new(callback))))
     }
 
     pub fn events(&self) -> Events<E> {
@@ -55,7 +65,6 @@ impl<E> Listener<E> {
 
 impl<E> Drop for Listener<E> {
     fn drop(&mut self) {
-        let callback = self.0.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-        drop(callback);
+        self.0.replace(None);
     }
 }

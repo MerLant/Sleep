@@ -50,8 +50,15 @@ fn guard(f: &mut dyn FnMut()) -> bool {
 ///     Ok(Box::new(()))
 /// });
 /// ```
+/// For a plugin that only offers nodes, use `sleep_plugin::export!(nodes = NODES)`.
 #[macro_export]
 macro_rules! export {
+    (nodes = $nodes:expr) => {
+        $crate::export!(|client| {
+            client.sound().offer($nodes);
+            Ok(Box::new(()))
+        });
+    };
     ($open:expr) => {
         #[unsafe(no_mangle)]
         pub static SLEEP_PLUGIN: $crate::export::Header =

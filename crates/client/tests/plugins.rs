@@ -6,7 +6,7 @@ use std::time::Duration;
 use sleep_client::settings::Settings;
 use sleep_client::{Client, Fixed, Incoming, Seen, Update};
 use sleep_plugin::export::Exports;
-use sleep_plugin::sound::{self, Block, Control, Kind, Node, Param};
+use sleep_plugin::sound::{Block, Control, Kind, Param};
 use sleep_plugin::stream;
 use sleep_plugin::ui::{Input, Part, Region, text};
 use sleep_plugin::{Client as Api, Open, Plugin as Draws, state};
@@ -15,7 +15,7 @@ use sleep_protocol::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 fn picture(name: &str) -> TrackSpec {
-    TrackSpec { name: name.into(), codec: Codec::H264, on_request: true, note: "note".into() }
+    TrackSpec { group: None, name: name.into(), codec: Codec::H264, on_request: true, note: "note".into() }
 }
 
 /// What everybody has, and these streams.
@@ -24,27 +24,14 @@ fn own_tracks(streams: impl Iterator<Item = TrackSpec>) -> Vec<TrackSpec> {
     [sound("out", false), sound("out-2", true)].into_iter().chain(streams).collect()
 }
 
-struct Nothing;
-impl Node for Nothing {
-    fn process(&mut self, _: &mut Block<'_>) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 const NODES: &[Kind] = &[Kind {
-    id: "test_pad",
-    name: "",
-    about: "",
-    inputs: sound::MONO,
-    outputs: sound::MONO,
     params: &[Param {
         id: "volume",
         name: "",
         initial: 50.0,
         control: Control::Range { min: 0.0, max: 100.0, step: 1.0, unit: "" },
     }],
-    recorded: false,
-    create: |_, _| Ok(Box::new(Nothing)),
+    ..Kind::mono("test_pad", |_, _| Ok(Box::new(|_: &mut Block<'_>| Ok(()))))
 }];
 
 /// Shows what it knows, and does what its input says.
@@ -86,6 +73,7 @@ async fn until(
     let wait = async {
         loop {
             client.tell_plugins(seen);
+            client.plugins.drawn();
             let left = client.update(updates.recv().await.unwrap());
             if done(client, &left) {
                 return;

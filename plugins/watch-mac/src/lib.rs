@@ -9,7 +9,7 @@ mod toolbox;
 mod view;
 
 use sleep_plugin::stream::Codec;
-use sleep_plugin_kit::watching::{Decoders, Watcher};
+use sleep_watch_common::watching::{Decoders, Watcher};
 
 const DECODERS: Decoders = &[(Codec::H264, |native, pictures| Ok(Box::new(decoder::Viewer::new(native, pictures)?)))];
 

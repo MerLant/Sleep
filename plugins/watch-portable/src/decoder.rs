@@ -2,7 +2,7 @@
 
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
-use sleep_plugin_kit::watching::{self, Pictures};
+use sleep_watch_common::watching::{self, Pictures};
 
 /// Leaves drawing to the client.
 pub struct Viewer {

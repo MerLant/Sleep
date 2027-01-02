@@ -19,6 +19,7 @@ type Cx<'a> = gpui::Context<'a, AppView>;
 #[derive(Default)]
 pub struct NodesPage {
     pub check: Option<Check>,
+    pub monitor: Option<&'static str>,
     /// What the engine has been told.
     told: Option<Check>,
     pub health: std::collections::BTreeMap<std::sync::Arc<str>, Health>,
@@ -47,7 +48,8 @@ impl AppView {
     /// Stop the check when the user leaves the page so others can hear them again.
     pub(super) fn look_at_nodes(&mut self) {
         let seen = self.stage == Stage::Main && self.center == Center::Settings && self.tab == Tab::Sound;
-        if !seen {
+        if !seen || self.nodes.monitor.is_some_and(|id| self.client.plugins.host(id).is_none()) {
+            self.nodes.monitor = None;
             self.nodes.check = None;
         }
         self.nodes.visible = seen;

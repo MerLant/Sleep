@@ -15,7 +15,7 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 
 use libloading::{Library, Symbol};
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, Node, Param, SAMPLE_RATE};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, Node, Param, SAMPLE_RATE};
 
 use crate::leveller::Leveller;
 
@@ -28,36 +28,24 @@ const LIBRARY: &str = if cfg!(target_os = "macos") {
 };
 const MODEL: &str = "quality48/model.onnx";
 
-sleep_plugin::export!(|client| {
-    client.sound().offer(NODES);
-    Ok(Box::new(()))
-});
+sleep_plugin::export!(nodes = NODES);
 
 const NODES: &[Kind] = &[
     Kind {
-        id: "giga_edge",
         name: "GigaEdge Enhance",
         about: "Нейросетевое подавление шума, задержка 36 мс",
-        inputs: MONO,
-        outputs: MONO,
-        params: &[],
-        recorded: false,
-        create: |directory, _| Ok(Box::new(Denoiser::new(directory)?)),
+        ..Kind::mono("giga_edge", |directory, _| Ok(Box::new(Denoiser::new(directory)?)))
     },
     Kind {
-        id: "loudness",
         name: "Громкость (GigaEdge)",
         about: "Выравнивает громкость голоса",
-        inputs: MONO,
-        outputs: MONO,
         params: &[Param {
             id: "target",
             name: "Целевая громкость",
             initial: -15.0,
             control: Control::Range { min: -30.0, max: -9.0, step: 1.0, unit: "дБ" },
         }],
-        recorded: false,
-        create: |directory, _| Ok(Box::new(Loudness::new(directory)?)),
+        ..Kind::mono("loudness", |directory, _| Ok(Box::new(Loudness::new(directory)?)))
     },
 ];
 

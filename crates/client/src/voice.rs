@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
-use sleep_media_audio::graph::{Graph, ON_REQUEST, ROOM};
+use sleep_media_audio::graph::{Graph, Slot};
 use sleep_media_audio::{AudioEngine, Player};
-use sleep_media_core::{Codec as Rtc, EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
+use sleep_media_core::{EncodedFrame, Mid, Peer, PeerCommand, PeerEvent};
+use sleep_plugin::sound::{self, Role};
 use sleep_plugin::stream::{FIRST_BITRATE, Feed, Media, Picture, Received, Sink};
-use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
+use sleep_protocol::{ChannelId, Track, TrackInfo, TrackSpec, UserId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::info;
 
@@ -91,12 +92,6 @@ struct Receiving {
     lane: Lane,
 }
 
-/// The track of an exit. Streams have nothing but a number for a name.
-fn exit(graph: &Graph, id: &str) -> TrackSpec {
-    let on_request = graph.slot(id).is_some_and(|slot| slot.values.get(ON_REQUEST).is_some_and(|on| *on != 0.0));
-    TrackSpec { name: id.into(), codec: Codec::Opus, on_request, note: graph.note(id) }
-}
-
 impl Voice {
     /// Without sound devices: nothing but streams, and whatever is to be sent goes to `peer`.
     pub fn new(channel: ChannelId, me: UserId, peer: UnboundedSender<PeerCommand>) -> Self {
@@ -138,10 +133,12 @@ impl Voice {
 
         let mut new = Self::new(channel, me, peer_tx);
         new.set_exits(graph);
-        // There is always a track in the first offer. The server gets the whole list later.
-        let first = new.exits.first().cloned().unwrap_or_else(|| exit(graph, ROOM));
-        new.tracks.insert(own, Track { user_id: me, name: first.name.clone() });
-        Ok((new, offer, [(own.to_string(), first)].into()))
+        let mut tracks = BTreeMap::new();
+        if let Some(first) = new.exits.first() {
+            new.tracks.insert(own, Track { user_id: me, name: first.name.clone() });
+            tracks.insert(own.to_string(), first.clone());
+        }
+        Ok((new, offer, tracks))
     }
 
     pub fn answered(&mut self, session: u64, sdp: String, turn: Option<sleep_protocol::Turn>) {
@@ -205,15 +202,30 @@ impl Voice {
 
     /// A packet from one of our exits.
     pub fn send(&self, exit: &str, time: u64, data: Arc<[u8]>) {
-        if let Some(mid) = self.mid(self.me, exit) {
-            let _ = self.peer.send(PeerCommand::Send(mid, Rtc::Opus, EncodedFrame { time, data }));
+        if let Some(spec) = self.exits.iter().find(|s| s.name == exit)
+            && let Some(mid) = self.mid(self.me, exit)
+        {
+            let _ = self.peer.send(PeerCommand::Send(mid, codecs::for_rtc(spec.codec), EncodedFrame { time, data }));
         }
     }
 
     /// Returns whether we [publish](Self::published) something else now.
     pub fn set_exits(&mut self, graph: &Graph) -> bool {
-        let new: Vec<_> = graph.exits().map(|slot| exit(graph, &slot.id)).collect();
-        new != std::mem::replace(&mut self.exits, new.clone())
+        let spec = |(slot, out): (&Slot, &sound::Exit)| {
+            let codec = codecs::audio(out.codec);
+            let name = &slot.id;
+            let on_request = out.on_request.is_some_and(|p| p.repair(slot.values.get(p.id).copied()) != 0.);
+            let mut sources = graph.sources(name).filter(|e| matches!(e.role, Role::Source(_)));
+            let group = sources.next().filter(|_| on_request && sources.next().is_none()).map(|e| e.id.to_owned());
+            TrackSpec { note: graph.note(name), name: name.clone(), codec, on_request, group }
+        };
+        let new: Vec<_> = graph.exits().map(spec).collect();
+        if self.exits == new {
+            return false;
+        }
+        self.exits = new;
+        self.adapt();
+        true
     }
 
     /// What this user streams under this name goes to a plugin. Without a sink that is over.

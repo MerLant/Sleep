@@ -7296,7 +7296,6 @@ dependencies = [
  "anyhow",
  "futures-util",
  "opus",
- "parking_lot",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -7340,10 +7339,11 @@ dependencies = [
  "sleep-plugin-channel",
  "sleep-plugin-devices",
  "sleep-plugin-host",
- "sleep-plugin-kit",
  "sleep-plugin-package",
  "sleep-protocol",
  "sleep-ui",
+ "sleep-video-common",
+ "sleep-watch-common",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "toml 1.2.3+spec-1.1.0",
@@ -7466,13 +7466,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sleep-plugin-kit"
-version = "0.1.0"
-dependencies = [
- "sleep-plugin",
-]
-
-[[package]]
 name = "sleep-plugin-level"
 version = "0.1.0"
 dependencies = [
@@ -7545,8 +7538,9 @@ dependencies = [
  "objc2-video-toolbox",
  "openh264",
  "sleep-plugin",
- "sleep-plugin-kit",
  "sleep-video-audio",
+ "sleep-video-common",
+ "sleep-watch-common",
 ]
 
 [[package]]
@@ -7557,8 +7551,9 @@ dependencies = [
  "pinray",
  "pipewire",
  "sleep-plugin",
- "sleep-plugin-kit",
  "sleep-video-audio",
+ "sleep-video-common",
+ "sleep-watch-common",
 ]
 
 [[package]]
@@ -7567,8 +7562,9 @@ version = "0.1.0"
 dependencies = [
  "openh264",
  "sleep-plugin",
- "sleep-plugin-kit",
  "sleep-video-audio",
+ "sleep-video-common",
+ "sleep-watch-common",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]
@@ -7586,7 +7582,8 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-video-toolbox",
  "sleep-plugin",
- "sleep-plugin-kit",
+ "sleep-video-common",
+ "sleep-watch-common",
 ]
 
 [[package]]
@@ -7595,7 +7592,7 @@ version = "0.1.0"
 dependencies = [
  "openh264",
  "sleep-plugin",
- "sleep-plugin-kit",
+ "sleep-watch-common",
 ]
 
 [[package]]
@@ -7603,7 +7600,8 @@ name = "sleep-plugin-watch-windows"
 version = "0.1.0"
 dependencies = [
  "sleep-plugin",
- "sleep-plugin-kit",
+ "sleep-video-common",
+ "sleep-watch-common",
  "windows 0.62.2",
 ]
 
@@ -7668,7 +7666,22 @@ dependencies = [
  "rtrb",
  "rubato",
  "sleep-plugin",
- "sleep-plugin-kit",
+ "sleep-video-common",
+]
+
+[[package]]
+name = "sleep-video-common"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
+ "sleep-watch-common",
+]
+
+[[package]]
+name = "sleep-watch-common"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
 ]
 
 [[package]]

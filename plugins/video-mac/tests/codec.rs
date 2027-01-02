@@ -9,8 +9,8 @@ use objc2_core_video::*;
 use openh264_plugin::Frame;
 use sleep_plugin::events::Listener;
 use sleep_plugin::ui::{self, Picture};
-use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
-use sleep_plugin_kit::watching::{Pictures, Viewer};
+use sleep_video_common::encoding::{Encoder, EncoderConfig, OnPacket, suggested_bitrate};
+use sleep_watch_common::watching::{Pictures, Viewer};
 
 use sleep_plugin_video_mac::{codec, toolbox};
 

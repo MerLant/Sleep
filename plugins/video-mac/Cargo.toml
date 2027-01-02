@@ -27,9 +27,12 @@ objc2-foundation.workspace = true
 objc2-screen-capture-kit.workspace = true
 objc2-video-toolbox.workspace = true
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+sleep-video-common.workspace = true
 sleep-video-audio.workspace = true
 
 # The other codec, to check that they understand each other.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 openh264.workspace = true
+
+[dev-dependencies]
+sleep-watch-common.workspace = true

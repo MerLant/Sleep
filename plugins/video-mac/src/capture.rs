@@ -28,9 +28,9 @@ use objc2_screen_capture_kit::{
     SCStreamFrameInfoScaleFactor, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use sleep_plugin::ui::Image;
-use sleep_plugin_kit::capture::{self, Kind, PREVIEW, Request, Sink, Source};
-use sleep_plugin_kit::encoding::{Encoding, Frames, fit};
-use sleep_plugin_kit::panel::{add_pictures, option};
+use sleep_video_common::capture::{self, Kind, PREVIEW, Request, Sink, Source};
+use sleep_video_common::encoding::{Encoding, Frames, fit};
+use sleep_video_common::panel::{add_pictures, option};
 
 use crate::CURSOR;
 use crate::codec::{Encoder, Frame};

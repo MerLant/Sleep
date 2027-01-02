@@ -18,42 +18,38 @@ pub struct Sound<'a>(pub(crate) &'a Client);
 pub enum Action {
     Offer(&'static [Kind]),
     Configure { node: String, param: String, value: f32 },
-    Watch(Events<Arc<Work>>),
+    Watch(Events<Work>),
 }
 
 impl Sound<'_> {
     /// Adds nodes to those the user can wire up. Offering one again changes nothing.
     pub fn offer(&self, nodes: &'static [Kind]) {
-        self.0.ask(Action::Offer(nodes));
+        self.0.send_sound(Action::Offer(nodes));
     }
 
     /// Changes a parameter of the plugin's own nodes of this kind. The new value comes back
     /// in [`State::nodes`](crate::state::State::nodes).
     pub fn configure(&self, node: impl Into<String>, param: impl Into<String>, value: f32) {
-        self.0.ask(Action::Configure { node: node.into(), param: param.into(), value });
+        self.0.send_sound(Action::Configure { node: node.into(), param: param.into(), value });
     }
 
     /// Tells what all nodes do, those of other plugins as well, every 10 ms while there is sound
     /// and until the [`Watching`] is dropped. All sound is copied for that, so do it only while it
     /// is of use. `tell` runs on the audio thread and must not block.
-    pub fn watch(&self, mut tell: impl FnMut(Arc<Work>) + Send + 'static) -> Watching {
+    #[must_use]
+    pub fn watch(&self, mut tell: impl FnMut(Work) + Send + 'static) -> Watching {
         // This is compiled into the plugin, and only there its panics can be caught.
         let listener = Listener::new(move |work| drop(catch_unwind(AssertUnwindSafe(|| tell(work)))));
-        self.0.ask(Action::Watch(listener.events()));
-        Watching(listener)
+        self.0.send_sound(Action::Watch(listener.events()));
+        listener
     }
 }
 
 /// See [`Sound::watch`].
-#[must_use]
-pub struct Watching(#[allow(dead_code)] Listener<Arc<Work>>);
+pub type Watching = Listener<Work>;
 
-/// What all nodes have done with 10 ms of sound.
-#[derive(Debug)]
-pub struct Work {
-    /// Those who cannot be heard at the moment are missing.
-    pub voices: Vec<Voice>,
-}
+/// What all nodes have done with 10 ms of sound. Only active voices are included.
+pub type Work = Arc<[Voice]>;
 
 /// One that is heard, with [nodes](Node) of its own.
 #[derive(Debug)]
@@ -61,8 +57,7 @@ pub struct Voice {
     /// The same as long as it is there, and unlike all others.
     pub id: u64,
     pub source: Source,
-    /// Otherwise it is something else that this person sends.
-    pub speaks: bool,
+    pub track: Track,
     /// In the order in which they ran. Those that load or have failed are missing: they let the
     /// sound pass by.
     pub nodes: Vec<Ran>,
@@ -73,6 +68,7 @@ pub struct Voice {
 pub struct Ran {
     /// Its id in the graph, as in [`Wire`](crate::state::Wire).
     pub node: Arc<str>,
+    pub role: Role,
     pub took: Duration,
     pub inputs: Vec<Samples>,
     pub outputs: Vec<Samples>,
@@ -105,9 +101,11 @@ pub struct Block<'a> {
     /// How loud the user wants the [`Source`] to be, as a factor; 0 if they do not want to
     /// hear it at all. Only for nodes that play it: nobody else has to care.
     pub volume: f32,
+    /// A node may signal activity for the speaker indicator. Reset each tick.
+    pub speaking: bool,
     /// For the nodes at the ends of the room: what has come from the [`Source`], or what is to
     /// be sent. Everybody else finds nothing in here, and leaves nothing.
-    pub packets: &'a mut Vec<Packet>,
+    pub packets: Vec<Packet>,
 }
 
 /// Encoded sound on its way through the room. Nobody but the nodes at its ends looks into it.
@@ -118,7 +116,11 @@ pub struct Packet {
     pub data: Arc<[u8]>,
 }
 
-impl Block<'_> {
+impl<'a> Block<'a> {
+    pub fn new(inputs: &'a [Samples], outputs: &'a mut [Samples]) -> Self {
+        Self { inputs, outputs, volume: 1.0, speaking: false, packets: vec![] }
+    }
+
     /// Copies the first input to the first output, for nodes that change it in place.
     pub fn through(&mut self) -> &mut Samples {
         self.outputs[0] = self.inputs[0];
@@ -135,6 +137,12 @@ pub trait Node: Send {
     /// Runs on the audio thread and must take far less than 10 ms. After an
     /// error the node is switched off.
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String>;
+}
+
+impl<F: FnMut(&mut Block<'_>) -> Result<(), String> + Send> Node for F {
+    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
+        self(block)
+    }
 }
 
 /// Whose sound a node gets. Most nodes do not care; a transcript does. Ids are those of
@@ -198,7 +206,65 @@ impl Param {
 
 pub type Create = fn(&Path, Source) -> Result<Box<dyn Node>, String>;
 
+/// The user listens to themself. Nothing is sent in the meantime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Check {
+    /// After the nodes on the way to the room. Otherwise after those of a received voice
+    /// as well, as if somebody else spoke.
+    pub as_other: bool,
+    /// Otherwise it is only measured.
+    pub hear: bool,
+}
+
+/// Each received track runs separately. Local sources run with the microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Track {
+    Microphone,
+    People,
+    Streams,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Role {
+    #[default]
+    Plain,
+    Input(Track, Route),
+    Source(&'static [Route]),
+    Playback,
+    Exit(&'static Exit),
+}
+
+/// Default wires, starting at this input of the destination. Separate creates
+/// a new exit, optionally for viewers only.
+#[derive(Debug, Clone, Copy)]
+pub enum Route {
+    Play(u32),
+    Send(u32),
+    Separate(u32, bool),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Codec {
+    Opus,
+}
+
+/// Parameters and monitoring destinations are chosen by the transport plugin.
+#[derive(Debug)]
+pub struct Exit {
+    pub codec: Codec,
+    pub on_request: Option<Param>,
+    pub media: &'static [(&'static str, f32)],
+    pub monitor: Option<[Tap; 2]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Tap {
+    Playback(u32),
+    After(Track),
+}
+
 /// A kind of node that a plugin [offers](Sound::offer).
+#[derive(Clone, Copy)]
 pub struct Kind {
     /// Unique among all plugins; never changes. Lower-case Latin letters,
     /// digits, `_` and `-`.
@@ -211,15 +277,17 @@ pub struct Kind {
     /// sound of its own; without an output it only listens, and cannot change anything.
     /// Up to [`MAX_PORTS`] each, and not none at all. While a node is off or loads, every input
     /// goes to the output with the same number.
-    ///
-    /// The user puts nodes where they want them. Only those without an input are in the graph
-    /// at once, with an exit to the room of their own, and are heard by the user as well.
     pub inputs: Ports,
     pub outputs: Ports,
     pub params: &'static [Param],
-    /// It brings what the computer plays anyway, to go with a picture: the user does not hear it
-    /// twice, and of the others only those who watch hear it. Unless the user decides otherwise.
-    pub recorded: bool,
+    pub role: Role,
     /// Gets the plugin's folder. Runs on a thread of its own, may be slow.
     pub create: Create,
+}
+
+impl Kind {
+    /// A plain node with one input and one output.
+    pub const fn mono(id: &'static str, create: Create) -> Self {
+        Self { id, name: id, about: "", inputs: MONO, outputs: MONO, params: &[], role: Role::Plain, create }
+    }
 }

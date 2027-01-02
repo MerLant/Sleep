@@ -3,13 +3,13 @@
 mod common;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, PEOPLE, ROOM, SPEAKERS, VOICE, Wire};
+use sleep_media_audio::graph::{Graph, Wire};
 use sleep_media_audio::{Check, Settings};
 use sleep_plugin::sound::CHUNK;
 
 #[test]
 fn a_voice_is_sent_in_packets() {
-    let mut studio = Studio::new(always(Graph::default()));
+    let mut studio = Studio::new(always(direct()));
     studio.devices.record(&tone(440.0, 0.3, 100 * FRAME));
     let voice = studio.packets();
     assert!(voice.iter().map(|(time, _)| time - voice[0].0).eq((0..100).map(|n| n * FRAME as u64)));
@@ -19,7 +19,7 @@ fn a_voice_is_sent_in_packets() {
 
 #[test]
 fn muting_stops_packets_but_not_the_clock() {
-    let mut studio = Studio::new(always(Graph::default()));
+    let mut studio = Studio::new(always(direct()));
     studio.devices.record(&[0.1; FRAME]);
     let begin = studio.packets()[0].0;
     studio.change(|s| s.muted = true);
@@ -40,7 +40,7 @@ fn a_voice_without_a_wire_is_not_sent() {
 
 #[test]
 fn muting_silences_the_microphone_only() {
-    let mut graph = Graph::default();
+    let mut graph = direct();
     let (second, pad) = (graph.add(ROOM), graph.add(BEEPER));
     graph.connect(Wire::between(&pad, &second)).unwrap();
     let mut studio = Studio::new(Settings { muted: true, ..always(graph) });
@@ -51,7 +51,7 @@ fn muting_silences_the_microphone_only() {
 
 #[test]
 fn silence_is_not_sent() {
-    let mut studio = Studio::new(always(Graph::default()));
+    let mut studio = Studio::new(always(direct()));
     studio.devices.record(&[0.1; 10 * CHUNK]);
     studio.devices.record(&[0.0; 100 * CHUNK]);
     assert_eq!(studio.packets().len(), 5);
@@ -115,7 +115,7 @@ fn levels(studio: &mut Studio, exits: [&str; 2], voice: &[f32]) -> [f32; 2] {
 
 #[test]
 fn every_exit_sends_what_is_wired_to_it() {
-    let mut graph = Graph::default();
+    let mut graph = direct();
     let (second, pad) = (graph.add(ROOM), graph.add(BEEPER));
     assert_eq!(pad, BEEPER);
     graph.connect(Wire::between(BEEPER, &second)).unwrap();
@@ -136,7 +136,7 @@ fn every_exit_sends_what_is_wired_to_it() {
 
 #[test]
 fn both_voice_and_stereo_send_non_speech() {
-    let mut settings = always(Graph::default());
+    let mut settings = always(direct());
     let second = settings.graph.add(ROOM);
     settings.graph.connect(Wire::between(MICROPHONE, &second)).unwrap();
     let mut studio = Studio::new(settings);
@@ -150,7 +150,7 @@ fn both_voice_and_stereo_send_non_speech() {
 
 #[test]
 fn nobody_is_sent_back() {
-    let mut graph = Graph::default();
+    let mut graph = direct();
     graph.connect(Wire::between(PEOPLE, ROOM)).unwrap();
     let mut studio = Studio::new(always(graph));
     for (time, data) in spoken(300.0, 0.3, 50) {

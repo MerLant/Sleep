@@ -40,6 +40,7 @@ impl Readings {
     /// Nodes shared by several tracks appear on a single card.
     pub fn add(&mut self, id: Arc<str>, node: NodeMeter) {
         let combined = self.nodes.entry(id).or_default();
+        combined.role = node.role;
         combined.timing.mean += node.timing.mean;
         combined.timing.peak += node.timing.peak;
         combined.input = combined.input.max(node.input);
@@ -50,9 +51,9 @@ impl Readings {
     }
 
     /// `None` until something of the track has gone through the nodes.
-    pub fn way(&self, graph: &Graph, track: Track, end: &str) -> Option<Way> {
+    pub fn way(&self, graph: &Graph, track: Track, source: &str, end: &str) -> Option<Way> {
         let &total = self.totals.get(&track).filter(|t| t.peak > 0.0)?;
-        Some(Way { total, lag: self.lag(graph, track.source(), end) })
+        Some(Way { total, lag: self.lag(graph, source, end) })
     }
 
     fn lag(&self, graph: &Graph, source: &str, node: &str) -> Lag {

@@ -24,7 +24,7 @@ fn timing(ms: f32) -> Timing {
     Timing { mean: ms, peak: ms }
 }
 fn node(ms: f32, delay: Delay) -> NodeMeter {
-    NodeMeter { timing: timing(ms), input: ms / 10.0, output: 0.0, delay: Some(delay) }
+    NodeMeter { timing: timing(ms), input: ms / 10.0, output: 0.0, delay: Some(delay), ..Default::default() }
 }
 
 #[test]
@@ -35,7 +35,7 @@ fn delays_add_up_along_every_way() {
     for (id, delay) in nodes {
         all.add(id.into(), node(1.0, delay));
     }
-    let lag = |wires: &[&str]| all.way(&graph(wires), MIC, ROOM).unwrap().lag;
+    let lag = |wires: &[&str]| all.way(&graph(wires), MIC, "in", ROOM).unwrap().lag;
     let known = |shortest, longest| Lag::Known { shortest, longest };
     assert_eq!(lag(&["in:0 > a:0", "a:0 > b:0", "b:0 > out:0"]), known(46.0, 46.0));
     assert_eq!(lag(&["in:0 > a:0", "a:0 > mix:0", "in:0 > mix:1", "mix:0 > out:0"]), known(0.0, 10.0));
@@ -49,14 +49,14 @@ fn delays_add_up_along_every_way() {
 fn a_node_that_runs_for_all_is_added_up() {
     let mut all = Readings::default();
     let g = graph(&["in:0 > a:0", "a:0 > out:0"]);
-    assert!(all.nodes.is_empty() && all.way(&g, MIC, ROOM).is_none());
+    assert!(all.nodes.is_empty() && all.way(&g, MIC, "in", ROOM).is_none());
     all.totals.insert(MIC, timing(1.0));
     all.add("a".into(), node(1.0, Delay::Measuring));
-    assert_eq!(all.way(&g, MIC, ROOM).unwrap().lag, Lag::Unknown);
+    assert_eq!(all.way(&g, MIC, "in", ROOM).unwrap().lag, Lag::Unknown);
     all.totals.insert(Track::People, timing(2.0));
     all.add("a".into(), node(2.0, Delay::Ms(10.0)));
     let both = &all.nodes["a"];
     assert_eq!((both.timing.mean, both.input, both.delay), (3.0, 0.2, Some(Delay::Ms(10.0))));
-    let way = all.way(&g, MIC, ROOM).unwrap();
+    let way = all.way(&g, MIC, "in", ROOM).unwrap();
     assert_eq!((way.total.mean, way.lag), (1.0, Lag::Known { shortest: 10.0, longest: 10.0 }));
 }

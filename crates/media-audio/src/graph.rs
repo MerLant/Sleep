@@ -7,50 +7,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use sleep_graph::{Node, Refusal};
+use sleep_graph::Refusal;
 pub use sleep_graph::{Port, Wire};
-use sleep_plugin::sound::{Kind, MAX_PORTS};
+pub use sleep_plugin::sound::Track;
+use sleep_plugin::sound::{Exit, Kind, MAX_PORTS, Role, Route, Tap};
 
 use crate::extension::{Extension, Values};
 
-pub const MICROPHONE: &str = "in";
-/// The voices of the others: what leaves the exits that their microphones get to.
-pub const PEOPLE: &str = "people";
-/// Everything else that they send.
-pub const STREAMS: &str = "streams";
-/// An exit: a track of its own for the others.
-pub const ROOM: &str = "out";
-/// Of an exit: it is for a voice, which needs less than other sounds.
-pub const VOICE: &str = "voice";
-/// Of an exit: only those get it who watch what the user shows.
-pub const ON_REQUEST: &str = "on_request";
-pub const SPEAKERS: &str = "speakers";
-pub const EDGES: [&str; 5] = [MICROPHONE, PEOPLE, STREAMS, ROOM, SPEAKERS];
 /// More are not sent: the server limits the tracks of a person.
 pub const MAX_EXITS: usize = 8;
-
-/// Where sound comes from. Every track runs on its own the nodes that it reaches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Track {
-    /// With the nodes that bring sound of their own.
-    Microphone,
-    /// One for each of the others.
-    People,
-    /// One for everything else that they send.
-    Streams,
-}
-
-impl Track {
-    pub const ALL: [Self; 3] = [Self::Microphone, Self::People, Self::Streams];
-
-    pub fn source(self) -> &'static str {
-        match self {
-            Self::Microphone => MICROPHONE,
-            Self::People => PEOPLE,
-            Self::Streams => STREAMS,
-        }
-    }
-}
 
 /// A node with its parameters. One that is off is not in the graph and has no wires; it
 /// only remembers its parameters. Of a graph that runs, nodes may be off where they
@@ -72,64 +37,65 @@ impl Slot {
         self.of.as_deref().unwrap_or(&self.id)
     }
 
+    pub fn role(&self) -> Role {
+        self.extension().map_or(Role::Plain, |e| e.role)
+    }
+
     pub fn extension(&self) -> Option<&'static Extension> {
         Extension::find(self.kind())
     }
 }
 
 /// Nodes whose plugin is not loaded stay in here, and let everything through.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Graph {
     pub wires: Vec<Wire>,
     pub nodes: Vec<Slot>,
 }
 
-impl Default for Graph {
-    /// Everything goes straight through.
-    fn default() -> Self {
-        let wires = [(MICROPHONE, ROOM), (PEOPLE, SPEAKERS)];
-        let mut new = Self { wires: wires.map(|(from, to)| Wire::between(from, to)).into(), nodes: vec![] };
-        new.complete();
-        new
-    }
-}
-
 impl Graph {
-    /// The nodes of this kind that are in the graph.
-    pub fn all(&self, kind: &str) -> impl Iterator<Item = &Slot> {
-        self.nodes.iter().filter(move |s| s.on && s.kind() == kind)
+    pub fn exits(&self) -> impl Iterator<Item = (&Slot, &'static Exit)> {
+        let exit = |s: &Slot| if let Role::Exit(out) = s.role() { Some(out) } else { None };
+        self.nodes.iter().filter(|s| s.on).filter_map(move |s| Some((s, exit(s)?))).take(MAX_EXITS)
     }
 
-    /// Those that are sent.
-    pub fn exits(&self) -> impl Iterator<Item = &Slot> {
-        self.all(ROOM).take(MAX_EXITS)
+    fn inputs(&self, track: Track) -> impl Iterator<Item = &Slot> {
+        self.nodes.iter().filter(move |s| s.on && matches!(s.role(), Role::Input(t, _) if track == t))
     }
 
-    /// What the others call the sound of this exit: after what brings it, or nothing if the
-    /// microphone gets there. Then it is the user's voice.
+    pub fn sources<'a>(&'a self, exit: &'a str) -> impl Iterator<Item = &'static Extension> + 'a {
+        self.nodes.iter().filter_map(move |s| {
+            let e = s.extension()?;
+            (s.on && e.inputs.is_empty() && self.reaches(&s.id, exit)).then_some(e)
+        })
+    }
+
     pub fn note(&self, exit: &str) -> String {
-        let brings = |s: &&Slot| s.extension().is_some_and(|e| e.inputs.is_empty()) && self.reaches(&s.id, exit);
-        if self.all(MICROPHONE).any(|s| self.reaches(&s.id, exit)) {
+        if self.inputs(Track::Microphone).any(|s| self.reaches(&s.id, exit)) {
             return String::new();
         }
-        let names: Vec<_> = self.nodes.iter().filter(brings).filter_map(|s| Some(s.extension()?.name)).collect();
-        names.join(", ")
+        self.sources(exit).map(|e| e.name).collect::<Vec<_>>().join(", ")
     }
 
-    /// The user's voice goes to the speakers instead, for a user who listens to themself;
-    /// or to where the voices of the others go.
     pub(crate) fn checked(&self, as_other: bool) -> Self {
         let mut new = self.clone();
-        let from = |kind| self.wires.iter().filter(move |w| self.all(kind).any(|s| s.id == w.from.node));
-        let to: Vec<_> = match as_other {
-            true => from(PEOPLE).map(|w| w.to.clone()).collect(),
-            false => self.all(SPEAKERS).map(|s| Port::new(&s.id, 0)).collect(),
-        };
-        let voice = |w: &&Wire| self.all(ROOM).any(|s| s.id == w.to.node && self.note(&s.id).is_empty());
-        for sent in self.wires.iter().filter(voice) {
-            to.iter().for_each(|to| _ = new.connect(Wire::new(sent.from.clone(), to.clone())));
+        for (exit, output) in self.exits().filter(|(s, _)| self.note(&s.id).is_empty()) {
+            let Some(taps) = output.monitor else { continue };
+            let playback = |s: &&Slot| s.on && matches!(s.role(), Role::Playback);
+            let to: Vec<_> = match taps[usize::from(as_other)] {
+                Tap::Playback(i) => self.nodes.iter().filter(playback).map(|s| Port::new(&s.id, i)).collect(),
+                Tap::After(t) => {
+                    let from = |w: &&Wire| self.inputs(t).any(|s| s.id == w.from.node);
+                    self.wires.iter().filter(from).map(|w| w.to.clone()).collect()
+                }
+            };
+            for sent in self.wires.iter().filter(|w| w.to.node == exit.id) {
+                to.iter().for_each(|to| _ = new.connect(Wire::new(sent.from.clone(), to.clone())));
+            }
         }
+        // A partially encoded block must not leave the monitor after the check.
+        new.nodes.retain(|s| !matches!(s.role(), Role::Exit(_)));
         new
     }
 
@@ -141,23 +107,13 @@ impl Graph {
         self.nodes.iter_mut().find(|s| s.id == id)
     }
 
-    /// All that the graph itself gets to know: how many inputs and outputs there are.
-    fn bare(&self) -> Vec<Node> {
-        let node = |id: &str, inputs, outputs| Node { id: id.into(), inputs, outputs };
-        let slots = self.nodes.iter().map(|slot| {
-            // It may have had any if the plugin is missing.
-            let any = (MAX_PORTS, MAX_PORTS);
-            let (inputs, outputs) = slot.extension().map_or(any, |e| (e.inputs.len(), e.outputs.len()));
-            node(&slot.id, inputs as u32, outputs as u32)
-        });
-        slots.collect()
-    }
-
-    fn change<T>(&mut self, change: impl FnOnce(&mut sleep_graph::Graph) -> T) -> T {
-        let mut bare = sleep_graph::Graph { nodes: self.bare(), wires: std::mem::take(&mut self.wires) };
-        let result = change(&mut bare);
-        self.wires = bare.wires;
-        result
+    fn edit(&mut self) -> sleep_graph::Graph<'_, impl Fn(&str) -> Option<(usize, usize)>> {
+        let nodes = &self.nodes;
+        let ports = |id: &str| {
+            let slot = nodes.iter().find(|s| s.id == id)?;
+            Some(slot.extension().map_or((MAX_PORTS, MAX_PORTS), |e| (e.inputs.len(), e.outputs.len())))
+        };
+        sleep_graph::Graph { ports, wires: &mut self.wires }
     }
 
     /// These nodes, and all that something of theirs gets to.
@@ -170,10 +126,7 @@ impl Graph {
     }
 
     pub fn connect(&mut self, wire: Wire) -> Result<(), &'static str> {
-        if self.wires.contains(&wire) {
-            return Ok(());
-        }
-        self.change(|g| g.connect(wire)).map_err(|refusal| match refusal {
+        self.edit().connect(wire).map_err(|refusal| match refusal {
             Refusal::NoSuchPort => "Такого входа или выхода нет",
             Refusal::Circle => "Так звук пошёл бы по кругу",
         })
@@ -190,6 +143,10 @@ impl Graph {
             slot.on = true;
             return slot.id.clone();
         }
+        self.fresh(kind)
+    }
+
+    fn fresh(&mut self, kind: &str) -> String {
         let mut id = kind.to_owned();
         let mut n = 2;
         while self.slot(&id).is_some() {
@@ -201,61 +158,75 @@ impl Graph {
         id
     }
 
-    /// Wires up what a plugin brings, unless the user has had it before: see [`Kind::inputs`].
-    pub fn introduce(&mut self, kind: &Kind) {
-        if !kind.inputs.is_empty() || EDGES.contains(&kind.id) || self.nodes.iter().any(|s| s.kind() == kind.id) {
-            return;
+    /// Apply presets once, after their destinations are available, in either load order.
+    pub fn install(&mut self, kinds: &[&Kind]) {
+        let send = kinds.iter().find(|k| matches!(k.role, Role::Exit(_)));
+        let play = kinds.iter().find(|k| matches!(k.role, Role::Playback));
+        let target = |r: &Route| if matches!(r, Route::Play(_)) { play } else { send };
+        for kind in [send, play].into_iter().flatten().chain(kinds) {
+            if self.nodes.iter().any(|s| s.kind() == kind.id) {
+                continue;
+            }
+            let routes = match &kind.role {
+                Role::Plain => continue,
+                Role::Input(_, route) => std::slice::from_ref(route),
+                Role::Source(routes) => *routes,
+                _ => &[],
+            };
+            let Some(ends) = routes.iter().map(target).collect::<Option<Vec<_>>>() else { continue };
+            let node = self.add(kind.id);
+            for (&route, end) in routes.iter().zip(ends) {
+                let (id, first) = match (route, end.role) {
+                    (Route::Separate(i, request), Role::Exit(out)) => {
+                        let id = self.fresh(end.id);
+                        let values = &mut self.slot_mut(&id).unwrap().values;
+                        values.extend(out.media.iter().map(|&(k, v)| (k.to_owned(), v)));
+                        if let Some(key) = out.on_request {
+                            values.insert(key.id.into(), f32::from(request));
+                        }
+                        (id, i)
+                    }
+                    (Route::Play(i) | Route::Send(i), _) => (end.id.to_owned(), i),
+                    _ => continue,
+                };
+                for i in 0..kind.outputs.len() as u32 {
+                    self.wires.push(Wire::new(Port::new(&node, i), Port::new(&id, first.saturating_add(i))));
+                }
+            }
         }
-        let (node, exit) = (self.add(kind.id), self.add(ROOM));
-        let mut ends = vec![exit.clone()];
-        if let Some(slot) = self.slot_mut(&exit) {
-            let values = [(VOICE, 0.0), (ON_REQUEST, f32::from(kind.recorded))];
-            slot.values = values.map(|(switch, on)| (switch.to_owned(), on)).into();
-        }
-        if !kind.recorded {
-            ends.extend(self.all(SPEAKERS).next().map(|s| s.id.clone()));
-        }
-        // Mono goes to the first input, and the sides to those after it.
-        let first = u32::from(kind.outputs.len() > 1);
-        for (end, output) in ends.iter().flat_map(|end| (0..kind.outputs.len() as u32).map(move |o| (end, o))) {
-            self.wires.push(Wire::new(Port::new(&node, output), Port::new(end, first + output)));
-        }
+        self.complete();
     }
 
     /// Moves a node into a wire, see [`sleep_graph::Graph::put_into`].
     pub fn put_into(&mut self, node: &str, wire: &Wire) {
-        self.change(|g| g.put_into(node, wire));
+        self.edit().put_into(node, wire);
     }
 
-    /// Drops what cannot be, and adds the edges that older settings have no nodes for.
+    /// Older settings named endpoints only in wires.
     pub fn complete(&mut self) {
-        for edge in EDGES {
-            if self.slot(edge).is_none() && self.wires.iter().any(|w| w.touches(edge)) {
-                self.add(edge);
+        for wire in self.wires.clone() {
+            for id in [wire.from.node, wire.to.node] {
+                if self.slot(&id).is_none() {
+                    self.add(&id);
+                }
             }
-        }
-        if self.slot(STREAMS).is_none() && self.slot(SPEAKERS).is_some() {
-            self.add(STREAMS);
-            let wire = |side| Wire::new(Port::new(STREAMS, side), Port::new(SPEAKERS, side + 1));
-            self.wires.extend([0, 1].map(wire));
         }
         let mut seen = std::collections::HashSet::new();
         self.nodes.retain(|s| seen.insert(s.id.clone()));
         let off: Vec<_> = self.nodes.iter().filter(|s| !s.on).map(|s| s.id.clone()).collect();
-        self.change(|g| off.iter().for_each(|node| g.take_out(node)));
-        self.check_wires();
+        let mut graph = self.edit();
+        off.iter().for_each(|node| graph.take_out(node));
+        graph.check_wires();
     }
 
     /// Settings may have been edited by hand, and a plugin may have fewer ports now.
     pub(crate) fn check_wires(&mut self) {
-        for wire in std::mem::take(&mut self.wires) {
-            let _ = self.connect(wire);
-        }
+        self.edit().check_wires();
     }
 
     /// Takes a node out of the graph. Its parameters are kept, for one of each kind.
     pub fn remove(&mut self, node: &str) {
-        self.change(|g| g.take_out(node));
+        self.edit().take_out(node);
         let Some(kind) = self.slot(node).map(|s| s.kind().to_owned()) else { return };
         let known = Extension::find(&kind).is_some();
         self.nodes.retain(|s| if s.id == node { known } else { s.on || s.kind() != kind });

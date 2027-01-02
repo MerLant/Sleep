@@ -28,7 +28,7 @@ pub struct Settings {
     pub muted: bool,
     pub deafened: bool,
     /// They get to know what the nodes do.
-    pub watchers: Vec<Events<Arc<Work>>>,
+    pub watchers: Vec<Events<Work>>,
     pub check: Option<Check>,
 }
 
@@ -41,15 +41,7 @@ impl Settings {
     }
 }
 
-/// The user listens to themself. Nothing is sent in the meantime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Check {
-    /// After the nodes on the way to the room. Otherwise after those of a received voice
-    /// as well, as if somebody else spoke.
-    pub as_other: bool,
-    /// Otherwise it is only measured.
-    pub hear: bool,
-}
+pub use sleep_plugin::sound::Check;
 
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
@@ -159,14 +151,12 @@ struct Voice {
     pipeline: Pipeline,
     /// Those that have come since the last tick.
     packets: Vec<Packet>,
-    /// Blocks since there was a packet with a voice in it, or any at all from others.
+    /// Stop ticking idle receivers once their buffers have drained.
     quiet: u32,
 }
 
 impl Voice {
-    /// Without packets for longer, nobody speaks: 200 ms.
-    const PAUSE: u32 = 20;
-    /// Then it still goes through the nodes, for what they hold back: 1 s.
+    /// Allow a second for buffered audio to drain.
     const TAIL: u32 = 100;
 
     fn new(person: Option<i64>, note: String) -> Self {
@@ -180,7 +170,8 @@ impl Voice {
 
     /// The next 10 ms.
     fn tick(&mut self, settings: &Settings, emit: &mut dyn FnMut(AudioEvent)) {
-        let Settings { graph, gains, muted, deafened, check, .. } = settings;
+        let Settings { gains, muted, deafened, check, .. } = settings;
+        self.pipeline.speaking = false;
         self.quiet = if self.packets.is_empty() { self.quiet.saturating_add(1) } else { 0 };
         let packets = std::mem::take(&mut self.packets);
         let hears = f32::from(!deafened);
@@ -197,9 +188,6 @@ impl Voice {
         let volume = check.map_or(hears, |c| f32::from(c.hear));
         let sent = self.pipeline.process(&[], *muted && check.is_none(), volume, &mut failed);
         for (exit, Packet { time, data }) in sent.into_iter().filter(|_| check.is_none()) {
-            if graph.note(&exit).is_empty() {
-                self.quiet = 0;
-            }
             emit(AudioEvent::Packet { exit, time, data });
         }
     }
@@ -275,7 +263,10 @@ impl Worker {
             voice.tick(&self.settings, &mut self.emit);
         }
         // Whoever has several exits speaks as long as one of them is heard.
-        let heard = self.voices.values().filter(|v| v.quiet < Voice::PAUSE && v.pipeline.track != Track::Streams);
+        let heard = self
+            .voices
+            .values()
+            .filter(|v| v.pipeline.speaking && (v.person.is_some() || self.settings.check.is_none()));
         let speaking: HashSet<_> = heard.map(|v| v.person).collect();
         for source in speaking.symmetric_difference(&self.speaking) {
             (self.emit)(AudioEvent::Speaking { source: *source, speaking: speaking.contains(source) });
@@ -285,9 +276,9 @@ impl Worker {
         if watched {
             let voices = self.voices.iter_mut().filter_map(|(id, v)| {
                 let nodes = v.pipeline.ran.take().filter(|nodes| !nodes.is_empty())?;
-                Some(sound::Voice { id: *id, source: v.pipeline.source, speaks: v.note.is_empty(), nodes })
+                Some(sound::Voice { id: *id, source: v.pipeline.source, track: v.pipeline.track, nodes })
             });
-            let work = Arc::new(Work { voices: voices.collect() });
+            let work: Work = voices.collect();
             self.settings.watchers.iter().for_each(|w| w.send(work.clone()));
         }
     }

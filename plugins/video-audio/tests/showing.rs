@@ -1,7 +1,7 @@
 //! From the capture to the room.
 
 mod common;
-#[path = "../../../crates/plugin-kit/tests/common/mod.rs"]
+#[path = "../../video-common/tests/common/mod.rs"]
 mod desk;
 use common::Heard;
 
@@ -10,11 +10,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use desk::{Desk, Got, ROOM, WAIT, until};
 use sleep_plugin::stream::{Codec, Needs};
-use sleep_plugin_kit::capture::{Capture, Request, Sink, Start};
-use sleep_plugin_kit::encoding::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
-use sleep_plugin_kit::programs::{Listen, Sound, Sounds};
-use sleep_plugin_kit::showing::Showing;
 use sleep_video_audio::{Sources, node};
+use sleep_video_common::capture::{Capture, Request, Sink, Start};
+use sleep_video_common::encoding::{Encoder, EncoderConfig, Encoding, Frames, OnPacket};
+use sleep_video_common::programs::{Listen, Sound, Sounds};
+use sleep_video_common::showing::Showing;
 
 fn request(source: &str) -> Request {
     let (source, options) = (source.into(), Default::default());

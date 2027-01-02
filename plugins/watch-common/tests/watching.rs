@@ -1,5 +1,6 @@
 //! Somebody's stream on the stage, from the button to the last picture.
 
+#[path = "../../video-common/tests/common/mod.rs"]
 mod common;
 
 use std::sync::Mutex;
@@ -12,7 +13,7 @@ use sleep_plugin::state::{self, Person, State, Voice};
 use sleep_plugin::stream::{self, Codec, Picture, Received, Sink};
 use sleep_plugin::ui::{self, Input, Part, Place, Surface, What};
 use sleep_plugin::{Action, Plugin};
-use sleep_plugin_kit::watching::{Decoders, Pictures, Viewer, Watcher};
+use sleep_watch_common::watching::{Decoders, Pictures, Viewer, Watcher};
 
 const ANN: i64 = 7;
 const BOB: i64 = 8;

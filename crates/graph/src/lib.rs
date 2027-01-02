@@ -66,14 +66,6 @@ impl TryFrom<String> for Wire {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Node {
-    /// Unique in the graph; wires refer to it.
-    pub id: String,
-    pub inputs: u32,
-    pub outputs: u32,
-}
-
 /// Why two ports cannot be connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -82,10 +74,10 @@ pub enum Refusal {
 }
 
 /// The wires never go in a circle.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Graph {
-    pub nodes: Vec<Node>,
-    pub wires: Vec<Wire>,
+pub struct Graph<'a, F> {
+    /// Number of inputs and outputs, or None for an unknown node.
+    pub ports: F,
+    pub wires: &'a mut Vec<Wire>,
 }
 
 /// These nodes, and all that something of theirs gets to.
@@ -103,20 +95,16 @@ pub fn after<'a>(wires: &'a [Wire], from: impl IntoIterator<Item = &'a str>) -> 
     seen
 }
 
-impl Graph {
-    fn node(&self, id: &str) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.id == id)
-    }
-
+impl<F: Fn(&str) -> Option<(usize, usize)>> Graph<'_, F> {
     /// Any number of wires may begin or end at a port.
     pub fn connect(&mut self, wire: Wire) -> Result<(), Refusal> {
         let Wire { from, to } = &wire;
-        let there = self.node(&from.node).is_some_and(|n| from.number < n.outputs)
-            && self.node(&to.node).is_some_and(|n| to.number < n.inputs);
+        let there = (self.ports)(&from.node).is_some_and(|(_, outputs)| (from.number as usize) < outputs)
+            && (self.ports)(&to.node).is_some_and(|(inputs, _)| (to.number as usize) < inputs);
         if !there {
             return Err(Refusal::NoSuchPort);
         }
-        if after(&self.wires, [to.node.as_str()]).contains(&from.node.as_str()) {
+        if after(self.wires, [to.node.as_str()]).contains(&from.node.as_str()) {
             return Err(Refusal::Circle);
         }
         if !self.wires.contains(&wire) {
@@ -128,8 +116,7 @@ impl Graph {
     /// Removes the wires of a node, and closes the gap: what went into an input goes to
     /// where the output with the same number went.
     pub fn take_out(&mut self, node: &str) {
-        let (own, mut rest): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.wires).into_iter().partition(|w| w.touches(node));
+        let (own, mut rest): (Vec<_>, Vec<_>) = std::mem::take(self.wires).into_iter().partition(|w| w.touches(node));
         for into in own.iter().filter(|w| w.to.node == node) {
             for out in own.iter().filter(|w| w.from.node == node && w.from.number == into.to.number) {
                 let joined = Wire::new(into.from.clone(), out.to.clone());
@@ -138,7 +125,7 @@ impl Graph {
                 }
             }
         }
-        self.wires = rest;
+        *self.wires = rest;
     }
 
     /// Moves a node into a wire. One without an output branches off there, one without an
@@ -147,7 +134,7 @@ impl Graph {
         if wire.touches(node) || !self.wires.contains(wire) {
             return;
         }
-        let Some((inputs, outputs)) = self.node(node).map(|n| (n.inputs, n.outputs)) else { return };
+        let Some((inputs, outputs)) = (self.ports)(node) else { return };
         self.take_out(node);
         if inputs > 0 && outputs > 0 {
             self.wires.retain(|w| w != wire);
@@ -162,7 +149,7 @@ impl Graph {
 
     /// Drops wires that cannot be: they may come from a file.
     pub fn check_wires(&mut self) {
-        for wire in std::mem::take(&mut self.wires) {
+        for wire in std::mem::take(self.wires) {
             let _ = self.connect(wire);
         }
     }

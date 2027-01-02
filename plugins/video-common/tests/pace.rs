@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
-use sleep_plugin_kit::capture::Request;
-use sleep_plugin_kit::pace::Pace;
+use sleep_video_common::capture::Request;
+use sleep_video_common::pace::Pace;
 
 const HD: (u32, u32) = (1920, 1080);
 

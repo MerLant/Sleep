@@ -10,8 +10,8 @@ pub mod links;
 mod sound;
 
 use sleep_plugin::stream::Codec;
-use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
-use sleep_plugin_kit::programs::Sound;
+use sleep_video_common::panel::{Offer, SharePage};
+use sleep_video_common::programs::Sound;
 
 #[cfg(target_os = "linux")]
 const SOUND: Option<Sound> = Some(Sound {
@@ -22,14 +22,7 @@ const SOUND: Option<Sound> = Some(Sound {
 #[cfg(not(target_os = "linux"))]
 const SOUND: Option<Sound> = None;
 
-const OFFER: Offer = Offer {
-    sources: capture::sources,
-    start: capture::start,
-    codec: Codec::H264,
-    sound: SOUND,
-    sizes: SIZES,
-    rates: RATES,
-    options: &[],
-};
+const OFFER: Offer =
+    Offer { sources: capture::sources, start: capture::start, codec: Codec::H264, sound: SOUND, options: &[] };
 
 sleep_plugin::export!(|client| Ok(Box::new(SharePage::new(OFFER, client))));

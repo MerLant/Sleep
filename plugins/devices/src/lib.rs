@@ -14,6 +14,7 @@ use crate::flow::{Error, Inlet, fade};
 use device::{Line, Open, Outlet};
 use sleep_plugin::export::Exports;
 use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param};
+use sleep_plugin::sound::{Role, Route, Track};
 use sleep_plugin::ui::Part;
 use sleep_plugin::{Client, Plugin};
 
@@ -64,7 +65,7 @@ pub const NODES: &[Kind] = &[
         inputs: &[],
         outputs: MONO,
         params: &[device(|| lock(&NAMES)[0].clone()), VOLUME],
-        recorded: false,
+        role: Role::Input(Track::Microphone, Route::Send(0)),
         create: |_, _| Ok(Box::new(Sound::new("Микрофон", device::input))),
     },
     Kind {
@@ -74,7 +75,7 @@ pub const NODES: &[Kind] = &[
         inputs: MONO_OR_STEREO,
         outputs: &[],
         params: &[device(|| lock(&NAMES)[1].clone()), VOLUME],
-        recorded: false,
+        role: Role::Playback,
         create: |_, _| Ok(Box::new(Sound::new("Динамики", device::output))),
     },
 ];

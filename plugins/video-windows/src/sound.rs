@@ -7,8 +7,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sleep_plugin::sound::SAMPLE_RATE;
-use sleep_plugin_kit::programs::{App, Listen};
 use sleep_video_audio::Sink;
+use sleep_video_common::programs::{App, Listen};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,

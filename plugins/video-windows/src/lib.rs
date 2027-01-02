@@ -14,22 +14,15 @@ pub mod processes;
 mod sound;
 
 use sleep_plugin::stream::Codec;
-use sleep_plugin_kit::panel::{Offer, RATES, SIZES, SharePage};
-use sleep_plugin_kit::programs::Sound;
+use sleep_video_common::panel::{Offer, SharePage};
+use sleep_video_common::programs::Sound;
 
 const SOUND: Option<Sound> = Some(Sound {
     node: &sleep_video_audio::node("windows_sound"),
     apps: sound::apps,
     listen: |failed| sleep_video_audio::Sources { within: sound::within, start: sound::start }.listen(failed),
 });
-const OFFER: Offer = Offer {
-    sources: capture::sources,
-    start: capture::start,
-    codec: Codec::H264,
-    sound: SOUND,
-    sizes: SIZES,
-    rates: RATES,
-    options: &[],
-};
+const OFFER: Offer =
+    Offer { sources: capture::sources, start: capture::start, codec: Codec::H264, sound: SOUND, options: &[] };
 
 sleep_plugin::export!(|client| Ok(Box::new(SharePage::new(OFFER, client))));

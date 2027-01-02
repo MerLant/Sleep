@@ -7,7 +7,7 @@ fn gate_stays_closed_on_quiet_background() {
     for _ in 0..31 {
         let mut out = [[0.0; CHUNK]];
         let input = [0.000001; CHUNK];
-        gate.process(&mut Block { inputs: &[input], outputs: &mut out, packets: &mut vec![], volume: 1.0 }).unwrap();
+        gate.process(&mut Block::new(&[input], &mut out)).unwrap();
         assert_eq!(out[0], [0.0; CHUNK]);
     }
 }
@@ -17,7 +17,7 @@ fn suppression_is_a_separate_node() {
     use sleep_plugin::sound::CHUNK;
     let mut node = (NODES[0].create)("".as_ref(), Source::Microphone).unwrap();
     let mut out = [[0.0; CHUNK]];
-    node.process(&mut Block { inputs: &[[0.1; CHUNK]], outputs: &mut out, packets: &mut vec![], volume: 1.0 }).unwrap();
+    node.process(&mut Block::new(&[[0.1; CHUNK]], &mut out)).unwrap();
     assert!(out[0].iter().all(|s| s.is_finite() && s.abs() < 0.01));
 }
 
@@ -41,7 +41,7 @@ fn gate_keeps_the_unfiltered_signal_for_300_ms_after_detection() {
             last = Some(tick);
         }
         let mut out = [[0.0; CHUNK]];
-        gate.process(&mut Block { inputs: &[input], outputs: &mut out, packets: &mut vec![], volume: 1.0 }).unwrap();
+        gate.process(&mut Block::new(&[input], &mut out)).unwrap();
         assert_eq!(out[0], if last.is_some_and(|t| tick - t <= 30) { input } else { [0.0; CHUNK] });
     }
     assert!(last.is_some_and(|t| t < 269));

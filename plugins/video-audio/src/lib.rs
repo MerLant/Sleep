@@ -13,7 +13,8 @@ use sleep_plugin::sound::{Block, Kind, Node, SAMPLE_RATE, STEREO};
 mod flow;
 
 use crate::flow::{Inlet, fade};
-use sleep_plugin_kit::programs::{Listen, Listening, OnFailed, Sounds};
+use sleep_video_common::attempt;
+use sleep_video_common::programs::{Listen, Listening, OnFailed, Sounds};
 
 /// The most that systems deliver at once: 20 ms.
 const BLOCK: usize = 960;
@@ -62,7 +63,7 @@ pub const fn node(id: &'static str) -> Kind {
         inputs: &[],
         outputs: STEREO,
         params: &[],
-        recorded: true,
+        role: sleep_plugin::sound::Role::Source(&[sleep_plugin::sound::Route::Separate(1, true)]),
         create: |_, _| Ok(Box::new(Programs(vec![]))),
     }
 }
@@ -181,9 +182,4 @@ pub fn soft_clip(x: f32) -> f32 {
         return x;
     }
     x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
-}
-
-/// A panic becomes an error.
-fn attempt<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("паника в плагине".into()))
 }

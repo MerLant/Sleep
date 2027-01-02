@@ -15,4 +15,4 @@ crate-type = ["cdylib"]
 [dependencies]
 openh264.workspace = true
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+sleep-watch-common.workspace = true

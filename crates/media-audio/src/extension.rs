@@ -77,7 +77,7 @@ pub fn add_nodes(
 
 impl Extension {
     pub fn find(id: &str) -> Option<&'static Self> {
-        extensions().into_iter().find(|e| e.id == id)
+        ALL.read().unwrap_or_else(|e| e.into_inner()).iter().copied().find(|e| e.id == id)
     }
 
     /// Every parameter's value in declared order.

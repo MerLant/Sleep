@@ -39,6 +39,7 @@ pub struct State {
     pub wires: Vec<Wire>,
     /// The user looks at the nodes and wires, which are [`Region::Graph`](crate::ui::Region::Graph).
     pub graph: bool,
+    pub check: Option<crate::sound::Check>,
 }
 
 /// From an output to an input.

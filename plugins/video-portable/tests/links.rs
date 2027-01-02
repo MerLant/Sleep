@@ -1,5 +1,5 @@
-use sleep_plugin_kit::programs::Listen;
 use sleep_plugin_video_portable::links::{Graph, Port, Program};
+use sleep_video_common::programs::Listen;
 
 fn port(node: u32, channel: &str, output: bool) -> Port {
     Port { node, channel: channel.into(), output }

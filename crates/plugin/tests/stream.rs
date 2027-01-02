@@ -11,7 +11,7 @@ fn a_stream_lasts_until_one_side_ends_it() {
     let client = Client::new(listener.events(), "".into(), "".into());
     let start = || {
         let outgoing = client.stream().start(7, Codec::Av1, "mine");
-        let Ok(Any::Stream(Action::Start { room: 7, codec: Codec::Av1, note, feed })) = actions.try_recv() else {
+        let Ok(Any::Stream(Action::Start { room: 7, codec: Codec::Av1, note, feed, .. })) = actions.try_recv() else {
             panic!("no stream")
         };
         assert_eq!(note, "mine");

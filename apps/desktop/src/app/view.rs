@@ -1133,7 +1133,7 @@ impl AppView {
                             .child(div().text_xs().text_color(tone).child(about)),
                     )
                     .child(button)
-                    .child(remove)
+                    .children((!crate::plugins::builtin(name)).then_some(remove))
             })
             .collect();
         let hint = "Чтобы установить или обновить плагин, перетащите его файл .sleepplugin в окно Sleep";

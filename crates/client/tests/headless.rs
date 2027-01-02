@@ -9,7 +9,8 @@ use std::time::Duration;
 use sleep_client::backend::{Credentials, HistoryRequest};
 use sleep_client::settings::Settings;
 use sleep_client::{Client, Command, Fixed, Incoming, Model, Storage, Update};
-use sleep_media_audio::graph::{ROOM, VOICE};
+const ROOM: &str = "out";
+const VOICE: &str = "voice";
 use sleep_protocol::{AuthResponse, ChannelKind, MAX_MESSAGE_CHARS, Role, ServerEvent, User, UserId};
 use sleep_server::{Config, Media, Server};
 use tokio::io::AsyncWriteExt;
@@ -147,18 +148,20 @@ async fn an_answer_that_comes_after_signing_out_is_ignored() {
     assert_eq!(kept.token(""), None, "the next start would sign in by itself");
 }
 
-#[test]
-fn settings_are_stored_by_whatever_changes_them() {
+#[tokio::test]
+async fn settings_are_stored_by_whatever_changes_them() {
     let kept = Kept::default();
-    let (mut client, _updates) = Client::start(Settings::default(), kept.clone()).unwrap();
+    sleep_plugin_host::loader::add("channel", sleep_plugin_channel::PLUGIN);
+    let initial = Settings { plugins: vec!["channel".into()], ..Settings::default() };
+    let (mut client, mut updates) = Client::start(initial, kept.clone()).unwrap();
     let stored = || kept.1.lock().unwrap().take();
     let user = UserId(1);
     let volume = |s: &Settings| s.volume(user, "");
 
-    sleep_media_audio::add_nodes("channel", sleep_plugin_channel::NODES, |kind, source| {
-        (kind.create)("".as_ref(), source)
-    })
-    .unwrap();
+    while client.settings().running().exits().next().is_none() {
+        let event = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await.unwrap().unwrap();
+        client.update(event);
+    }
     client.set_value(ROOM, VOICE, 0.0);
     assert!(stored().is_some_and(|s| s.sound.slot(ROOM).unwrap().values[VOICE] == 0.0));
     client.set_value(ROOM, VOICE, 0.0);
@@ -170,6 +173,10 @@ fn settings_are_stored_by_whatever_changes_them() {
     client.set_volume(user, "", 50);
     assert!(stored().is_none() && volume(client.settings()) == 50);
 
+    client.switch_off("channel");
+    let disabled = stored().unwrap();
+    assert!(disabled.plugins.is_empty() && disabled.running().exits().next().is_none());
+    assert_eq!(disabled.sound.slot(ROOM).unwrap().values[VOICE], 0.);
     for _ in 0..2 {
         client.switch_on_after_restart("new");
         assert_eq!(client.settings().plugins, ["new"]);

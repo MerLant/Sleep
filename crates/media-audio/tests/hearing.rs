@@ -5,12 +5,12 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use sleep_media_audio::graph::{Graph, MICROPHONE, Port, ROOM, Track, Wire};
+use sleep_media_audio::graph::{Port, Track, Wire};
 use sleep_media_audio::{AudioEvent, Check, Player, Settings};
 use sleep_plugin::sound::{CHUNK, Source};
 
 fn plain() -> Settings {
-    Settings { graph: Graph::default(), ..Settings::default() }
+    Settings { graph: direct(), ..Settings::default() }
 }
 
 /// 20 ms.
@@ -147,7 +147,7 @@ fn who_is_deaf_or_has_removed_somebody_hears_nothing() {
     studio.remove(1);
     assert_eq!(peak(&play_frame(&mut studio)), 0.0);
     // Who checks themself is heard by themself all the same.
-    studio.change(|s| *s = Settings { deafened: true, ..always(Graph::default()) });
+    studio.change(|s| *s = Settings { deafened: true, ..always(direct()) });
     studio.change(|s| s.check = Some(Check { as_other: false, hear: true }));
     studio.devices.record(&[0.1; 10 * CHUNK]);
     assert!(peak(&play_frame(&mut studio)) > 0.05);

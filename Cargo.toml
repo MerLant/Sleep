@@ -17,7 +17,8 @@ sleep-client = { path = "crates/client" }
 sleep-storage = { path = "crates/storage" }
 sleep-auth = { path = "crates/auth" }
 sleep-plugin = { path = "crates/plugin" }
-sleep-plugin-kit = { path = "crates/plugin-kit" }
+sleep-watch-common = { path = "plugins/watch-common" }
+sleep-video-common = { path = "plugins/video-common" }
 sleep-video-audio = { path = "plugins/video-audio" }
 sleep-plugin-channel = { path = "plugins/channel" }
 sleep-plugin-devices = { path = "plugins/devices" }
@@ -55,7 +56,6 @@ metrics-exporter-prometheus = { version = "0.19", default-features = false }
 nnnoiseless = { version = "0.5", default-features = false }
 openh264 = "0.9"
 opus = "0.4"
-parking_lot = "0.12"
 pinray = "0.2.9"
 pipewire = "0.10"
 reqwest = { version = "0.13", features = ["json"] }

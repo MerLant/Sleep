@@ -82,7 +82,7 @@ pub(crate) enum Order {
     Subscribe(Vec<Track>),
     Sound(Box<Settings>),
     /// A plugin wants to know what the nodes do.
-    Watch(Events<Arc<Work>>),
+    Watch(Events<Work>),
 }
 
 pub enum Update {
@@ -293,7 +293,7 @@ struct Actor {
     storage: Arc<dyn Storage>,
     muted: bool,
     deafened: bool,
-    watchers: Vec<Events<Arc<Work>>>,
+    watchers: Vec<Events<Work>>,
     check: Option<Check>,
     /// Runs in a room, and for the check.
     audio: Option<Arc<AudioEngine>>,
@@ -748,7 +748,9 @@ impl Actor {
     fn audio_event(&self, event: AudioEvent) {
         match event {
             AudioEvent::Packet { exit, time, data } => {
-                if let Some(voice) = &self.voice {
+                if self.check.is_none()
+                    && let Some(voice) = &self.voice
+                {
                     voice.send(&exit, time, data);
                 }
             }

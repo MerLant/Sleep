@@ -16,7 +16,8 @@ crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(windows)'.dependencies]
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+sleep-video-common.workspace = true
+sleep-watch-common.workspace = true
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

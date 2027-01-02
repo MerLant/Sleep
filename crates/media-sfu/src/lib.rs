@@ -261,7 +261,7 @@ impl Peer {
 
     /// A track of somebody else in the room.
     fn offer_track(&mut self, source: SessionId, user_id: UserId, id: TrackId, spec: &TrackSpec) {
-        let TrackSpec { name, codec, on_request, note } = spec.clone();
+        let TrackSpec { name, codec, on_request, note, .. } = spec.clone();
         self.tracks_out.push(TrackOut {
             source,
             id,

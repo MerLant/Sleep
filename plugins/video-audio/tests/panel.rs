@@ -1,6 +1,6 @@
 //! The page for sharing a screen, as the user sees it.
 
-#[path = "../../../crates/plugin-kit/tests/common/mod.rs"]
+#[path = "../../video-common/tests/common/mod.rs"]
 mod desk;
 
 use std::sync::Mutex;
@@ -12,10 +12,10 @@ use sleep_plugin::state::State;
 use sleep_plugin::stream::{Action as Stream, Codec};
 use sleep_plugin::ui::{self, Image, Input, Part, What};
 use sleep_plugin::{Action, Plugin};
-use sleep_plugin_kit::capture::{Kind, Request, Source, Start};
-use sleep_plugin_kit::panel::{Offer, PAGE, RATES, SIZES, SharePage, add_pictures, option};
-use sleep_plugin_kit::programs::{App, Listen, Sound};
 use sleep_video_audio::{Sources, node};
+use sleep_video_common::capture::{Kind, Request, Source, Start};
+use sleep_video_common::panel::{Offer, PAGE, SharePage, add_pictures, option};
+use sleep_video_common::programs::{App, Listen, Sound};
 
 /// Programs that are running, with `a` having two windows and `b` none. Nothing is known
 /// about the sound of the other one.
@@ -46,8 +46,6 @@ const fn offer(start: Start) -> Offer {
                 Sources { within: |_| vec![], start: |listen, _| Err(format!("{listen:?} не сейчас")) }.listen(failed)
             },
         }),
-        sizes: SIZES,
-        rates: RATES,
         options: &[CURSOR],
     }
 }

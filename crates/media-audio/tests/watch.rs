@@ -1,23 +1,20 @@
 //! The engine reports unmodified blocks only while a plugin listens.
 mod common;
 use common::*;
-use sleep_media_audio::{
-    AudioEvent, Health, Settings,
-    graph::{Graph, SPEAKERS},
-};
+use sleep_media_audio::{AudioEvent, Health, Settings};
 use sleep_plugin::{
     events::Listener,
     sound::{CHUNK, Source, Work},
 };
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 #[test]
 fn watch_a_node_and_stop() {
     let (tx, rx) = mpsc::channel();
-    let listener = Listener::new(move |work: Arc<Work>| tx.send(work).unwrap());
+    let listener = Listener::new(move |work: Work| tx.send(work).unwrap());
     let mut studio = Studio::new(Settings { watchers: vec![listener.events()], ..always(chain(MIC, [slot("gain")])) });
     studio.devices.record(&[0.4; CHUNK]);
     let work = rx.try_iter().last().unwrap();
-    let voice = work.voices.iter().find(|v| v.source == Source::Microphone).unwrap();
+    let voice = work.iter().find(|v| v.source == Source::Microphone).unwrap();
     let node = voice.nodes.iter().find(|n| &*n.node == "gain").unwrap();
     assert_eq!(node.inputs[0], [0.4; CHUNK]);
     assert_eq!(node.outputs[0], [0.2; CHUNK]);
@@ -27,7 +24,7 @@ fn watch_a_node_and_stop() {
 }
 #[test]
 fn nodes_get_ready_before_there_is_something_to_hear() {
-    let mut studio = Studio::new(always(Graph::default()));
+    let mut studio = Studio::new(always(direct()));
     let _silent = studio.engine.player(1, "Музыка".into());
     let mut healths = vec![];
     for _ in 0..200 {

@@ -16,7 +16,7 @@
 //!
 //! Only what both sides have to agree on belongs here: any change in this crate makes
 //! all plugins that exist useless until they are rebuilt. What merely helps to write
-//! one is in `sleep-plugin-kit`, and what runs them in `sleep-plugin-host`.
+//! one is in `sleep-video-common`, and what runs them in `sleep-plugin-host`.
 
 pub mod events;
 pub mod export;
@@ -79,24 +79,6 @@ pub enum Action {
     Stream(stream::Action),
 }
 
-impl From<ui::Action> for Action {
-    fn from(action: ui::Action) -> Self {
-        Self::Ui(action)
-    }
-}
-
-impl From<sound::Action> for Action {
-    fn from(action: sound::Action) -> Self {
-        Self::Sound(action)
-    }
-}
-
-impl From<stream::Action> for Action {
-    fn from(action: stream::Action) -> Self {
-        Self::Stream(action)
-    }
-}
-
 impl Client {
     /// For the client, and for tests.
     pub fn new(actions: Events<Action>, directory: PathBuf, data: PathBuf) -> Self {
@@ -108,8 +90,16 @@ impl Client {
         *self.0.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
     }
 
-    fn ask(&self, action: impl Into<Action>) {
-        self.0.actions.send(action.into());
+    fn send_ui(&self, action: ui::Action) {
+        self.0.actions.send(Action::Ui(action));
+    }
+
+    fn send_sound(&self, action: sound::Action) {
+        self.0.actions.send(Action::Sound(action));
+    }
+
+    fn send_stream(&self, action: stream::Action) {
+        self.0.actions.send(Action::Stream(action));
     }
 
     /// What the user sees. Does not change during a call of [`Plugin`].

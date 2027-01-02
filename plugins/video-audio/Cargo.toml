@@ -9,4 +9,4 @@ publish.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 sleep-plugin.workspace = true
-sleep-plugin-kit.workspace = true
+sleep-video-common.workspace = true

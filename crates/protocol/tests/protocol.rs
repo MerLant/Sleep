@@ -13,7 +13,13 @@ fn role_changes_need_strictly_higher_rank() {
 
 #[test]
 fn tracks_differ_in_name_and_video_is_on_request() {
-    let spec = |name: &str, codec, on_request| TrackSpec { name: name.into(), codec, on_request, note: String::new() };
+    let spec = |name: &str, codec, on_request| TrackSpec {
+        group: None,
+        name: name.into(),
+        codec,
+        on_request,
+        note: String::new(),
+    };
     let (audio, video) = (spec("a", Codec::Opus, false), spec("b", Codec::H264, true));
     assert!(TrackSpec::all_valid(&[audio.clone(), video]));
     assert!(!TrackSpec::all_valid(&[audio, spec("a", Codec::Opus, true)]));

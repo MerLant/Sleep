@@ -35,6 +35,7 @@ enum Wish {
 
 /// What all captures of a [`Showing`] have in common.
 struct Line {
+    audio: Option<&'static str>,
     client: Client,
     room: i64,
     codec: Codec,
@@ -148,7 +149,7 @@ impl Sink {
         let (time, needs) = (turn.time(time), turn.needs);
         let begin = || {
             let Line { client, room, codec, .. } = &*self.line;
-            let outgoing = client.stream().start(*room, *codec, "");
+            let outgoing = client.stream().with_audio(*room, *codec, String::new(), self.line.audio);
             outgoing.needs(needs);
             outgoing
         };
@@ -201,7 +202,13 @@ impl Showing {
             offset: 0,
             last: 0,
         };
-        let line = Arc::new(Line { client: client.clone(), room, codec, turn: Mutex::new(turn) });
+        let line = Arc::new(Line {
+            audio: sound.map(|s| s.node.id),
+            client: client.clone(),
+            room,
+            codec,
+            turn: Mutex::new(turn),
+        });
         let ((wishes, inbox), (wanted, heard)) = (channel(), channel());
         let _ = wanted.send(sounds);
         let new = Self { room, line: line.clone(), wishes: wishes.clone(), sounds: wanted };

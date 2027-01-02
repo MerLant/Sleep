@@ -4,64 +4,77 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use sleep_client::voice::Voice;
-use sleep_media_audio::graph::{Graph, MICROPHONE, ON_REQUEST, ROOM, SPEAKERS};
+use sleep_media_audio::graph::Graph;
 use sleep_media_audio::{AudioEngine, Manual, Settings, add_nodes};
 use sleep_media_core::{EncodedFrame, PeerCommand};
 use sleep_plugin::Client;
 use sleep_plugin::events::Listener;
-use sleep_plugin::sound::{Block, CHUNK, Kind, MONO, MONO_OR_STEREO, Node};
+use sleep_plugin::sound::{Block, CHUNK, Kind, MONO_OR_STEREO};
+use sleep_plugin::sound::{Codec as AudioCodec, Exit, Param, Role, Route};
 use sleep_plugin::stream::{self, Action, Feed, Needs, Outgoing, Picture, Received};
+use sleep_plugin_channel::NODES as BASE;
 use sleep_protocol::{ChannelId, Codec, Track, TrackInfo, TrackSpec, UserId};
 use tokio::sync::mpsc::unbounded_channel;
+
+const MICROPHONE: &str = "capture";
+const SPEAKERS: &str = "listen";
+const ROOM: &str = "publish";
+const ON_REQUEST: &str = "viewers";
 
 thread_local! {
     /// By the speakers in this tick: left and right.
     static PLAYED: Cell<[[f32; CHUNK]; 2]> = const { Cell::new([[0.0; CHUNK]; 2]) };
 }
 
-struct Speakers;
-
-impl Node for Speakers {
-    fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
-        let sides = PLAYED.get();
-        let side = |n: usize, i: usize| sides[n][i] + block.volume * (block.inputs[0][i] + block.inputs[n + 1][i]);
-        PLAYED.set(std::array::from_fn(|n| std::array::from_fn(|i| side(n, i))));
-        Ok(())
-    }
+fn speakers(block: &mut Block<'_>) -> Result<(), String> {
+    let sides = PLAYED.get();
+    let side = |n: usize, i: usize| sides[n][i] + block.volume * (block.inputs[0][i] + block.inputs[n + 1][i]);
+    PLAYED.set(std::array::from_fn(|n| std::array::from_fn(|i| side(n, i))));
+    Ok(())
 }
 
-const MICROPHONE_KIND: Kind = Kind { id: MICROPHONE, recorded: false, ..PAD };
 const PAD: Kind = Kind {
-    id: "pad",
     name: "Пищалка",
-    about: "",
     inputs: &[],
-    outputs: MONO,
-    params: &[],
-    recorded: true,
-    create: |_, _| Err("никак".into()),
+    role: Role::Source(&[Route::Separate(0, true)]),
+    ..Kind::mono("pad", |_, _| Err("никак".into()))
 };
 
 const NODES: &[Kind] = &[
     PAD,
-    MICROPHONE_KIND,
+    Kind { id: MICROPHONE, role: Role::Input(sleep_plugin::sound::Track::Microphone, Route::Send(0)), ..PAD },
     Kind {
-        id: SPEAKERS,
-        name: "",
-        about: "",
         inputs: MONO_OR_STEREO,
         outputs: &[],
-        params: &[],
-        recorded: false,
-        create: |_, _| Ok(Box::new(Speakers)),
+        role: Role::Playback,
+        ..Kind::mono(SPEAKERS, |_, _| Ok(Box::new(speakers)))
     },
 ];
 
-fn engine() -> (AudioEngine, Manual) {
-    for (plugin, nodes) in [("test", NODES), ("channel", sleep_plugin_channel::NODES)] {
+const ACCESS: Param = Param { id: ON_REQUEST, ..BASE[2].params[1] };
+const TRANSPORT: &[Kind] = &[
+    Kind { id: "calls", ..BASE[0] },
+    Kind { id: "media", ..BASE[1] },
+    Kind {
+        id: ROOM,
+        params: &[BASE[2].params[0], ACCESS],
+        role: Role::Exit(&Exit { codec: AudioCodec::Opus, on_request: Some(ACCESS), media: &[], monitor: None }),
+        ..BASE[2]
+    },
+];
+
+fn direct() -> Graph {
+    for (plugin, nodes) in [("test", NODES), ("channel", TRANSPORT)] {
         add_nodes(plugin, nodes, |kind, source| (kind.create)("".as_ref(), source)).unwrap();
     }
-    AudioEngine::manual(Settings::default(), |_| {})
+    let mut g = Graph::default();
+    g.install(&TRANSPORT.iter().collect::<Vec<_>>());
+    g.install(&NODES[1..].iter().chain(TRANSPORT).collect::<Vec<_>>());
+    assert!(g.reaches(MICROPHONE, ROOM) && g.reaches("media", SPEAKERS));
+    g
+}
+fn engine() -> (AudioEngine, Manual) {
+    AudioEngine::manual(Settings { graph: direct(), ..Default::default() }, |_| {})
 }
 
 /// The loudest sample of the next 10 ms.
@@ -85,7 +98,7 @@ fn start() -> (Outgoing, Feed) {
 const ME: UserId = UserId(5);
 
 fn spec(name: &str, codec: Codec) -> TrackSpec {
-    TrackSpec { name: name.into(), codec, on_request: true, note: String::new() }
+    TrackSpec { group: None, name: name.into(), codec, on_request: true, note: String::new() }
 }
 
 fn info(mid: &str, user: UserId, name: &str) -> TrackInfo {
@@ -106,7 +119,7 @@ fn describe(command: PeerCommand) -> String {
 fn streams_go_out_until_they_are_stopped() {
     let (peer, mut sent) = unbounded_channel();
     let mut voice = Voice::new(ChannelId(1), ME, peer);
-    assert!(voice.set_exits(&Graph::default()));
+    assert!(voice.set_exits(&direct()));
     let mut sent = || std::iter::from_fn(|| sent.try_recv().ok()).map(describe).collect::<Vec<_>>();
     let (first, feed) = start();
     first.needs(Needs { most: 1_000_000, least: 400_000 });
@@ -219,36 +232,45 @@ fn set(voice: &Voice, settings: Settings) {
 
 #[test]
 fn every_exit_is_a_track_for_all_or_for_those_who_watch() {
-    let _ = engine();
     let (peer, _sent) = unbounded_channel();
     let mut voice = Voice::new(ChannelId(1), ME, peer);
-    let mut graph = Graph::default();
-    graph.introduce(&PAD);
+    let mut graph = direct();
+    graph.install(&[&PAD, &TRANSPORT[2]]);
     assert!(voice.set_exits(&graph));
     let all = voice.published();
     assert!(TrackSpec::all_valid(&all));
+    let video = |n, group: &str| TrackSpec { group: Some(group.into()), ..spec(n, Codec::H264) };
+    assert!(all[1].accompanies(&video("1", "pad")));
+    assert!(!all[1].accompanies(&video("2", "other")));
     let all: Vec<_> = all.iter().map(|t| (t.name.as_str(), t.note.as_str(), t.on_request)).collect();
-    assert_eq!(all, [(ROOM, "", false), ("out-2", "Пищалка", true)]);
+    assert_eq!(all, [(ROOM, "", false), ("publish-2", "Пищалка", true)]);
     // The server hears only of what has changed for it.
     graph.add(SPEAKERS);
     assert!(!voice.set_exits(&graph));
-    graph.slot_mut("out-2").unwrap().values.insert(ON_REQUEST.into(), 0.0);
+    graph.slot_mut("publish-2").unwrap().values.insert(ON_REQUEST.into(), 0.0);
     assert!(voice.set_exits(&graph) && !voice.published()[1].on_request);
-    graph.remove("out-2");
+    graph.remove("publish-2");
     assert!(voice.set_exits(&graph));
     assert_eq!(voice.published().len(), 1);
+    assert!(voice.set_exits(&Graph::default()) && voice.published().is_empty());
 }
 
 #[test]
 fn what_leaves_an_exit_travels_on_its_track() {
     let (peer, mut sent) = unbounded_channel();
     let mut voice = Voice::new(ChannelId(1), ME, peer);
+    let mut graph = direct();
+    graph.add(ROOM);
+    voice.set_exits(&graph);
     // The server has no room for it yet.
-    voice.send("out-2", 1, [1].into());
-    voice.offered(String::new(), vec![info("a", ME, ROOM), info("b", ME, "out-2"), info("c", UserId(6), "out-3")]);
+    voice.send("publish-2", 1, [1].into());
+    voice.offered(
+        String::new(),
+        vec![info("a", ME, ROOM), info("b", ME, "publish-2"), info("c", UserId(6), "publish-3")],
+    );
     voice.send(ROOM, 2, [1].into());
-    voice.send("out-2", 2, [1].into());
-    voice.send("out-3", 2, [1].into());
+    voice.send("publish-2", 2, [1].into());
+    voice.send("publish-3", 2, [1].into());
     let sent: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).map(describe).collect();
     assert_eq!(sent, ["offer", "a Opus at 2", "b Opus at 2"]);
 }
@@ -261,11 +283,11 @@ fn exits_of_others_have_volumes_of_their_own() {
     voice.audio = Some(engine.into());
     let other = UserId(6);
     let named = |mid: &str, name: &str, note: &str| TrackInfo { note: note.into(), ..info(mid, other, name) };
-    let both = vec![named("a", "out", ""), named("b", "out-2", "Музыка")];
+    let both = vec![named("a", ROOM, ""), named("b", "publish-2", "Музыка")];
     voice.offered(String::new(), both.clone());
     let gains = |voice: f32, music: f32| {
         let gains = [((other.0, String::new()), voice), ((other.0, "Музыка".to_owned()), music)].into();
-        Settings { gains, ..Settings::default() }
+        Settings { graph: direct(), gains, ..Settings::default() }
     };
     let mut time = 0;
     let mut loudest = |voice: &Voice, mid: &str| {

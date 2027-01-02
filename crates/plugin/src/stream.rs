@@ -17,7 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use crate::Client;
+use crate::{Client, events::Events};
 
 /// Of a picture. Whatever it is, one picture is sent at a time, in the order in which they are
 /// shown, every keyframe can be decoded without anything from before, and the colors follow the
@@ -42,7 +42,7 @@ pub struct Stream<'a>(pub(crate) &'a Client);
 
 pub enum Action {
     /// Something is to be shown in the room with this id.
-    Start { room: i64, codec: Codec, note: String, feed: Feed },
+    Start { room: i64, codec: Codec, note: String, audio: Option<&'static str>, feed: Feed },
     /// The plugin has ended the stream with this [id](Feed::id).
     End(u64),
     /// This stream of this user is wanted.
@@ -61,6 +61,11 @@ impl Stream<'_> {
     /// The client may end it as well, or not begin at all: if the user is not in that room,
     /// there are too many already, or the note is longer than 1024 bytes. See [`Outgoing::is_over`].
     pub fn start(&self, room: i64, codec: Codec, note: impl Into<String>) -> Outgoing {
+        self.with_audio(room, codec, note.into(), None)
+    }
+
+    /// Associate a picture with the plugin's own sound source, by kind id.
+    pub fn with_audio(&self, room: i64, codec: Codec, note: String, audio: Option<&'static str>) -> Outgoing {
         let line = Arc::new(Line {
             id: next(),
             bitrate: AtomicU32::new(FIRST_BITRATE),
@@ -68,7 +73,7 @@ impl Stream<'_> {
             over: AtomicBool::new(false),
             end: Mutex::default(),
         });
-        self.0.ask(Action::Start { room, codec, note: note.into(), feed: Feed(line.clone()) });
+        self.0.send_stream(Action::Start { room, codec, note, audio, feed: Feed(line.clone()) });
         Outgoing(Arc::new(Sending { line, client: self.0.clone() }))
     }
 
@@ -93,13 +98,13 @@ impl Stream<'_> {
                     if let Some(pipe) = own.upgrade() {
                         pipe.over.store(true, Relaxed);
                     }
-                    client.ask(Action::Leave(id));
+                    client.send_stream(Action::Leave(id));
                     client.ui().redraw();
                 }
             };
-            Pipe { id, over: AtomicBool::new(false), get: Mutex::new(Some(Box::new(get))), answer: Mutex::default() }
+            Pipe { id, over: AtomicBool::new(false), get: Events::new(Some(Box::new(get))), answer: Events::new(None) }
         });
-        self.0.ask(Action::Receive { user, stream, sink: Sink(pipe.clone()) });
+        self.0.send_stream(Action::Receive { user, stream, sink: Sink(pipe.clone()) });
         Incoming { pipe, client: self.0.clone() }
     }
 }
@@ -175,7 +180,7 @@ struct Sending {
 
 impl Drop for Sending {
     fn drop(&mut self) {
-        self.client.ask(Action::End(self.line.id));
+        self.client.send_stream(Action::End(self.line.id));
     }
 }
 
@@ -276,25 +281,12 @@ pub struct Picture {
     pub contiguous: bool,
 }
 
-type Get = Box<dyn FnMut(Received) + Send>;
-type Answer = Box<dyn FnMut() + Send>;
-
 struct Pipe {
     id: u64,
     over: AtomicBool,
-    get: Mutex<Option<Get>>,
+    get: Events<Received>,
     /// Asks for a keyframe.
-    answer: Mutex<Option<Answer>>,
-}
-
-impl Pipe {
-    fn answer(&self) -> MutexGuard<'_, Option<Answer>> {
-        self.answer.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn get(&self) -> MutexGuard<'_, Option<Get>> {
-        self.get.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+    answer: Events<()>,
 }
 
 /// The plugin's end of somebody's stream, for any thread. Dropping it ends it, and waits for
@@ -313,9 +305,7 @@ impl Incoming {
     /// Asks the sender for a keyframe, after which the picture can be decoded again. Not too
     /// often: everybody who watches gets it.
     pub fn request_keyframe(&self) {
-        if let Some(answer) = &mut *self.pipe.answer() {
-            answer();
-        }
+        self.pipe.answer.send(());
     }
 
     /// Whether the client has ended it. It never begins again.
@@ -326,9 +316,8 @@ impl Incoming {
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        let get = self.pipe.get().take();
-        drop(get);
-        self.client.ask(Action::Leave(self.pipe.id));
+        self.pipe.get.replace(None);
+        self.client.send_stream(Action::Leave(self.pipe.id));
     }
 }
 
@@ -341,22 +330,19 @@ impl Sink {
     }
 
     /// From now on, `answer` is called whenever the plugin wants a keyframe, on its threads.
-    pub fn attach(&self, answer: impl FnMut() + Send + 'static) {
-        *self.0.answer() = Some(Box::new(answer));
+    pub fn attach(&self, mut answer: impl FnMut() + Send + 'static) {
+        self.0.answer.replace(Some(Box::new(move |()| answer())));
     }
 
     pub fn send(&self, received: Received) {
-        if let Some(get) = &mut *self.0.get() {
-            get(received);
-        }
+        self.0.get.send(received);
     }
 }
 
 impl Drop for Sink {
     fn drop(&mut self) {
         self.0.over.store(true, Relaxed);
-        let answer = self.0.answer().take();
-        drop(answer);
+        self.0.answer.replace(None);
         self.send(Received::Ended);
     }
 }
