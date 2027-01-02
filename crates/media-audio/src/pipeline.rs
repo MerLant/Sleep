@@ -134,13 +134,16 @@ impl Pipeline {
     }
 
     /// Returns what the exits send. `packets` are for the source; nothing of that gets further if
-    /// it is `muted`. `volume` is that of the [`Block`]s. `failed` is called once for every node
-    /// that stops working.
+    /// it is `muted`. `volume` is that of the [`Block`]s. `played` is what all playback nodes
+    /// sent to devices in the previous tick; anything played by playback nodes in this tick is
+    /// added into `next_played`. `failed` is called once for every node that stops working.
     pub fn process(
         &mut self,
         packets: &[Packet],
         muted: bool,
         volume: f32,
+        played: &Samples,
+        next_played: &mut Samples,
         mut failed: impl FnMut(String),
     ) -> Vec<(Arc<str>, Packet)> {
         let mut sent = vec![];
@@ -151,14 +154,23 @@ impl Pipeline {
             let outputs = &mut own[..slot.extension.outputs.len()];
             outputs.fill(SILENCE);
             let is_ours = matches!(slot.extension.role, Role::Input(t,_) if t==self.track);
+            let is_playback = matches!(slot.extension.role, Role::Playback);
             let packets = if is_ours { packets.to_vec() } else { vec![] };
             let start = self.ran.as_ref().map(|_| Instant::now());
-            let mut block = Block { volume, packets, ..Block::new(&inputs, outputs) };
+            let mut block = Block {
+                volume,
+                packets,
+                played: if is_playback { SILENCE } else { *played },
+                ..Block::new(&inputs, outputs)
+            };
             let result = slot.process(&mut block);
             self.speaking |= result.is_none() && slot.voice && block.speaking;
             let took = start.map(|time| time.elapsed()).unwrap_or_default();
             if muted && is_ours {
                 block.outputs.fill(SILENCE);
+            }
+            if is_playback && result.is_none() && matches!(slot.state, State::Ready(_)) {
+                next_played.iter_mut().zip(block.played).for_each(|(sum, s)| *sum += s);
             }
             if matches!(slot.extension.role, Role::Exit(_)) {
                 sent.extend(block.packets.into_iter().map(|p| (slot.id.clone(), p)));

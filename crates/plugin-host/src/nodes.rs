@@ -24,8 +24,8 @@ impl Node for External {
 
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
         self.0.run(|node| node.process(block))?;
-        // Would poison every node that follows, and the encoder.
-        if block.outputs.iter().flatten().all(|s| s.is_finite()) {
+        // Would poison every node that follows, the encoder, and echo reference.
+        if block.outputs.iter().flatten().chain(&block.played).all(|s| s.is_finite()) {
             Ok(())
         } else {
             Err("плагин выдал неверный звук".into())

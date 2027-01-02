@@ -91,7 +91,11 @@ fn every_crate_uses_only_what_it_may() {
     let allowed: BTreeMap<_, _> = ALLOWED.iter().copied().collect();
     let mut wrong = vec![];
     for Crate { name, is_plugin, uses, .. } in &crates {
-        if !is_plugin && ["nnnoiseless", "rubato", "rtrb", "cpal", "opus"].iter().any(|d| uses.contains(*d)) {
+        if !is_plugin
+            && ["nnnoiseless", "rubato", "rtrb", "cpal", "opus", "webrtc-audio-processing"]
+                .iter()
+                .any(|d| uses.contains(*d))
+        {
             wrong.push(format!("audio processing belongs in plugins: {name}"));
         }
         let may = match name.as_str() {

@@ -98,6 +98,10 @@ pub struct Block<'a> {
     pub inputs: &'a [Samples],
     /// As many as [`Kind::outputs`]. Silent until the node writes to them.
     pub outputs: &'a mut [Samples],
+    /// What all playback nodes played in the previous tick (mono). Playback nodes write the mono
+    /// mix they sent to their device here; other nodes read the sum of all of them, for echo
+    /// cancellation and the like.
+    pub played: Samples,
     /// How loud the user wants the [`Source`] to be, as a factor; 0 if they do not want to
     /// hear it at all. Only for nodes that play it: nobody else has to care.
     pub volume: f32,
@@ -118,7 +122,7 @@ pub struct Packet {
 
 impl<'a> Block<'a> {
     pub fn new(inputs: &'a [Samples], outputs: &'a mut [Samples]) -> Self {
-        Self { inputs, outputs, volume: 1.0, speaking: false, packets: vec![] }
+        Self { inputs, outputs, played: [0.0; CHUNK], volume: 1.0, speaking: false, packets: vec![] }
     }
 
     /// Copies the first input to the first output, for nodes that change it in place.

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds dist/Sleep.app. macOS grants microphone and screen access to an app
 # bundle; a bare binary borrows the permissions of the terminal it runs in.
-# Extra arguments go to cargo, e.g. `scripts/bundle-macos.sh --features aec`.
+# Extra arguments go to cargo.
 set -eu
 cd "$(dirname "$0")/.."
 cargo build --release -p sleep-desktop "$@"

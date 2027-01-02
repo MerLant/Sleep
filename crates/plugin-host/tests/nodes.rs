@@ -19,11 +19,17 @@ impl Node for Bad {
         self.0 = values[0];
     }
     fn process(&mut self, block: &mut Block<'_>) -> Result<(), String> {
-        block.outputs[0][3] = f32::NAN;
         match self.0 as u32 {
-            0 => Ok(()),
+            0 => {
+                block.outputs[0][3] = f32::NAN;
+                Ok(())
+            }
             1 => Err("ошибка".repeat(200)),
-            _ => panic!("expected in this test"),
+            2 => panic!("expected in this test"),
+            _ => {
+                block.played[3] = f32::NAN;
+                Ok(())
+            }
         }
     }
 }
@@ -35,7 +41,8 @@ static BAD: &Kind = &Kind::mono("bad", |directory, _| {
 #[test]
 fn failures_are_contained() {
     assert_eq!(create(plugin("/refuse"), BAD, Source::Microphone).err().unwrap(), "не хочу");
-    for (how, expected) in [(0.0, "неверный звук"), (1.0, "ошибка"), (2.0, "паника")] {
+    for (how, expected) in [(0.0, "неверный звук"), (1.0, "ошибка"), (2.0, "паника"), (3.0, "неверный звук")]
+    {
         let mut node = create(plugin("/bad"), BAD, Source::Microphone).unwrap();
         node.configure(&[how]);
         let mut output = [[0.0; CHUNK]];

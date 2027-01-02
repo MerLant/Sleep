@@ -53,8 +53,9 @@ scripts/bundle-macos.sh
 | `plugins/video-audio` | Узел «Звук экрана» для плагинов показа. Собирается вместе с ними |
 | `crates/plugin-package` | Файл `.sleepplugin`: упаковка, проверка, распаковка |
 | `apps/plugin-tool` | Команда `cargo plugin`: сборка плагинов в один файл |
-| `plugins/devices` | Плагин: микрофон и динамики (cpal), эхоподавление. Собран вместе с клиентом, ставить его не нужно |
+| `plugins/devices` | Плагин: микрофон и динамики (cpal). Собран вместе с клиентом, ставить его не нужно |
 | `plugins/channel` | Плагин: «Выход», «Собеседники» и «Стримы», то есть Opus и джиттер-буфер. Собран вместе с клиентом, ставить его не нужно |
+| `plugins/aec` | Плагин: эхоподавление (WebRTC APM) |
 | `plugins/gigaedge` | Плагин: шумоподавление и громкость GigaEdge |
 | `plugins/soundpad` | Плагин: саундпад |
 | `plugins/rnnoise` | Подавление шума и отдельный узел «Только речь» |
@@ -153,10 +154,10 @@ desktop ──► client ──► plugin-host ──► plugin ◄── video-
 - `pinray` 0.2.9 объявляет нативные GPU-хэндлы, но пока отдаёт кадры только в памяти CPU.
 - Плагинов для AV1 нет, simulcast не реализован.
 
-Эхоподавление (WebRTC APM) выключено по умолчанию: его сборке нужны `meson` и `ninja`.
+Эхоподавление (`aec`, WebRTC APM) — отдельный плагин: его сборке нужны `meson` и `ninja`, поэтому `cargo plugin build` пропускает его, если их нет. Собрать вручную:
 
 ```bash
-cargo run --release -p sleep-desktop --features aec
+cargo plugin build aec
 ```
 
 ### Показ и просмотр экрана

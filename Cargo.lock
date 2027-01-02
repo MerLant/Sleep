@@ -7414,6 +7414,14 @@ name = "sleep-plugin"
 version = "0.1.0"
 
 [[package]]
+name = "sleep-plugin-aec"
+version = "0.1.0"
+dependencies = [
+ "sleep-plugin",
+ "webrtc-audio-processing",
+]
+
+[[package]]
 name = "sleep-plugin-channel"
 version = "0.1.0"
 dependencies = [
@@ -7442,7 +7450,6 @@ dependencies = [
  "sleep-plugin",
  "sleep-plugin-channel",
  "tracing",
- "webrtc-audio-processing",
 ]
 
 [[package]]

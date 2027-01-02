@@ -54,6 +54,8 @@ pub const MIXER: &str = "mixer";
 pub const LISTENER: &str = "listener";
 /// Fails at the first block, and leaves noise behind.
 pub const BROKEN: &str = "broken";
+/// Subtracts `block.played` from its input, simulating an echo canceller.
+pub const ECHO: &str = "echo";
 /// Cannot be made.
 pub const REFUSED: &str = "refused";
 /// Like [`BROKEN`], but it is made only when [`SLOW_MAY_START`] says so.
@@ -164,6 +166,16 @@ fn speakers(block: &mut Block<'_>) -> Result<(), String> {
             side.iter_mut().zip(own.iter().zip(mono)).for_each(|(s, (o, m))| *s += (o + m) * block.volume);
         }
     });
+    for i in 0..CHUNK {
+        block.played[i] = (mono[i] + f32::midpoint(left[i], right[i])) * block.volume;
+    }
+    Ok(())
+}
+
+fn echo(block: &mut Block<'_>) -> Result<(), String> {
+    for (o, (i, p)) in block.outputs[0].iter_mut().zip(block.inputs[0].iter().zip(block.played)) {
+        *o = i - p;
+    }
     Ok(())
 }
 
@@ -221,6 +233,7 @@ static NODES: &[Kind] = &[
         ..PLAIN
     },
     Kind { id: BROKEN, create: |_, _| Ok(Box::new(broken)), ..PLAIN },
+    Kind { id: ECHO, create: |_, _| Ok(Box::new(echo)), ..PLAIN },
     Kind { id: REFUSED, ..PLAIN },
     Kind {
         id: SLOW,

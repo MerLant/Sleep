@@ -143,3 +143,42 @@ fn a_failed_node_reports_once_and_is_passed_by() {
         assert_eq!(look(&mut studio, id).0, 0);
     }
 }
+
+#[test]
+fn nodes_receive_what_all_speakers_played() {
+    let mut graph = chain(MIC, [slot(ECHO)]);
+    let pad = graph.add(BEEPER);
+    graph.slot_mut(&pad).unwrap().values.insert("level".into(), 20.0);
+    graph.connect(wire("beeper:0 > speakers:0")).unwrap();
+    let mut studio = Studio::new(Settings { gains: [((1, String::new()), 0.5)].into(), ..always(graph) });
+    // Remote speaker (1) plays a constant tone via Opus; local beeper adds 0.2 DC on speakers.
+    let remote = spoken(440.0, 0.4, 40);
+    beep("0-100");
+    let mut expected_played = [0.0f32; CHUNK];
+    let mut residual = vec![];
+    for (time, data) in remote {
+        studio.player(1).play(time, data);
+        for _ in 0..2 {
+            // Feed the previous tick's played audio back into the microphone as echo.
+            studio.devices.record(&expected_played);
+            let played_now = studio.play_mono();
+            expected_played.copy_from_slice(&played_now);
+        }
+    }
+    // Now run in check mode (hear: true, deafened: false) so `through` doesn't alter anything;
+    // instead inspect `packets` sent from the echo-cancelled microphone: they should be silent!
+    for (_, data) in studio.packets() {
+        residual.push(data);
+    }
+    // Because `expected_played` was fed into the mic with exact 1-tick delay matching `Worker.played`,
+    // `echo` subtracts `block.played` from `block.inputs[0]` leaving exact silence -> zero packets!
+    assert!(residual.is_empty(), "echo should have been cancelled completely, got {} packets", residual.len());
+
+    // Sanity check: while deafened, speakers play 0, so a 0.3 mic signal passes through untouched.
+    studio.change(|s| s.deafened = true);
+    studio.devices.record(&[0.0; 2 * CHUNK]);
+    let _ = studio.packets();
+    studio.devices.record(&tone(440.0, 0.3, 20 * FRAME));
+    let sent = studio.packets();
+    assert!(!sent.is_empty() && rms(&decoded(&sent)[10 * FRAME..]) > 0.15);
+}

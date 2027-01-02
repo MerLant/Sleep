@@ -3,8 +3,6 @@
 
 pub mod channels;
 pub mod device;
-#[cfg(feature = "aec")]
-mod echo;
 pub mod flow;
 
 use std::collections::BTreeMap;
@@ -89,22 +87,11 @@ struct Sound<R> {
     /// What the user wants, and what it is now.
     volume: f32,
     now: f32,
-    #[cfg(feature = "aec")]
-    echo: echo::Canceller,
 }
 
 impl<R: Send + 'static> Sound<R> {
     fn new(name: &'static str, open: Open<R>) -> Self {
-        Self {
-            name,
-            open,
-            line: None,
-            choice: 0.0,
-            volume: 1.0,
-            now: 0.0,
-            #[cfg(feature = "aec")]
-            echo: Default::default(),
-        }
+        Self { name, open, line: None, choice: 0.0, volume: 1.0, now: 0.0 }
     }
 
     fn set(&mut self, values: &[f32]) {
@@ -138,8 +125,6 @@ impl Node for Sound<Inlet> {
         let Some(sound) = link.take().map_err(|e| e.to_string())? else { return Ok(()) };
         let out = &mut block.outputs[0];
         out.copy_from_slice(&sound);
-        #[cfg(feature = "aec")]
-        self.echo.clean(out);
         fade(out, std::mem::replace(&mut self.now, self.volume), self.volume);
         Ok(())
     }
@@ -155,8 +140,6 @@ impl Node for Sound<Outlet> {
         let mut sound: Vec<_> = (0..CHUNK).flat_map(|i| [left[i], right[i]].map(|s| mono[i] + s)).collect();
         let volume = self.volume * block.volume;
         fade(&mut sound, std::mem::replace(&mut self.now, volume), volume);
-        #[cfg(feature = "aec")]
-        echo::played(&std::array::from_fn(|i| f32::midpoint(sound[2 * i], sound[2 * i + 1])));
         let Some(link) = self.line.as_mut().and_then(Line::get) else { return Ok(()) };
         if link.ring.slots() == link.ring.buffer().capacity() {
             (0..link.flow.target).for_each(|_| _ = link.ring.push(0.0));
@@ -165,6 +148,9 @@ impl Node for Sound<Outlet> {
         // The device is stalled: more would only be a delay.
         if waiting > 4 * link.flow.target {
             return Ok(());
+        }
+        for (dst, pair) in block.played.iter_mut().zip(sound.chunks_exact(2)) {
+            *dst = f32::midpoint(pair[0], pair[1]);
         }
         link.flow.next(waiting).map_err(|e| e.to_string())?;
         let ready = link.flow.process(&sound).map_err(|e| e.to_string())?;

@@ -1,0 +1,25 @@
+[package]
+name = "sleep-plugin-aec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[package.metadata.sleep]
+name = "Эхоподавление"
+about = "Убирает звук динамиков из микрофона (WebRTC APM)"
+features = ["bundled"]
+requires = ["meson", "ninja"]
+
+[lib]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Off by default so `cargo test --workspace` works without `meson` and `ninja`.
+# `cargo plugin build aec` enables it automatically.
+bundled = ["dep:sleep-plugin", "dep:webrtc-audio-processing"]
+
+[dependencies]
+sleep-plugin = { workspace = true, optional = true }
+webrtc-audio-processing = { workspace = true, optional = true }

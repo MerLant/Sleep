@@ -5,11 +5,11 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Events;
-use sleep_plugin::sound::{self, Packet, Source, Work};
+use sleep_plugin::sound::{self, Packet, Samples, Source, Work};
 
-use crate::AudioError;
 use crate::graph::{Graph, Track};
 use crate::pipeline::{Health, Pipeline};
+use crate::{AudioError, CHUNK};
 
 /// Everything happens once in this time.
 const TICK: Duration = Duration::from_millis(10);
@@ -169,7 +169,13 @@ impl Voice {
     }
 
     /// The next 10 ms.
-    fn tick(&mut self, settings: &Settings, emit: &mut dyn FnMut(AudioEvent)) {
+    fn tick(
+        &mut self,
+        settings: &Settings,
+        played: &Samples,
+        next_played: &mut Samples,
+        emit: &mut dyn FnMut(AudioEvent),
+    ) {
         let Settings { gains, muted, deafened, check, .. } = settings;
         self.pipeline.speaking = false;
         self.quiet = if self.packets.is_empty() { self.quiet.saturating_add(1) } else { 0 };
@@ -180,13 +186,13 @@ impl Voice {
             // Nodes get ready in there, so not only once there is something to hear.
             if self.quiet <= Self::TAIL || self.pipeline.is_loading() {
                 let gain = gains.get(&(person, self.note.clone())).unwrap_or(&1.0);
-                self.pipeline.process(&packets, false, hears * gain, failed);
+                self.pipeline.process(&packets, false, hears * gain, played, next_played, failed);
             }
             return;
         }
         // Who checks themself hears that even if they are muted, or hear nobody else.
         let volume = check.map_or(hears, |c| f32::from(c.hear));
-        let sent = self.pipeline.process(&[], *muted && check.is_none(), volume, &mut failed);
+        let sent = self.pipeline.process(&[], *muted && check.is_none(), volume, played, next_played, &mut failed);
         for (exit, Packet { time, data }) in sent.into_iter().filter(|_| check.is_none()) {
             emit(AudioEvent::Packet { exit, time, data });
         }
@@ -198,6 +204,8 @@ struct Worker {
     emit: Box<dyn FnMut(AudioEvent) + Send>,
     /// By the ids of their players, and [`OWN`].
     voices: HashMap<u64, Voice>,
+    /// Mono sum of what all playback nodes played in the previous tick.
+    played: Samples,
     /// Whose voice is heard now.
     speaking: HashSet<Option<i64>>,
     nodes: BTreeMap<Arc<str>, Health>,
@@ -209,6 +217,7 @@ impl Worker {
             settings: Settings::default(),
             emit,
             voices: [(OWN, Voice::new(None, String::new()))].into(),
+            played: [0.0; CHUNK],
             speaking: HashSet::new(),
             nodes: BTreeMap::new(),
         };
@@ -258,10 +267,12 @@ impl Worker {
     fn tick(&mut self) {
         self.settings.watchers.retain(Events::is_heard);
         let watched = !self.settings.watchers.is_empty();
+        let mut next_played = [0.0; CHUNK];
         for voice in self.voices.values_mut() {
             voice.pipeline.ran = watched.then(Vec::new);
-            voice.tick(&self.settings, &mut self.emit);
+            voice.tick(&self.settings, &self.played, &mut next_played, &mut self.emit);
         }
+        self.played = next_played;
         // Whoever has several exits speaks as long as one of them is heard.
         let heard = self
             .voices
