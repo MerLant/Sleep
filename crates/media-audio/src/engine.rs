@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use sleep_plugin::events::Events;
@@ -79,11 +79,21 @@ impl AudioEngine {
 
     /// Plays something that this `person` sends. Without a [note](Graph::note) it is their voice.
     pub fn player(&self, person: i64, note: String) -> Player {
-        static NEXT: AtomicU64 = AtomicU64::new(OWN + 1);
-        let player = Player { id: NEXT.fetch_add(1, Ordering::Relaxed), control: self.control.clone() };
-        let _ = self.control.send(Control::Play(player.id, Box::new(Voice::new(Some(person), note))));
+        let id = next_voice();
+        let player = Player { id, control: self.control.clone() };
+        let _ = self.control.send(Control::Play(id, Box::new(Voice::new(Some(person), note, None))));
         player
     }
+
+    /// Plays packets from `packets` locally until the sender is dropped.
+    pub fn play(&self, note: String, packets: mpsc::Receiver<Packet>) {
+        let _ = self.control.send(Control::Play(next_voice(), Box::new(Voice::new(Some(0), note, Some(packets)))));
+    }
+}
+
+fn next_voice() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(OWN + 1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Stands in for the audio thread, see [`AudioEngine::manual`].
@@ -139,6 +149,8 @@ struct Voice {
     pipeline: Pipeline,
     /// Those that have come since the last tick.
     packets: Vec<Packet>,
+    /// Optional direct packet source for local players; voice ends when disconnected.
+    feed: Option<mpsc::Receiver<Packet>>,
     /// Stop ticking idle receivers once their buffers have drained.
     quiet: u32,
 }
@@ -147,13 +159,25 @@ impl Voice {
     /// Allow a second for buffered audio to drain.
     const TAIL: u32 = 100;
 
-    fn new(person: Option<i64>, note: String) -> Self {
+    fn new(person: Option<i64>, note: String, feed: Option<mpsc::Receiver<Packet>>) -> Self {
         let (track, source) = match person {
             None => (Track::Microphone, Source::Microphone),
             Some(id) if note.is_empty() => (Track::People, Source::Person(id)),
             Some(id) => (Track::Streams, Source::Person(id)),
         };
-        Self { person, note, pipeline: Pipeline::new(track, source), packets: vec![], quiet: Self::TAIL }
+        Self { person, note, pipeline: Pipeline::new(track, source), packets: vec![], feed, quiet: Self::TAIL }
+    }
+
+    /// Drains any direct feed; returns `false` once its sender has been dropped.
+    fn pull(&mut self) -> bool {
+        let Some(feed) = &self.feed else { return true };
+        loop {
+            match feed.try_recv() {
+                Ok(packet) => self.packets.push(packet),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
     }
 
     /// The next 10 ms.
@@ -202,7 +226,7 @@ impl Worker {
         let mut new = Self {
             settings: Settings::default(),
             emit,
-            voices: [(OWN, Voice::new(None, String::new()))].into(),
+            voices: [(OWN, Voice::new(None, String::new(), None))].into(),
             played: [0.0; CHUNK],
             speaking: HashSet::new(),
             nodes: BTreeMap::new(),
@@ -252,6 +276,7 @@ impl Worker {
     /// The next 10 ms of everything.
     fn tick(&mut self) {
         self.settings.watchers.retain(Events::is_heard);
+        self.voices.retain(|_, voice| voice.pull());
         let watched = !self.settings.watchers.is_empty();
         let mut next_played = [0.0; CHUNK];
         for voice in self.voices.values_mut() {

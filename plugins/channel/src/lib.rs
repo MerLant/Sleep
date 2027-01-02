@@ -3,14 +3,14 @@
 
 mod jitter;
 
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Instant;
 
 use jitter::{JitterBuffer, Playout};
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
 use sleep_plugin::sound::{
-    Block, CHUNK, Codec, Control, Exit, Kind, MONO, MONO_OR_STEREO, Node, Packet, Param, Player, Role, Route,
-    SAMPLE_RATE, STEREO, Track,
+    Block, CHUNK, Codec, Control, Exit, Kind, MONO, MONO_OR_STEREO, Node, Packet, Param, Role, Route, SAMPLE_RATE,
+    STEREO, Track,
 };
 use sleep_plugin::{Client, Plugin, ui};
 use tracing::debug;
@@ -21,47 +21,37 @@ const FRAME: usize = 2 * CHUNK;
 const MAX_DECODED: usize = 5760;
 
 /// When set, `Outgoing` loops encoded packets into this local player instead of the room.
-static LOOPBACK: Mutex<Option<Player>> = Mutex::new(None);
+static LOOPBACK: Mutex<Option<mpsc::Sender<Packet>>> = Mutex::new(None);
 
-fn loopback() -> MutexGuard<'static, Option<Player>> {
+fn loopback() -> MutexGuard<'static, Option<mpsc::Sender<Packet>>> {
     LOOPBACK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub fn open(client: Client) -> Result<Box<dyn Plugin>, String> {
     client.sound().offer(NODES);
-    Ok(Box::new(Monitor { client, active: None }))
+    Ok(Box::new(Monitor(client)))
 }
 
 sleep_plugin::export!(open);
 
-struct Monitor {
-    client: Client,
-    active: Option<Player>,
-}
-
-impl Monitor {
-    fn stop(&mut self) {
-        if self.active.take().is_some() {
-            *loopback() = None;
-        }
-    }
-}
+struct Monitor(Client);
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.stop();
+        *loopback() = None;
     }
 }
 
 impl Plugin for Monitor {
     fn view(&mut self) -> Vec<ui::Part> {
-        if !self.client.state().graph {
-            self.stop();
+        if !self.0.state().graph {
+            *loopback() = None;
             return vec![];
         }
-        let title = if self.active.is_some() { "Закончить проверку" } else { "Проверить на себе" };
+        let active = loopback().is_some();
+        let title = if active { "Закончить проверку" } else { "Проверить на себе" };
         let mut row = vec![ui::button("check", title).small()];
-        if self.active.is_some() {
+        if active {
             row.push(
                 ui::text("Вас не слышно в канале. Наденьте наушники, чтобы избежать обратной связи.").text_size(12.0),
             );
@@ -73,13 +63,8 @@ impl Plugin for Monitor {
         if id != "check" || input != ui::Input::Click {
             return;
         }
-        if self.active.is_some() {
-            self.stop();
-        } else {
-            let player = self.client.sound().player("");
-            *loopback() = Some(player.clone());
-            self.active = Some(player);
-        }
+        let mut guard = loopback();
+        *guard = if guard.is_some() { None } else { Some(self.0.sound().player("")) };
     }
 }
 
@@ -198,7 +183,11 @@ impl Node for Outgoing {
             let data = self.encoder.as_mut().map_err(|e| e.clone())?.encode_vec_float(&self.frame, 1275);
             let packet = Packet { time: self.time, data: data.map_err(|e| e.to_string())?.into() };
             match loop_to {
-                Some(player) => player.play(packet),
+                Some(player) => {
+                    if player.send(packet).is_err() {
+                        *loopback() = None;
+                    }
+                }
                 None => block.packets.push(packet),
             }
         }

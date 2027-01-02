@@ -4,11 +4,11 @@
 
 use sleep_plugin::{
     events::Events,
-    sound::{PlaySink, Work},
+    sound::{Packet, Work},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -89,9 +89,8 @@ pub(crate) enum Order {
     /// A plugin plays encoded packets locally through the incoming pipeline.
     Play {
         note: String,
-        sink: PlaySink,
+        packets: mpsc::Receiver<Packet>,
     },
-    StopPlay(u64),
 }
 
 pub enum Update {
@@ -304,8 +303,7 @@ struct Actor {
     deafened: bool,
     keep_audio: bool,
     watchers: Vec<Events<Work>>,
-    local_players: HashMap<u64, PlaySink>,
-    /// Runs on demand: in a room, while sound settings are open, or while a plugin uses it.
+    /// Runs on demand: in a room or while sound settings are open.
     audio: Option<Arc<AudioEngine>>,
     updates: UnboundedSender<Incoming>,
     internal: UnboundedSender<Internal>,
@@ -332,7 +330,6 @@ impl Actor {
             deafened: false,
             keep_audio: false,
             watchers: vec![],
-            local_players: HashMap::new(),
             audio: None,
             updates,
             internal,
@@ -428,18 +425,9 @@ impl Actor {
                 self.watchers.push(watcher);
                 self.apply_audio();
             }
-            Order::Play { note, sink } => {
-                let id = sink.id();
-                self.local_players.insert(id, sink);
-                self.apply_audio();
-                if let (Some(audio), Some(sink)) = (&self.audio, self.local_players.get(&id)) {
-                    let player = audio.player(0, note);
-                    sink.attach(move |p| player.play(p.time, p.data));
-                }
-            }
-            Order::StopPlay(id) => {
-                if self.local_players.remove(&id).is_some() {
-                    self.apply_audio();
+            Order::Play { note, packets } => {
+                if let Some(audio) = &self.audio {
+                    audio.play(note, packets);
                 }
             }
             Order::Sound(sound) => {
@@ -751,7 +739,7 @@ impl Actor {
 
     fn apply_audio(&mut self) {
         self.watchers.retain(Events::is_heard);
-        if self.voice.is_none() && !self.keep_audio && self.watchers.is_empty() && self.local_players.is_empty() {
+        if self.voice.is_none() && !self.keep_audio {
             self.audio = None;
             return self.update(Update::Nodes(BTreeMap::new()));
         }

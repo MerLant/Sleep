@@ -82,8 +82,6 @@ pub struct Plugins {
     streamed: u64,
     /// Every stream is there once.
     receiving: Vec<Receiving>,
-    /// Local players held by plugins: `(plugin_folder, id)`.
-    playing: Vec<(&'static str, u64)>,
     graph_open: bool,
     /// What the server sends us for that.
     subscribed: Vec<(UserId, TrackSpec)>,
@@ -159,9 +157,6 @@ impl Client {
         let hosts: Vec<_> = self.plugins.hosts().map(|(folder, _)| folder).collect();
         self.stop_streaming(|s| !hosts.contains(&s.plugin));
         self.stop_receiving(|_, r| !hosts.contains(&r.plugin));
-        for (_, id) in self.plugins.playing.extract_if(.., |(plugin, _)| !hosts.contains(plugin)) {
-            self.backend.send(Order::StopPlay(id));
-        }
     }
 
     fn stop_receiving(&mut self, which: impl Fn(&Model, &Receiving) -> bool) {
@@ -288,17 +283,7 @@ impl Client {
                 }
             }
             sound::Action::Watch(watcher) => self.backend.send(Order::Watch(watcher)),
-            sound::Action::Play { note, sink } => {
-                self.plugins.playing.push((&plugin.folder, sink.id()));
-                self.backend.send(Order::Play { note, sink });
-            }
-            sound::Action::StopPlay(id) => {
-                let before = self.plugins.playing.len();
-                self.plugins.playing.retain(|p| *p != (&plugin.folder, id));
-                if self.plugins.playing.len() != before {
-                    self.backend.send(Order::StopPlay(id));
-                }
-            }
+            sound::Action::Play { note, packets } => self.backend.send(Order::Play { note, packets }),
         }
     }
 

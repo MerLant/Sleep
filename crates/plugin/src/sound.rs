@@ -6,8 +6,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::Client;
@@ -20,59 +19,7 @@ pub enum Action {
     Offer(&'static [Kind]),
     Configure { node: String, param: String, value: f32 },
     Watch(Events<Work>),
-    Play { note: String, sink: PlaySink },
-    StopPlay(u64),
-}
-
-/// Plays encoded packets locally through the incoming pipeline until dropped.
-#[derive(Clone)]
-pub struct Player(Arc<Playing>);
-
-struct Playing {
-    id: u64,
-    packets: Events<Packet>,
-    client: Client,
-}
-
-impl Player {
-    /// Queues an encoded packet for local playback.
-    pub fn play(&self, packet: Packet) {
-        self.0.packets.send(packet);
-    }
-}
-
-impl Drop for Playing {
-    fn drop(&mut self) {
-        self.client.send_sound(Action::StopPlay(self.id));
-    }
-}
-
-/// The client's end of a [`Player`]. Dropping it silences the plugin's end.
-pub struct PlaySink {
-    id: u64,
-    packets: Events<Packet>,
-}
-
-impl PlaySink {
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Forwards incoming packets from the plugin into the audio engine.
-    pub fn attach(&self, send: impl FnMut(Packet) + Send + 'static) {
-        self.packets.replace(Some(Box::new(send)));
-    }
-}
-
-impl Drop for PlaySink {
-    fn drop(&mut self) {
-        self.packets.replace(None);
-    }
-}
-
-fn next_player() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Relaxed)
+    Play { note: String, packets: mpsc::Receiver<Packet> },
 }
 
 impl Sound<'_> {
@@ -98,15 +45,13 @@ impl Sound<'_> {
         listener
     }
 
-    /// Creates a local player feeding the incoming pipeline (`""` for voice, non-empty for
-    /// streams) until dropped. Keeps the audio engine running even outside a room.
+    /// Plays encoded packets locally through the incoming pipeline (`""` for voice, non-empty for
+    /// streams) until the returned sender is dropped.
     #[must_use]
-    pub fn player(&self, note: impl Into<String>) -> Player {
-        let id = next_player();
-        let packets = Events::new(None);
-        let sink = PlaySink { id, packets: packets.clone() };
-        self.0.send_sound(Action::Play { note: note.into(), sink });
-        Player(Arc::new(Playing { id, packets, client: self.0.clone() }))
+    pub fn player(&self, note: impl Into<String>) -> mpsc::Sender<Packet> {
+        let (tx, packets) = mpsc::channel();
+        self.0.send_sound(Action::Play { note: note.into(), packets });
+        tx
     }
 }
 
