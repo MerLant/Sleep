@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
+use sleep_media_audio::Settings;
 use sleep_media_audio::graph::{Graph, Wire};
-use sleep_media_audio::{Check, Settings};
 use sleep_plugin::sound::CHUNK;
 
 #[test]
@@ -70,36 +70,6 @@ fn a_source_is_heard_where_it_is_wired_to() {
     assert!((level(&mut studio) - 0.354).abs() < 0.03);
     studio.change(|s| s.graph.wires.retain(|w| !w.touches(BEEPER)));
     assert!(level(&mut studio) < 0.01);
-}
-
-#[test]
-fn a_check_is_heard_by_the_user_and_nobody_else() {
-    let input = tone(150.0, 0.3, 100 * CHUNK);
-    let record = |as_other, hear| {
-        let mut settings = always(chain(MIC, [beeper(50.0)]));
-        settings.muted = true;
-        let gain = settings.graph.add("gain");
-        settings.graph.put_into(&gain, &Wire::between(PEOPLE, SPEAKERS));
-        let mut studio = Studio::new(settings);
-        studio.change(|s| (s.check, s.muted) = (Some(Check { as_other, hear }), false));
-        let mut heard = vec![];
-        for chunk in input.chunks(CHUNK) {
-            studio.devices.record(chunk);
-            // Changes do not interrupt it.
-            studio.change(|_| {});
-            heard.extend(studio.play_mono());
-        }
-        assert!(studio.events().iter().all(|e| matches!(e, sleep_media_audio::AudioEvent::Nodes(_))));
-        // It is over: the others hear the user again.
-        studio.change(|s| s.check = None);
-        studio.devices.record(&[0.1; 10 * CHUNK]);
-        assert_eq!(studio.packets().len(), 5);
-        heard
-    };
-    let [mine, theirs] = [false, true].map(|as_other| record(as_other, true));
-    assert_eq!(mine, input);
-    assert!(peak(&theirs) > 0.1 && theirs != mine);
-    assert!(peak(&record(false, false)) == 0.0);
 }
 
 /// How loud the packets of every exit are: of a second, without the first half.

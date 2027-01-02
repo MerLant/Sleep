@@ -29,19 +29,7 @@ pub struct Settings {
     pub deafened: bool,
     /// They get to know what the nodes do.
     pub watchers: Vec<Events<Work>>,
-    pub check: Option<Check>,
 }
-
-impl Settings {
-    fn configure(&self, voice: &mut Voice) {
-        match self.check.filter(|_| voice.person.is_none()) {
-            Some(check) => voice.pipeline.configure(&self.graph.checked(check.as_other)),
-            None => voice.pipeline.configure(&self.graph),
-        }
-    }
-}
-
-pub use sleep_plugin::sound::Check;
 
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
@@ -176,7 +164,7 @@ impl Voice {
         next_played: &mut Samples,
         emit: &mut dyn FnMut(AudioEvent),
     ) {
-        let Settings { gains, muted, deafened, check, .. } = settings;
+        let Settings { gains, muted, deafened, .. } = settings;
         self.pipeline.speaking = false;
         self.quiet = if self.packets.is_empty() { self.quiet.saturating_add(1) } else { 0 };
         let packets = std::mem::take(&mut self.packets);
@@ -190,10 +178,8 @@ impl Voice {
             }
             return;
         }
-        // Who checks themself hears that even if they are muted, or hear nobody else.
-        let volume = check.map_or(hears, |c| f32::from(c.hear));
-        let sent = self.pipeline.process(&[], *muted && check.is_none(), volume, played, next_played, &mut failed);
-        for (exit, Packet { time, data }) in sent.into_iter().filter(|_| check.is_none()) {
+        let sent = self.pipeline.process(&[], *muted, hears, played, next_played, &mut failed);
+        for (exit, Packet { time, data }) in sent {
             emit(AudioEvent::Packet { exit, time, data });
         }
     }
@@ -247,10 +233,10 @@ impl Worker {
             Control::Settings(mut new) => {
                 new.graph.check_wires();
                 self.settings = new;
-                self.voices.values_mut().for_each(|v| self.settings.configure(v));
+                self.voices.values_mut().for_each(|v| v.pipeline.configure(&self.settings.graph));
             }
             Control::Play(id, mut voice) => {
-                self.settings.configure(&mut voice);
+                voice.pipeline.configure(&self.settings.graph);
                 self.voices.insert(id, *voice);
             }
             Control::Packet { id, time, data } => {
@@ -274,10 +260,7 @@ impl Worker {
         }
         self.played = next_played;
         // Whoever has several exits speaks as long as one of them is heard.
-        let heard = self
-            .voices
-            .values()
-            .filter(|v| v.pipeline.speaking && (v.person.is_some() || self.settings.check.is_none()));
+        let heard = self.voices.values().filter(|v| v.pipeline.speaking);
         let speaking: HashSet<_> = heard.map(|v| v.person).collect();
         for source in speaking.symmetric_difference(&self.speaking) {
             (self.emit)(AudioEvent::Speaking { source: *source, speaking: speaking.contains(source) });

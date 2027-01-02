@@ -9,7 +9,7 @@ mod extension;
 pub mod graph;
 mod pipeline;
 
-pub use engine::{AudioEngine, AudioEvent, Check, Manual, Player, Settings};
+pub use engine::{AudioEngine, AudioEvent, Manual, Player, Settings};
 pub use extension::{Extension, Values, add_nodes, extensions};
 pub use graph::Track;
 pub use pipeline::Health;

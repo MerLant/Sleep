@@ -3,61 +3,83 @@
 
 mod jitter;
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use jitter::{JitterBuffer, Playout};
 use opus::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
-use sleep_plugin::export::Exports;
 use sleep_plugin::sound::{
-    Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Packet, Param, SAMPLE_RATE, STEREO,
+    Block, CHUNK, Codec, Control, Exit, Kind, MONO, MONO_OR_STEREO, Node, Packet, Param, Player, Role, Route,
+    SAMPLE_RATE, STEREO, Track,
 };
-use sleep_plugin::sound::{Codec, Exit, Role, Route, Tap, Track};
-use sleep_plugin::{Client, Plugin, sound::Check, ui};
+use sleep_plugin::{Client, Plugin, ui};
 use tracing::debug;
 
 /// 20 ms: one Opus packet.
 const FRAME: usize = 2 * CHUNK;
 /// Longest Opus packet: 120 ms.
 const MAX_DECODED: usize = 5760;
-/// Linked into the client, so it has no symbol to be found by.
-pub const PLUGIN: Exports = Exports::new(|client| {
-    client.sound().offer(NODES);
-    Ok(Box::new(Monitor(client)))
-});
 
-struct Monitor(Client);
+/// When set, `Outgoing` loops encoded packets into this local player instead of the room.
+static LOOPBACK: Mutex<Option<Player>> = Mutex::new(None);
+
+fn loopback() -> MutexGuard<'static, Option<Player>> {
+    LOOPBACK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn open(client: Client) -> Result<Box<dyn Plugin>, String> {
+    client.sound().offer(NODES);
+    Ok(Box::new(Monitor { client, active: None }))
+}
+
+sleep_plugin::export!(open);
+
+struct Monitor {
+    client: Client,
+    active: Option<Player>,
+}
+
+impl Monitor {
+    fn stop(&mut self) {
+        if self.active.take().is_some() {
+            *loopback() = None;
+        }
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 impl Plugin for Monitor {
     fn view(&mut self) -> Vec<ui::Part> {
-        let state = self.0.state();
-        if !state.graph {
+        if !self.client.state().graph {
+            self.stop();
             return vec![];
         }
-        let title = state.check.map_or("Проверить на себе", |_| "Закончить проверку");
+        let title = if self.active.is_some() { "Закончить проверку" } else { "Проверить на себе" };
         let mut row = vec![ui::button("check", title).small()];
-        if let Some(c) = state.check {
-            row.push(ui::param(&switch("hear", "Слышать себя", 1.), f32::from(c.hear)));
-            row.push(ui::param(&switch("other", "Как собеседника", 0.), f32::from(c.as_other)));
-            let warn = if c.hear {
-                " Наденьте наушники, чтобы избежать обратной связи."
-            } else {
-                ""
-            };
-            row.push(ui::text(format!("Вас не слышно в канале.{warn}")).text_size(12.));
+        if self.active.is_some() {
+            row.push(
+                ui::text("Вас не слышно в канале. Наденьте наушники, чтобы избежать обратной связи.").text_size(12.0),
+            );
         }
-        vec![ui::Part::before(ui::Region::Graph, ui::wrap(row).gap(8.))]
+        vec![ui::Part::before(ui::Region::Graph, ui::wrap(row).gap(8.0))]
     }
 
     fn input(&mut self, id: &str, input: ui::Input) {
-        let mut check = self.0.state().check;
-        match (id, input, &mut check) {
-            ("check", ui::Input::Click, c) => *c = c.is_none().then_some(Check { hear: true, as_other: false }),
-            ("hear", ui::Input::Value(v), Some(c)) => c.hear = v != 0.,
-            ("other", ui::Input::Value(v), Some(c)) => c.as_other = v != 0.,
-            _ => return,
+        if id != "check" || input != ui::Input::Click {
+            return;
         }
-        self.0.ui().monitor(check);
+        if self.active.is_some() {
+            self.stop();
+        } else {
+            let player = self.client.sound().player("");
+            *loopback() = Some(player.clone());
+            self.active = Some(player);
+        }
     }
 }
 
@@ -89,12 +111,7 @@ pub const NODES: &[Kind] = &[
     },
     Kind {
         id: "out",
-        role: Role::Exit(&Exit {
-            codec: Codec::Opus,
-            on_request: Some(VIEWERS),
-            media: &[("voice", 0.0)],
-            monitor: Some([Tap::Playback(0), Tap::After(Track::People)]),
-        }),
+        role: Role::Exit(&Exit { codec: Codec::Opus, on_request: Some(VIEWERS), media: &[("voice", 0.0)] }),
         name: "Выход",
         about: "Отдельный звук в канал: у остальных для него своя громкость",
         inputs: MONO_OR_STEREO,
@@ -172,13 +189,18 @@ impl Node for Outgoing {
         let sounds = block.inputs.as_flattened().iter().any(|s| *s != 0.0);
         self.active |= sounds;
         self.frame.extend((0..CHUNK).flat_map(|i| [left[i], right[i]].map(|s| mono[i] + s)));
-        block.speaking = self.activity.tick(self.frame.len() >= 2 * FRAME && self.active);
+        let loop_to = loopback().clone();
+        block.speaking = loop_to.is_none() && self.activity.tick(self.frame.len() >= 2 * FRAME && self.active);
         if self.frame.len() < 2 * FRAME {
             return Ok(());
         }
         if std::mem::take(&mut self.active) {
             let data = self.encoder.as_mut().map_err(|e| e.clone())?.encode_vec_float(&self.frame, 1275);
-            block.packets.push(Packet { time: self.time, data: data.map_err(|e| e.to_string())?.into() });
+            let packet = Packet { time: self.time, data: data.map_err(|e| e.to_string())?.into() };
+            match loop_to {
+                Some(player) => player.play(packet),
+                None => block.packets.push(packet),
+            }
         }
         self.frame.clear();
         // The clock runs through silence, so receivers see pauses as pauses.

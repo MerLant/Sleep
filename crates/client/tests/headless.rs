@@ -151,7 +151,7 @@ async fn an_answer_that_comes_after_signing_out_is_ignored() {
 #[tokio::test]
 async fn settings_are_stored_by_whatever_changes_them() {
     let kept = Kept::default();
-    sleep_plugin_host::loader::add("channel", sleep_plugin_channel::PLUGIN);
+    sleep_plugin_host::loader::add("channel", sleep_plugin_channel::SLEEP_PLUGIN.exports);
     let initial = Settings { plugins: vec!["channel".into()], ..Settings::default() };
     let (mut client, mut updates) = Client::start(initial, kept.clone()).unwrap();
     let stored = || kept.1.lock().unwrap().take();

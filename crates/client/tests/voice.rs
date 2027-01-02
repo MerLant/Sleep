@@ -58,7 +58,7 @@ const TRANSPORT: &[Kind] = &[
     Kind {
         id: ROOM,
         params: &[BASE[2].params[0], ACCESS],
-        role: Role::Exit(&Exit { codec: AudioCodec::Opus, on_request: Some(ACCESS), media: &[], monitor: None }),
+        role: Role::Exit(&Exit { codec: AudioCodec::Opus, on_request: Some(ACCESS), media: &[] }),
         ..BASE[2]
     },
 ];

@@ -2,8 +2,11 @@
 //! [`Order`]s, and the program passes what comes back through the client; neither side ever
 //! waits.
 
-use sleep_plugin::{events::Events, sound::Work};
-use std::collections::BTreeMap;
+use sleep_plugin::{
+    events::Events,
+    sound::{PlaySink, Work},
+};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use sleep_media_audio::{AudioEngine, AudioEvent, Check, Health, Settings};
+use sleep_media_audio::{AudioEngine, AudioEvent, Health, Settings};
 use sleep_media_core::PeerEvent;
 use sleep_plugin::stream::{Feed, Sink};
 use sleep_plugin::ui;
@@ -57,8 +60,6 @@ pub enum Command {
         muted: bool,
         deafened: bool,
     },
-    /// Whether the user listens to themself.
-    Check(Option<Check>),
 }
 
 /// All that the backend does, for the client only.
@@ -81,8 +82,16 @@ pub(crate) enum Order {
     /// All that the server sends us of what is on request.
     Subscribe(Vec<Track>),
     Sound(Box<Settings>),
+    /// Keep the audio engine running even outside a room (e.g. while sound settings are open).
+    KeepAudio(bool),
     /// A plugin wants to know what the nodes do.
     Watch(Events<Work>),
+    /// A plugin plays encoded packets locally through the incoming pipeline.
+    Play {
+        note: String,
+        sink: PlaySink,
+    },
+    StopPlay(u64),
 }
 
 pub enum Update {
@@ -293,9 +302,10 @@ struct Actor {
     storage: Arc<dyn Storage>,
     muted: bool,
     deafened: bool,
+    keep_audio: bool,
     watchers: Vec<Events<Work>>,
-    check: Option<Check>,
-    /// Runs in a room, and for the check.
+    local_players: HashMap<u64, PlaySink>,
+    /// Runs on demand: in a room, while sound settings are open, or while a plugin uses it.
     audio: Option<Arc<AudioEngine>>,
     updates: UnboundedSender<Incoming>,
     internal: UnboundedSender<Internal>,
@@ -320,8 +330,9 @@ impl Actor {
             storage,
             muted: false,
             deafened: false,
+            keep_audio: false,
             watchers: vec![],
-            check: None,
+            local_players: HashMap::new(),
             audio: None,
             updates,
             internal,
@@ -408,10 +419,28 @@ impl Actor {
                 }
             }
             Order::Subscribe(tracks) => self.to_server(ClientCommand::VoiceSubscribe { tracks }),
+            Order::KeepAudio(keep) => {
+                self.keep_audio = keep;
+                self.apply_audio();
+            }
             Order::Watch(watcher) => {
                 self.watchers.retain(Events::is_heard);
                 self.watchers.push(watcher);
                 self.apply_audio();
+            }
+            Order::Play { note, sink } => {
+                let id = sink.id();
+                self.local_players.insert(id, sink);
+                self.apply_audio();
+                if let (Some(audio), Some(sink)) = (&self.audio, self.local_players.get(&id)) {
+                    let player = audio.player(0, note);
+                    sink.attach(move |p| player.play(p.time, p.data));
+                }
+            }
+            Order::StopPlay(id) => {
+                if self.local_players.remove(&id).is_some() {
+                    self.apply_audio();
+                }
             }
             Order::Sound(sound) => {
                 self.sound = *sound;
@@ -460,11 +489,6 @@ impl Actor {
             Command::SetMuted { muted, deafened } => {
                 (self.muted, self.deafened) = (muted, deafened);
                 self.update(Update::Muted { muted, deafened });
-                self.apply_audio();
-                self.announce();
-            }
-            Command::Check(check) => {
-                self.check = check;
                 self.apply_audio();
                 self.announce();
             }
@@ -721,13 +745,13 @@ impl Actor {
             muted: self.muted || self.deafened,
             deafened: self.deafened,
             watchers: self.watchers.clone(),
-            check: self.check,
             ..self.sound.clone()
         }
     }
 
     fn apply_audio(&mut self) {
-        if self.voice.is_none() && self.check.is_none() {
+        self.watchers.retain(Events::is_heard);
+        if self.voice.is_none() && !self.keep_audio && self.watchers.is_empty() && self.local_players.is_empty() {
             self.audio = None;
             return self.update(Update::Nodes(BTreeMap::new()));
         }
@@ -748,14 +772,15 @@ impl Actor {
     fn audio_event(&self, event: AudioEvent) {
         match event {
             AudioEvent::Packet { exit, time, data } => {
-                if self.check.is_none()
-                    && let Some(voice) = &self.voice
-                {
+                if let Some(voice) = &self.voice {
                     voice.send(&exit, time, data);
                 }
             }
             AudioEvent::Speaking { source, speaking } => {
-                if let Some(user) = source.map(UserId).or_else(|| self.login.as_ref()?.me) {
+                if self.voice.is_some()
+                    && source != Some(0)
+                    && let Some(user) = source.map(UserId).or_else(|| self.login.as_ref()?.me)
+                {
                     self.update(Update::Speaking { user, speaking });
                 }
             }
@@ -773,8 +798,7 @@ impl Actor {
     fn announce(&self) {
         if self.voice.is_some() {
             self.to_server(ClientCommand::VoiceUpdate {
-                // While they listen to themself, the others hear nothing.
-                muted: self.muted || self.deafened || self.check.is_some(),
+                muted: self.muted || self.deafened,
                 deafened: self.deafened,
             });
         }

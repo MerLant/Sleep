@@ -743,16 +743,11 @@ impl AppView {
 
     /// Always at the same place, so that the microphone is found without looking.
     fn sound_switches(&self, cx: &mut Cx) -> impl IntoElement {
-        let checking = self.nodes.check.is_some();
-        let quiet = self.client.model.muted || self.client.model.deafened || checking;
+        let quiet = self.client.model.muted || self.client.model.deafened;
         let mute = icon_button(
             "mute",
             if quiet { "mic-off" } else { "mic" },
-            match (checking, quiet) {
-                (true, _) => "Закончить проверку",
-                (false, true) => "Включить микрофон",
-                (false, false) => "Выключить микрофон",
-            },
+            if quiet { "Включить микрофон" } else { "Выключить микрофон" },
         )
         .map(|b| if quiet { b.danger() } else { b.outline() })
         .on_click(act(cx, |this, _| this.toggle_muted()));
@@ -1133,7 +1128,7 @@ impl AppView {
                             .child(div().text_xs().text_color(tone).child(about)),
                     )
                     .child(button)
-                    .children((!crate::plugins::builtin(name)).then_some(remove))
+                    .child(remove)
             })
             .collect();
         let hint = "Чтобы установить или обновить плагин, перетащите его файл .sleepplugin в окно Sleep";

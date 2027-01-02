@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[package.metadata.sleep]
+name = "Микрофон и динамики"
+about = "Захват микрофона и вывод на динамики"
+
+[lib]
+# The second one is for the tests and the cable example.
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 cpal.workspace = true
 rtrb.workspace = true

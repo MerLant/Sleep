@@ -6,22 +6,17 @@ mod view;
 use gpui::ScrollHandle;
 #[cfg(debug_assertions)]
 use gpui::{point, px};
+use sleep_media_audio::Health;
 use sleep_media_audio::graph::Wire;
-use sleep_media_audio::{Check, Health};
 use sleep_node_editor::Change;
 
 use super::{AppView, Center, Stage, Tab};
-use sleep_client::Command;
 
 type Cx<'a> = gpui::Context<'a, AppView>;
 
 /// What this page keeps between two pictures.
 #[derive(Default)]
 pub struct NodesPage {
-    pub check: Option<Check>,
-    pub monitor: Option<&'static str>,
-    /// What the engine has been told.
-    told: Option<Check>,
     pub health: std::collections::BTreeMap<std::sync::Arc<str>, Health>,
     pub visible: bool,
     /// Whose settings are open.
@@ -45,19 +40,8 @@ impl NodesPage {
 }
 
 impl AppView {
-    /// Stop the check when the user leaves the page so others can hear them again.
     pub(super) fn look_at_nodes(&mut self) {
-        let seen = self.stage == Stage::Main && self.center == Center::Settings && self.tab == Tab::Sound;
-        if !seen || self.nodes.monitor.is_some_and(|id| self.client.plugins.host(id).is_none()) {
-            self.nodes.monitor = None;
-            self.nodes.check = None;
-        }
-        self.nodes.visible = seen;
-        let wanted = self.nodes.check;
-        if self.nodes.told != wanted {
-            self.nodes.told = wanted;
-            self.client.send(Command::Check(wanted));
-        }
+        self.nodes.visible = self.stage == Stage::Main && self.center == Center::Settings && self.tab == Tab::Sound;
     }
 
     fn change_nodes(&mut self, change: &Change, cx: &mut Cx) {

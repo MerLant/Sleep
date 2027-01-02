@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sleep_graph::Refusal;
 pub use sleep_graph::{Port, Wire};
 pub use sleep_plugin::sound::Track;
-use sleep_plugin::sound::{Exit, Kind, MAX_PORTS, Role, Route, Tap};
+use sleep_plugin::sound::{Exit, Kind, MAX_PORTS, Role, Route};
 
 use crate::extension::{Extension, Values};
 
@@ -76,27 +76,6 @@ impl Graph {
             return String::new();
         }
         self.sources(exit).map(|e| e.name).collect::<Vec<_>>().join(", ")
-    }
-
-    pub(crate) fn checked(&self, as_other: bool) -> Self {
-        let mut new = self.clone();
-        for (exit, output) in self.exits().filter(|(s, _)| self.note(&s.id).is_empty()) {
-            let Some(taps) = output.monitor else { continue };
-            let playback = |s: &&Slot| s.on && matches!(s.role(), Role::Playback);
-            let to: Vec<_> = match taps[usize::from(as_other)] {
-                Tap::Playback(i) => self.nodes.iter().filter(playback).map(|s| Port::new(&s.id, i)).collect(),
-                Tap::After(t) => {
-                    let from = |w: &&Wire| self.inputs(t).any(|s| s.id == w.from.node);
-                    self.wires.iter().filter(from).map(|w| w.to.clone()).collect()
-                }
-            };
-            for sent in self.wires.iter().filter(|w| w.to.node == exit.id) {
-                to.iter().for_each(|to| _ = new.connect(Wire::new(sent.from.clone(), to.clone())));
-            }
-        }
-        // A partially encoded block must not leave the monitor after the check.
-        new.nodes.retain(|s| !matches!(s.role(), Role::Exit(_)));
-        new
     }
 
     pub fn slot(&self, id: &str) -> Option<&Slot> {

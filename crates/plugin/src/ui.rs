@@ -23,7 +23,6 @@ pub struct Ui<'a>(pub(crate) &'a Client);
 
 pub enum Action {
     Redraw,
-    Monitor(Option<crate::sound::Check>),
     Notify(String),
     Open(String),
     Close,
@@ -38,11 +37,6 @@ impl Ui<'_> {
     /// none while the window is hidden.
     pub fn redraw(&self) {
         self.0.send_ui(Action::Redraw);
-    }
-
-    /// Only while the sound graph is open. The host blocks transmission.
-    pub fn monitor(&self, check: Option<crate::sound::Check>) {
-        self.0.send_ui(Action::Monitor(check));
     }
 
     /// Shows a message for some seconds.

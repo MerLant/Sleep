@@ -10,7 +10,6 @@ use gpui::{
     ScrollDelta, ScrollEvent, TouchPhase, Window,
 };
 use sleep_client::Command;
-use sleep_media_audio::Check;
 use sleep_media_audio::graph::Wire;
 use sleep_plugin::ui::{Input, View};
 use sleep_protocol::ChannelKind;
@@ -124,11 +123,6 @@ impl AppView {
                 {
                     self.put_node(id, &wire);
                 }
-            }
-            // `check`, `check:voices`, `check:silent` or `check:off`.
-            ("check", what) => {
-                self.nodes.check =
-                    (what != "off").then_some(Check { as_other: what == "voices", hear: what != "silent" });
             }
             // `scroll:400` moves the settings down, `slide:400` the nodes.
             ("slide", x) => self.nodes.slide(x.parse().unwrap_or(0.0)),

@@ -542,9 +542,6 @@ impl AppView {
     }
 
     fn toggle_muted(&mut self) {
-        if self.nodes.check.take().is_some() {
-            return;
-        }
         // Unmuting while deafened turns the sound back on as well.
         let muted = !self.client.model.muted && !self.client.model.deafened;
         self.client.send(Command::SetMuted { muted, deafened: false });

@@ -21,7 +21,6 @@ sleep-watch-common = { path = "plugins/watch-common" }
 sleep-video-common = { path = "plugins/video-common" }
 sleep-video-audio = { path = "plugins/video-audio" }
 sleep-plugin-channel = { path = "plugins/channel" }
-sleep-plugin-devices = { path = "plugins/devices" }
 sleep-plugin-host = { path = "crates/plugin-host" }
 sleep-plugin-package = { path = "crates/plugin-package" }
 sleep-media-core = { path = "crates/media-core" }

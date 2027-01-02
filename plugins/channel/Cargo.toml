@@ -5,6 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[package.metadata.sleep]
+name = "Звук канала"
+about = "Кодирование Opus, джиттер-буфер и проверка на себе"
+
+[lib]
+# The second one is for the tests.
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 opus.workspace = true
 sleep-plugin.workspace = true

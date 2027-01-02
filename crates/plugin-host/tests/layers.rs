@@ -35,9 +35,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "sleep-media-audio",
             "sleep-node-editor",
             "sleep-plugin",
-            // Parts of the client, though they are plugins.
-            "sleep-plugin-channel",
-            "sleep-plugin-devices",
             "sleep-plugin-host",
             "sleep-plugin-package",
             "sleep-protocol",

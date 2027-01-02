@@ -28,7 +28,6 @@ pub struct Seen {
     pub stage: bool,
     /// The nodes and wires.
     pub graph: bool,
-    pub check: Option<sound::Check>,
 }
 
 struct Running {
@@ -83,6 +82,9 @@ pub struct Plugins {
     streamed: u64,
     /// Every stream is there once.
     receiving: Vec<Receiving>,
+    /// Local players held by plugins: `(plugin_folder, id)`.
+    playing: Vec<(&'static str, u64)>,
+    graph_open: bool,
     /// What the server sends us for that.
     subscribed: Vec<(UserId, TrackSpec)>,
     /// Those of the open topic, as plugins get them.
@@ -137,7 +139,7 @@ impl Client {
                 None => self.start_plugin(plugin),
             }
         }
-        self.stop_orphaned_streams();
+        self.stop_orphaned();
     }
 
     /// Besides those of the settings, this may be one that is part of the program and has no
@@ -153,10 +155,13 @@ impl Client {
     }
 
     /// Only the plugins have the buttons that stop them.
-    fn stop_orphaned_streams(&mut self) {
+    fn stop_orphaned(&mut self) {
         let hosts: Vec<_> = self.plugins.hosts().map(|(folder, _)| folder).collect();
         self.stop_streaming(|s| !hosts.contains(&s.plugin));
         self.stop_receiving(|_, r| !hosts.contains(&r.plugin));
+        for (_, id) in self.plugins.playing.extract_if(.., |(plugin, _)| !hosts.contains(plugin)) {
+            self.backend.send(Order::StopPlay(id));
+        }
     }
 
     fn stop_receiving(&mut self, which: impl Fn(&Model, &Receiving) -> bool) {
@@ -205,7 +210,7 @@ impl Client {
             }
             Event::Failed(e) => {
                 self.plugins.running.remove(i);
-                self.stop_orphaned_streams();
+                self.stop_orphaned();
                 self.backend.notice(format!("Плагин «{folder}» остановлен: {e}"));
                 Some(Update::PluginsShown)
             }
@@ -283,6 +288,17 @@ impl Client {
                 }
             }
             sound::Action::Watch(watcher) => self.backend.send(Order::Watch(watcher)),
+            sound::Action::Play { note, sink } => {
+                self.plugins.playing.push((&plugin.folder, sink.id()));
+                self.backend.send(Order::Play { note, sink });
+            }
+            sound::Action::StopPlay(id) => {
+                let before = self.plugins.playing.len();
+                self.plugins.playing.retain(|p| *p != (&plugin.folder, id));
+                if self.plugins.playing.len() != before {
+                    self.backend.send(Order::StopPlay(id));
+                }
+            }
         }
     }
 
@@ -298,6 +314,10 @@ impl Client {
 
     /// Tells every plugin what the user sees, if that has changed.
     pub fn tell_plugins(&mut self, seen: &Seen) {
+        if self.plugins.graph_open != seen.graph {
+            self.plugins.graph_open = seen.graph;
+            self.backend.send(Order::KeepAudio(seen.graph));
+        }
         if self.plugins.running.is_empty() {
             return;
         }
@@ -379,7 +399,6 @@ impl Client {
             nodes: vec![],
             wires: self.settings().sound.wires.iter().map(wire).collect(),
             graph: seen.graph,
-            check: seen.check,
         }
     }
 }

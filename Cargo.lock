@@ -7310,8 +7310,6 @@ dependencies = [
  "sleep-media-core",
  "sleep-node-editor",
  "sleep-plugin",
- "sleep-plugin-channel",
- "sleep-plugin-devices",
  "sleep-plugin-host",
  "sleep-plugin-package",
  "sleep-protocol",

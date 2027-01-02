@@ -44,7 +44,7 @@ fn build_all() -> Result<()> {
     let mut folders: Vec<_> = fs::read_dir("plugins")
         .context("нет папки plugins: запустите из корня репозитория или укажите папку плагина")?
         .filter_map(|e| Some(e.ok()?.path()))
-        // Without that it is a part of the client, like `devices`.
+        // Without that it is a shared library for plugins, like `video-common`.
         .filter(|p| fs::read_to_string(p.join("Cargo.toml")).is_ok_and(|s| s.contains("[package.metadata.sleep]")))
         .collect();
     folders.sort();

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use opus::{Channels, Decoder};
 use sleep_media_audio::graph::{Graph, Port, Slot, Track, Wire};
-use sleep_media_audio::{AudioEngine, AudioEvent, Check, Manual, Player, Settings, add_nodes};
+use sleep_media_audio::{AudioEngine, AudioEvent, Manual, Player, Settings, add_nodes};
 use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO_OR_STEREO, Node, Param, Source};
 use sleep_plugin::sound::{Role, Route};
 
@@ -416,17 +416,23 @@ impl Studio {
         played.iter().map(|[left, _]| *left).collect()
     }
 
-    /// What the nodes of the user make of this, as the user hears it when they check
-    /// themself: the same samples, without a codec.
+    /// What the nodes of the user make of this, routed straight to speakers without a codec.
     pub fn through(&mut self, input: &[f32]) -> Vec<f32> {
-        self.change(|s| s.check = Some(Check { as_other: false, hear: true }));
+        let saved = self.settings.graph.clone();
+        self.change(|s| {
+            let feeds: Vec<_> = s.graph.wires.iter().filter(|w| w.to.node == ROOM).map(|w| w.from.clone()).collect();
+            for from in feeds {
+                let _ = s.graph.connect(Wire::new(from, Port::new(SPEAKERS, 0)));
+            }
+            s.graph.nodes.retain(|n| n.kind() != ROOM);
+        });
         self.devices.played.clear();
         let mut out = vec![];
         for chunk in input.chunks(CHUNK) {
             self.devices.record(chunk);
             out.extend(self.play_mono());
         }
-        self.change(|s| s.check = None);
+        self.change(|s| s.graph = saved);
         out
     }
 }

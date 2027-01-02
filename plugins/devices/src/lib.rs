@@ -10,14 +10,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::flow::{Error, Inlet, fade};
 use device::{Line, Open, Outlet};
-use sleep_plugin::export::Exports;
-use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param};
-use sleep_plugin::sound::{Role, Route, Track};
+use sleep_plugin::sound::{Block, CHUNK, Control, Kind, MONO, MONO_OR_STEREO, Node, Param, Role, Route, Track};
 use sleep_plugin::ui::Part;
 use sleep_plugin::{Client, Plugin};
 
-/// Linked into the client, so it has no symbol to be found by.
-pub const PLUGIN: Exports = Exports::new(|client| {
+sleep_plugin::export!(|client| {
     client.sound().offer(NODES);
     *lock(&CLIENT) = Some(client);
     Ok(Box::new(Lists))

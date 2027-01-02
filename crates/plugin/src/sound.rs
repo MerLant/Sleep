@@ -7,6 +7,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::Client;
@@ -19,6 +20,59 @@ pub enum Action {
     Offer(&'static [Kind]),
     Configure { node: String, param: String, value: f32 },
     Watch(Events<Work>),
+    Play { note: String, sink: PlaySink },
+    StopPlay(u64),
+}
+
+/// Plays encoded packets locally through the incoming pipeline until dropped.
+#[derive(Clone)]
+pub struct Player(Arc<Playing>);
+
+struct Playing {
+    id: u64,
+    packets: Events<Packet>,
+    client: Client,
+}
+
+impl Player {
+    /// Queues an encoded packet for local playback.
+    pub fn play(&self, packet: Packet) {
+        self.0.packets.send(packet);
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        self.client.send_sound(Action::StopPlay(self.id));
+    }
+}
+
+/// The client's end of a [`Player`]. Dropping it silences the plugin's end.
+pub struct PlaySink {
+    id: u64,
+    packets: Events<Packet>,
+}
+
+impl PlaySink {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Forwards incoming packets from the plugin into the audio engine.
+    pub fn attach(&self, send: impl FnMut(Packet) + Send + 'static) {
+        self.packets.replace(Some(Box::new(send)));
+    }
+}
+
+impl Drop for PlaySink {
+    fn drop(&mut self) {
+        self.packets.replace(None);
+    }
+}
+
+fn next_player() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Relaxed)
 }
 
 impl Sound<'_> {
@@ -42,6 +96,17 @@ impl Sound<'_> {
         let listener = Listener::new(move |work| drop(catch_unwind(AssertUnwindSafe(|| tell(work)))));
         self.0.send_sound(Action::Watch(listener.events()));
         listener
+    }
+
+    /// Creates a local player feeding the incoming pipeline (`""` for voice, non-empty for
+    /// streams) until dropped. Keeps the audio engine running even outside a room.
+    #[must_use]
+    pub fn player(&self, note: impl Into<String>) -> Player {
+        let id = next_player();
+        let packets = Events::new(None);
+        let sink = PlaySink { id, packets: packets.clone() };
+        self.0.send_sound(Action::Play { note: note.into(), sink });
+        Player(Arc::new(Playing { id, packets, client: self.0.clone() }))
     }
 }
 
@@ -210,16 +275,6 @@ impl Param {
 
 pub type Create = fn(&Path, Source) -> Result<Box<dyn Node>, String>;
 
-/// The user listens to themself. Nothing is sent in the meantime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Check {
-    /// After the nodes on the way to the room. Otherwise after those of a received voice
-    /// as well, as if somebody else spoke.
-    pub as_other: bool,
-    /// Otherwise it is only measured.
-    pub hear: bool,
-}
-
 /// Each received track runs separately. Local sources run with the microphone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Track {
@@ -252,19 +307,12 @@ pub enum Codec {
     Opus,
 }
 
-/// Parameters and monitoring destinations are chosen by the transport plugin.
+/// Parameters chosen by the transport plugin.
 #[derive(Debug)]
 pub struct Exit {
     pub codec: Codec,
     pub on_request: Option<Param>,
     pub media: &'static [(&'static str, f32)],
-    pub monitor: Option<[Tap; 2]>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Tap {
-    Playback(u32),
-    After(Track),
 }
 
 /// A kind of node that a plugin [offers](Sound::offer).
